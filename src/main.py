@@ -267,14 +267,25 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
                 "Scheduled cleanup removed %d stale tmp file(s)", total
             )
 
+    # Sweep once at startup: nothing cleaned up after the previous process,
+    # and a crash during a download is exactly what leaves a .dl-* dir behind.
+    await _cleanup_tmp_job(None)  # type: ignore[arg-type]
+
     job_queue = application.job_queue
-    if job_queue is not None:
-        job_queue.run_repeating(
-            _cleanup_tmp_job,
-            interval=interval,
-            first=interval,
-            name="cleanup_stale_tmp",
+    if job_queue is None:
+        # Only possible without the [job-queue] extra. Loud, because the sweep
+        # is the only thing that reaps orphaned downloads: without it the cache
+        # volume fills up over weeks and downloads start failing on ENOSPC.
+        raise RuntimeError(
+            "No JobQueue: install python-telegram-bot[job-queue]. "
+            "Without it nothing cleans stale tmp files and the disk fills up."
         )
+    job_queue.run_repeating(
+        _cleanup_tmp_job,
+        interval=interval,
+        first=interval,
+        name="cleanup_stale_tmp",
+    )
 
     # Liveness watchdog — restarts the bot if it can no longer reach Telegram.
     _start_heartbeat(application, settings)

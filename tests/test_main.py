@@ -524,3 +524,65 @@ async def test_post_init_registers_the_menu(tmp_path):
         await post_init(mock_app)
 
     mock_app.bot.set_my_commands.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# The scheduled stale-tmp sweep
+# ---------------------------------------------------------------------------
+
+
+def test_a_built_application_really_has_a_job_queue():
+    """Without python-telegram-bot[job-queue], job_queue is None.
+
+    The sweep is the only thing that reaps the .dl-* dirs a timed-out yt-dlp
+    thread leaves behind, so losing the extra fills the cache volume instead
+    of raising anything.
+    """
+    from telegram.ext import ApplicationBuilder
+
+    app = ApplicationBuilder().token("1:AAA").build()
+
+    assert app.job_queue is not None
+
+
+async def test_post_init_schedules_the_sweep_and_runs_one_at_startup(tmp_path):
+    cache_dir = tmp_path / "cache"
+    settings = make_settings(cache_dir=cache_dir)
+
+    mock_app = MagicMock()
+    mock_app.bot_data = {"settings": settings}
+    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app.job_queue.run_repeating = MagicMock()
+
+    with (
+        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.AudioDownloader", return_value=MagicMock()),
+        patch("src.main._start_heartbeat"),
+        patch("src.main.cleanup_stale_tmp", return_value=0) as sweep,
+    ):
+        await post_init(mock_app)
+
+    # Scheduled for later...
+    scheduled = mock_app.job_queue.run_repeating.call_args
+    assert scheduled.kwargs["name"] == "cleanup_stale_tmp"
+    assert scheduled.kwargs["interval"] == settings.TMP_CLEANUP_INTERVAL_SECONDS
+    # ...and run once now, because nothing cleaned up after the last process.
+    assert sweep.await_count >= 1
+
+
+async def test_post_init_refuses_to_start_without_a_job_queue(tmp_path):
+    settings = make_settings(cache_dir=tmp_path / "cache")
+
+    mock_app = MagicMock()
+    mock_app.bot_data = {"settings": settings}
+    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app.job_queue = None
+
+    with (
+        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.AudioDownloader", return_value=MagicMock()),
+        patch("src.main._start_heartbeat"),
+        patch("src.main.cleanup_stale_tmp", return_value=0),
+        pytest.raises(RuntimeError, match="job-queue"),
+    ):
+        await post_init(mock_app)
