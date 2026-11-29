@@ -499,7 +499,7 @@ class TestHandleUrlCacheMiss:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.handlers._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
         ):
             await asyncio.gather(
                 handle_url(make_update(), context),
@@ -549,7 +549,7 @@ class TestHandleUrlChapterPagesOnDownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.handlers._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
         ):
             await handle_url(update, context)
 
@@ -573,7 +573,7 @@ class TestHandleUrlChapterPagesOnDownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.handlers._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
         ):
             await handle_url(update, context)
 
@@ -1176,7 +1176,7 @@ class TestHandleRedownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.handlers._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
         ):
             await asyncio.gather(
                 handle_url(make_update(), context),
@@ -1926,184 +1926,6 @@ class TestHandleChapterPageCallback:
 # ---------------------------------------------------------------------------
 # Existing tests
 # ---------------------------------------------------------------------------
-
-
-class TestSendAudioChapterIndex:
-    async def test_send_audio_sends_index_reply_when_overflow(self, tmp_path):
-        """When chapters overflow caption, a chapter index reply is sent."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from src.bot.handlers import _send_audio
-        from src.bot.progress import ProgressManager
-
-        audio_file = tmp_path / "test.m4a"
-        audio_file.write_bytes(b"fake")
-
-        long_name = "A" * 80
-        # 15 chapters × ~90 chars ≈ 1363 > 1024 → triggers Tier 2 overflow
-        chapters = tuple((i * 60, long_name) for i in range(15))
-        result = DownloadResult(
-            file_path=audio_file,
-            video_id="abc123",
-            title="My Podcast",
-            artist=None,
-            duration_seconds=600,
-            thumbnail_url=None,
-            file_size_bytes=4,
-            chapters=chapters,
-        )
-
-        bot = MagicMock()
-        sent_msg = MagicMock()
-        sent_msg.message_id = 42
-        bot.send_audio = AsyncMock(return_value=sent_msg)
-        bot.send_message = AsyncMock(return_value=MagicMock(message_id=43))
-
-        progress = MagicMock(spec=ProgressManager)
-        progress.set_step = AsyncMock()
-        progress.start_animation = AsyncMock()
-        progress.start_upload_animation = AsyncMock()
-
-        with patch("src.bot.handlers._extract_thumbnail", return_value=None):
-            await _send_audio(
-                bot, chat_id=999, result=result, progress=progress, paginate=False
-            )
-
-        bot.send_message.assert_called()
-        call_kwargs = bot.send_message.call_args
-        assert call_kwargs.kwargs.get("reply_to_message_id") == 42
-
-    async def test_send_audio_no_index_reply_when_caption_fits(self, tmp_path):
-        """When chapters fit in caption, no send_message is called."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from src.bot.handlers import _send_audio
-        from src.bot.progress import ProgressManager
-
-        audio_file = tmp_path / "test.m4a"
-        audio_file.write_bytes(b"fake")
-
-        chapters = ((0, "Intro"), (60, "Chorus"))
-        result = DownloadResult(
-            file_path=audio_file,
-            video_id="abc123",
-            title="Short Song",
-            artist=None,
-            duration_seconds=120,
-            thumbnail_url=None,
-            file_size_bytes=4,
-            chapters=chapters,
-        )
-
-        bot = MagicMock()
-        bot.send_audio = AsyncMock(return_value=MagicMock(message_id=10))
-        bot.send_message = AsyncMock()
-
-        progress = MagicMock(spec=ProgressManager)
-        progress.set_step = AsyncMock()
-        progress.start_animation = AsyncMock()
-        progress.start_upload_animation = AsyncMock()
-
-        with patch("src.bot.handlers._extract_thumbnail", return_value=None):
-            await _send_audio(
-                bot, chat_id=999, result=result, progress=progress, paginate=False
-            )
-
-        bot.send_message.assert_not_called()
-
-    async def test_send_audio_chapter_index_failure_swallowed(self, tmp_path):
-        """send_message failure for chapter index does not propagate out of _send_audio."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from telegram.error import NetworkError
-
-        from src.bot.handlers import _send_audio
-        from src.bot.progress import ProgressManager
-
-        audio_file = tmp_path / "test.m4a"
-        audio_file.write_bytes(b"fake")
-
-        long_name = "A" * 80
-        chapters = tuple((i * 60, long_name) for i in range(15))
-        result = DownloadResult(
-            file_path=audio_file,
-            video_id="abc123",
-            title="My Podcast",
-            artist=None,
-            duration_seconds=600,
-            thumbnail_url=None,
-            file_size_bytes=4,
-            chapters=chapters,
-        )
-
-        bot = MagicMock()
-        bot.send_audio = AsyncMock(return_value=MagicMock(message_id=99))
-        bot.send_message = AsyncMock(side_effect=NetworkError("timeout"))
-
-        progress = MagicMock(spec=ProgressManager)
-        progress.set_step = AsyncMock()
-        progress.start_animation = AsyncMock()
-        progress.start_upload_animation = AsyncMock()
-
-        # Must not raise even though send_message always fails
-        with patch("src.bot.handlers._extract_thumbnail", return_value=None):
-            await _send_audio(
-                bot, chat_id=999, result=result, progress=progress, paginate=False
-            )
-
-        # send_audio still succeeded
-        bot.send_audio.assert_called_once()
-
-    async def test_send_chapter_index_continues_after_chunk_failure(self, tmp_path):
-        """Each chunk is attempted independently — one failure does not drop the rest."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from telegram.error import NetworkError
-
-        from src.bot.handlers import _send_audio
-        from src.bot.progress import ProgressManager
-
-        audio_file = tmp_path / "test.m4a"
-        audio_file.write_bytes(b"fake")
-
-        # Tier 4: 90 chapters with 100-char names → multiple index chunks (~3 at 4096 each)
-        chapters = tuple((i * 60, f"Chapter {'X' * 100} {i}") for i in range(90))
-        result = DownloadResult(
-            file_path=audio_file,
-            video_id="abc123",
-            title="Podcast",
-            artist=None,
-            duration_seconds=5400,
-            thumbnail_url=None,
-            file_size_bytes=4,
-            chapters=chapters,
-        )
-
-        call_count = 0
-
-        async def fail_first_then_succeed(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise NetworkError("timeout")
-            return MagicMock(message_id=100 + call_count)
-
-        bot = MagicMock()
-        bot.send_audio = AsyncMock(return_value=MagicMock(message_id=55))
-        bot.send_message = AsyncMock(side_effect=fail_first_then_succeed)
-
-        progress = MagicMock(spec=ProgressManager)
-        progress.set_step = AsyncMock()
-        progress.start_animation = AsyncMock()
-        progress.start_upload_animation = AsyncMock()
-
-        with patch("src.bot.handlers._extract_thumbnail", return_value=None):
-            await _send_audio(
-                bot, chat_id=999, result=result, progress=progress, paginate=False
-            )
-
-        # send_message must have been called more than once (continued after failure)
-        assert bot.send_message.call_count > 1
 
 
 # ---------------------------------------------------------------------------

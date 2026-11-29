@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -17,6 +16,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from src.bot.captions import (
+    AudioMessage,
     _build_audio_message,
     _build_chapter_pages,
     _build_chapter_pages_markup,
@@ -24,9 +24,10 @@ from src.bot.captions import (
     _parse_chapter_page_callback_data,
 )
 from src.bot.chapters import TrackChapters
+from src.bot.delivery import Track, finish, send_chapter_index, send_track
 from src.bot.deps import deps
 from src.bot.guard import admit, is_allowed
-from src.bot.media import _extract_audio_metadata, _extract_thumbnail
+from src.bot.media import _extract_audio_metadata
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.bot.timestamps import TimestampParseError, parse_timestamps
 from src.cache.base import CacheBackend
@@ -38,7 +39,7 @@ from src.downloader.client import (
     VideoUnavailableError,
 )
 from src.downloader.url_parser import ParsedURL, URLType
-from src.utils.sanitize import clean_title, sanitize_filename
+from src.utils.sanitize import clean_title
 
 logger = logging.getLogger(__name__)
 
@@ -496,7 +497,7 @@ async def _apply_chapters_in_place(
     # Overflow tiers put the rest of the list in follow-up messages; hang them
     # off the audio message so the whole list stays together.
     if audio_message.index_messages:
-        await _send_chapter_index(
+        await send_chapter_index(
             context.bot,
             message.chat_id,
             message.message_id,
@@ -530,100 +531,46 @@ async def _resend_cached_audio(
     if update.message is None:
         return
 
-    settings = deps(context).settings
-    cache = deps(context).cache
-    paginate = settings.CHAPTER_PAGES_ENABLED
-    audio_message = _build_audio_message(
-        display_title, chapters, video_id, paginate=paginate
+    d = deps(context)
+    message = _build_audio_message(
+        display_title, chapters, video_id, paginate=d.settings.CHAPTER_PAGES_ENABLED
     )
+    sent = await send_track(
+        context.bot,
+        d.cache,
+        chat_id=update.message.chat_id,
+        track=Track(video_id, title=display_title),
+        message=message,
+        progress=progress,
+    )
+    if sent is not None:
+        await finish(progress)
+        return
 
-    # --- Fast path: resend via Telegram file_id ---------------------------
-    file_id = await cache.get_file_id(video_id)
-    sent_msg: Message | None = None
-    if file_id:
-        try:
-            await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
-            await progress.start_upload_animation()
-            sent_msg = await context.bot.send_audio(
-                chat_id=update.message.chat_id,
-                audio=file_id,
-                caption=audio_message.caption,
-                reply_markup=audio_message.reply_markup,
-                read_timeout=300,
-                write_timeout=300,
-            )
-        except Exception:
-            logger.warning(
-                "file_id resend failed for %s, falling back to upload",
-                video_id,
-            )
-            sent_msg = None
+    # Stale cache: exists() said yes but there is no audio and no usable
+    # file_id (S3 eviction, race, ...). Recover by downloading fresh instead
+    # of surfacing an error, as _process_url does in the same state.
+    logger.warning(
+        "Resend: cache.exists()=True but nothing to send for %s — "
+        "falling through to fresh download",
+        video_id,
+    )
+    await _reset_after_failed_send(progress)
+    if not allow_download_fallback or parsed_url is None:
+        await progress.set_step(
+            Step.UPLOADING,
+            StepStatus.ERROR,
+            "The cached copy is gone — send the link to download it again",
+        )
+        return
+    await _process_url(update, context, progress, parsed_url, force_redownload=True)
 
-    # --- Fallback: re-upload from cached file -----------------------------
-    if sent_msg is None:
-        cached_path: Path | None = await cache.get(video_id)
-        if cached_path is None:
-            # Stale cache: exists() said yes but the file is gone
-            # (S3 eviction, race, etc.). Recover by downloading fresh
-            # instead of surfacing an error — matches _process_url's
-            # behavior in the same state.
-            logger.warning(
-                "Resend: cache.exists()=True but cache.get()=None for %s — "
-                "falling through to fresh download",
-                video_id,
-            )
-            # Reset any in-flight upload animation/state from the failed
-            # file_id attempt so _process_url starts with a clean slate
-            # (otherwise the UI shows upload-active while download runs).
-            await progress.stop_upload_animation()
-            await progress.set_step(Step.PROCESSING, StepStatus.PENDING)
-            await progress.set_step(Step.UPLOADING, StepStatus.PENDING)
-            if not allow_download_fallback or parsed_url is None:
-                await progress.set_step(
-                    Step.UPLOADING,
-                    StepStatus.ERROR,
-                    "The cached copy is gone — send the link to download it again",
-                )
-                return
-            await _process_url(
-                update, context, progress, parsed_url, force_redownload=True
-            )
-            return
-        cached_title, cached_artist = _extract_audio_metadata(cached_path)
-        result = DownloadResult(
-            file_path=cached_path,
-            video_id=video_id,
-            title=display_title or cached_title or video_id,
-            artist=cached_artist,
-            duration_seconds=None,
-            thumbnail_url=None,
-            file_size_bytes=cached_path.stat().st_size,
-            chapters=chapters,
-        )
-        sent_msg = await _send_audio(
-            context.bot, update.message.chat_id, result, progress, paginate=paginate
-        )
-        if sent_msg.audio:
-            try:
-                await cache.store_file_id(video_id, sent_msg.audio.file_id)
-            except Exception:
-                logger.warning(
-                    "Failed to store file_id for %s after resend",
-                    video_id,
-                    exc_info=True,
-                )
-    elif audio_message.index_messages:
-        # file_id path succeeded — chapter index reply still needed if overflow
-        await _send_chapter_index(
-            context.bot,
-            update.message.chat_id,
-            sent_msg.message_id,
-            audio_message.index_messages,
-        )
 
-    await progress.set_step(Step.UPLOADING, StepStatus.DONE)
-    await asyncio.sleep(2)
-    await progress.delete()
+async def _reset_after_failed_send(progress: ProgressManager) -> None:
+    """Clear the upload state a failed send left, before a fresh download."""
+    await progress.stop_upload_animation()
+    await progress.set_step(Step.PROCESSING, StepStatus.PENDING)
+    await progress.set_step(Step.UPLOADING, StepStatus.PENDING)
 
 
 # ---------------------------------------------------------------------------
@@ -811,46 +758,18 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await request.reply("This cache key is too long for Telegram callback buttons.")
         return
 
-    file_id = await cache.get_file_id(video_id)
-    if file_id:
-        await context.bot.send_audio(
-            chat_id=request.message.chat_id,
-            audio=file_id,
-            caption=pages[0].caption,
-            reply_markup=markup,
-            read_timeout=300,
-            write_timeout=300,
-        )
-        return
-
-    if cached_path is None:
+    sent = await send_track(
+        context.bot,
+        cache,
+        chat_id=request.message.chat_id,
+        track=Track(
+            video_id, title=display_title, artist=cached_artist, path=cached_path
+        ),
+        message=AudioMessage(caption=pages[0].caption, reply_markup=markup),
+        progress=None,
+    )
+    if sent is None:
         await request.reply("Cached audio file is missing.")
-        return
-
-    safe_filename = sanitize_filename(display_title) or video_id
-    thumbnail = _extract_thumbnail(cached_path)
-    with cached_path.open("rb") as audio_file:
-        msg = await context.bot.send_audio(
-            chat_id=request.message.chat_id,
-            audio=audio_file,
-            thumbnail=thumbnail,
-            title=display_title,
-            performer=cached_artist,
-            caption=pages[0].caption,
-            reply_markup=markup,
-            filename=f"{safe_filename}{cached_path.suffix}",
-            read_timeout=300,
-            write_timeout=300,
-        )
-    if msg.audio:
-        try:
-            await cache.store_file_id(video_id, msg.audio.file_id)
-        except Exception:
-            logger.warning(
-                "Failed to store file_id for %s from /chapters",
-                video_id,
-                exc_info=True,
-            )
 
 
 async def handle_chapter_page_callback(
@@ -979,94 +898,38 @@ async def _process_url_locked(
     if update.message is None:
         return
 
-    settings = deps(context).settings
-    downloader = deps(context).downloader
-    cache = deps(context).cache
+    d = deps(context)
+    settings, downloader, cache = d.settings, d.downloader, d.cache
     video_id = parsed_url.video_id  # None for playlists
     paginate = settings.CHAPTER_PAGES_ENABLED
 
     # --- Cache check (single videos only) --------------------------------
     if not force_redownload and video_id and await cache.exists(video_id):
         await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
-
-        # Try instant resend via Telegram file_id if available
-        file_id = await cache.get_file_id(video_id)
-        if file_id:
-            try:
-                await progress.set_step(Step.PROCESSING, StepStatus.DONE)
-                await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
-                await progress.start_upload_animation()
-                # Build caption with chapters for file_id resend
-                fid_chapters = await deps(context).chapters.displayed(video_id)
-                fid_path = await cache.get(video_id)
-                fid_title = video_id
-                if fid_path:
-                    t, _ = _extract_audio_metadata(fid_path)
-                    if t:
-                        fid_title = clean_title(t) or video_id
-                fid_audio_message = _build_audio_message(
-                    fid_title, fid_chapters, video_id, paginate=paginate
-                )
-                fid_msg = await context.bot.send_audio(
-                    chat_id=update.message.chat_id,
-                    audio=file_id,
-                    caption=fid_audio_message.caption,
-                    reply_markup=fid_audio_message.reply_markup,
-                    read_timeout=300,
-                    write_timeout=300,
-                )
-                if fid_audio_message.index_messages:
-                    await _send_chapter_index(
-                        context.bot,
-                        update.message.chat_id,
-                        fid_msg.message_id,
-                        fid_audio_message.index_messages,
-                    )
-                await progress.set_step(Step.UPLOADING, StepStatus.DONE)
-                await asyncio.sleep(2)
-                await progress.delete()
-                return
-            except Exception:
-                logger.warning(
-                    "file_id resend failed for %s, falling back to upload", video_id
-                )
-                # fall through to normal upload below
-
-        # Cache hit but no file_id (or file_id failed) — upload file
-        cached_path: Path | None = await cache.get(video_id)
-        if cached_path is None:
-            # Cache metadata said "exists" but the file is gone (S3 error,
-            # race eviction, etc.).  Fall through to a fresh download instead
-            # of silently returning with a stale progress message.
-            logger.warning("Cache exists() but get() returned None for %s", video_id)
-        else:
-            cached_title, cached_artist = _extract_audio_metadata(cached_path)
-            cached_chapters = await deps(context).chapters.displayed(video_id)
-            result = DownloadResult(
-                file_path=cached_path,
-                video_id=video_id,
-                title=cached_title or "Unknown Title",
-                artist=cached_artist,
-                duration_seconds=None,
-                thumbnail_url=None,
-                file_size_bytes=cached_path.stat().st_size,
-                chapters=cached_chapters,
-            )
-            msg = await _send_audio(
-                context.bot, update.message.chat_id, result, progress, paginate=paginate
-            )
-            if msg.audio:
-                try:
-                    await cache.store_file_id(video_id, msg.audio.file_id)
-                except Exception:
-                    logger.warning(
-                        "Failed to store file_id for %s — fast resend unavailable",
-                        video_id,
-                        exc_info=True,
-                    )
-            await asyncio.sleep(2)
-            await progress.delete()
+        cached_path = await cache.get(video_id)
+        tag_title, tag_artist = (
+            _extract_audio_metadata(cached_path) if cached_path else (None, None)
+        )
+        title = _usable_track_title(tag_title, video_id) or video_id
+        chapters = await d.chapters.displayed(video_id)
+        message = _build_audio_message(title, chapters, video_id, paginate=paginate)
+        await progress.set_step(Step.PROCESSING, StepStatus.DONE)
+        sent = await send_track(
+            context.bot,
+            cache,
+            chat_id=update.message.chat_id,
+            track=Track(video_id, title=title, artist=tag_artist, path=cached_path),
+            message=message,
+            progress=progress,
+        )
+        if sent is not None:
+            await finish(progress)
             return
+        # Cache metadata said "exists" but there is no audio and no usable
+        # file_id (S3 error, race eviction, ...). Fall through to a fresh
+        # download instead of leaving a stale progress message.
+        logger.warning("Cache exists() but nothing to send for %s", video_id)
+        await _reset_after_failed_send(progress)
 
     # --- Download ---------------------------------------------------------
     chat_id = update.message.chat_id  # captured once; update.message is non-None here
@@ -1151,9 +1014,7 @@ async def _process_url_locked(
             paginate=paginate,
         )
 
-    await progress.set_step(Step.UPLOADING, StepStatus.DONE)
-    await asyncio.sleep(2)
-    await progress.delete()
+    await finish(progress)
 
 
 def _usable_track_title(title: str | None, video_id: str) -> str | None:
@@ -1167,28 +1028,6 @@ def _usable_track_title(title: str | None, video_id: str) -> str | None:
     if "youtube.com/" in lowered or "youtu.be/" in lowered:
         return None
     return cleaned
-
-
-async def _send_chapter_index(
-    bot: Bot,
-    chat_id: int,
-    reply_to_message_id: int,
-    index_messages: tuple[str, ...],
-) -> None:
-    """Send chapter index as reply message(s). Failures are logged and swallowed."""
-    for text in index_messages:
-        try:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                reply_to_message_id=reply_to_message_id,
-            )
-        except Exception:
-            logger.warning(
-                "Failed to send chapter index chunk to chat %d — continuing",
-                chat_id,
-                exc_info=True,
-            )
 
 
 async def _cache_and_upload_one(
@@ -1212,63 +1051,25 @@ async def _cache_and_upload_one(
         result.video_id, result.chapters
     )
 
-    send_result = dataclasses.replace(
-        result,
-        file_path=stored_path or result.file_path,
-        chapters=display_chapters,
+    title = clean_title(result.title) or result.video_id
+    message = _build_audio_message(
+        title, display_chapters, result.video_id, paginate=paginate and pageable
     )
-    msg = await _send_audio(
-        bot, chat_id, send_result, progress, paginate=paginate and pageable
+    await send_track(
+        bot,
+        cache,
+        chat_id=chat_id,
+        track=Track(
+            result.video_id,
+            title=title,
+            artist=result.artist,
+            duration_seconds=result.duration_seconds,
+            path=stored_path or result.file_path,
+        ),
+        message=message,
+        progress=progress,
+        use_file_id=False,
     )
-    if msg.audio:
-        try:
-            await cache.store_file_id(result.video_id, msg.audio.file_id)
-        except Exception:
-            logger.warning(
-                "Failed to store file_id for %s — fast resend unavailable",
-                result.video_id,
-                exc_info=True,
-            )
-
-
-async def _send_audio(
-    bot: Bot,
-    chat_id: int,
-    result: DownloadResult,
-    progress: ProgressManager,
-    *,
-    paginate: bool,
-) -> Message:
-    """Send a single audio file to the user. Returns the sent Message."""
-    await progress.set_step(Step.PROCESSING, StepStatus.ACTIVE)
-    await progress.start_animation(Step.PROCESSING)
-    display_title = clean_title(result.title) or result.video_id
-    safe_filename = sanitize_filename(display_title) or result.video_id
-    thumbnail = _extract_thumbnail(result.file_path)
-    audio_message = _build_audio_message(
-        display_title, result.chapters, result.video_id, paginate=paginate
-    )
-    await progress.set_step(Step.PROCESSING, StepStatus.DONE)
-    await progress.start_upload_animation()
-    with result.file_path.open("rb") as audio_file:
-        msg = await bot.send_audio(
-            chat_id=chat_id,
-            audio=audio_file,
-            thumbnail=thumbnail,
-            title=display_title,
-            performer=result.artist,
-            duration=result.duration_seconds,
-            caption=audio_message.caption,
-            reply_markup=audio_message.reply_markup,
-            filename=f"{safe_filename}{result.file_path.suffix}",
-            read_timeout=300,
-            write_timeout=300,
-        )
-    if audio_message.index_messages:
-        await _send_chapter_index(
-            bot, chat_id, msg.message_id, audio_message.index_messages
-        )
-    return msg
 
 
 async def _edit_error(bot: Bot, progress: ProgressManager, text: str) -> None:

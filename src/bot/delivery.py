@@ -1,0 +1,187 @@
+"""Getting a track's audio into a chat.
+
+Every path that sends audio goes through :func:`send_track`. It owns:
+
+- the choice between resending the stored Telegram file_id and uploading the
+  file, with the upload as the fallback when the file_id send fails;
+- the send timeouts;
+- writing the new file_id back after an upload;
+- the chapter-index follow-up messages;
+- the progress steps of a send.
+
+Callers decide what the message says (an :class:`AudioMessage`) and what to do
+when there is nothing to send. :func:`finish` closes a progress message the
+same way everywhere.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from telegram import Bot, Message
+
+from src.bot.captions import AudioMessage
+from src.bot.media import _extract_audio_metadata, _extract_thumbnail
+from src.bot.progress import ProgressManager, Step, StepStatus
+from src.cache.base import CacheBackend
+from src.utils.sanitize import sanitize_filename
+
+logger = logging.getLogger(__name__)
+
+# Uploads use PTB's separate media write timeout, which defaults to 20 s and
+# is not raised by ApplicationBuilder.write_timeout(). Long tracks need more.
+_SEND_TIMEOUTS: dict[str, Any] = {"read_timeout": 300, "write_timeout": 300}
+
+# How long a finished progress message stays before it is deleted.
+FINISH_DELAY_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class Track:
+    """What :func:`send_track` needs to know about one cached or fresh track."""
+
+    video_id: str
+    # Display title: the caption's first line and Telegram's title on upload.
+    title: str
+    # None: read from the file's tags if an upload happens.
+    artist: str | None = None
+    duration_seconds: int | None = None
+    # None: fetched from the cache, and only if an upload is needed.
+    path: Path | None = None
+
+
+async def send_track(
+    bot: Bot,
+    cache: CacheBackend,
+    *,
+    chat_id: int,
+    track: Track,
+    message: AudioMessage,
+    progress: ProgressManager | None,
+    use_file_id: bool = True,
+) -> Message | None:
+    """Send *track* to *chat_id* as *message*. Returns the sent message.
+
+    Returns None when nothing could be sent because the cache no longer has
+    the audio (no file_id, or its send failed, and no file to upload). The
+    caller decides how to recover from that stale cache entry.
+
+    *use_file_id* is False for a fresh download: its audio replaces whatever a
+    stored file_id points at.
+    """
+    sent: Message | None = None
+    if use_file_id:
+        sent = await _send_by_file_id(bot, cache, chat_id, track, message, progress)
+    if sent is None:
+        path = track.path or await cache.get(track.video_id)
+        if path is None:
+            return None
+        sent = await _upload(bot, chat_id, track, path, message, progress)
+        if sent.audio:
+            try:
+                await cache.store_file_id(track.video_id, sent.audio.file_id)
+            except Exception:
+                logger.warning(
+                    "Failed to store file_id for %s; fast resend unavailable",
+                    track.video_id,
+                    exc_info=True,
+                )
+    if message.index_messages:
+        await send_chapter_index(bot, chat_id, sent.message_id, message.index_messages)
+    return sent
+
+
+async def finish(progress: ProgressManager) -> None:
+    """Mark the send done, leave the message up briefly, then delete it."""
+    await progress.set_step(Step.UPLOADING, StepStatus.DONE)
+    await asyncio.sleep(FINISH_DELAY_SECONDS)
+    await progress.delete()
+
+
+async def send_chapter_index(
+    bot: Bot,
+    chat_id: int,
+    reply_to_message_id: int,
+    index_messages: tuple[str, ...],
+) -> None:
+    """Send chapter index as reply message(s). Failures are logged and swallowed."""
+    for text in index_messages:
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_to_message_id=reply_to_message_id,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to send chapter index chunk to chat %d — continuing",
+                chat_id,
+                exc_info=True,
+            )
+
+
+async def _send_by_file_id(
+    bot: Bot,
+    cache: CacheBackend,
+    chat_id: int,
+    track: Track,
+    message: AudioMessage,
+    progress: ProgressManager | None,
+) -> Message | None:
+    file_id = await cache.get_file_id(track.video_id)
+    if not file_id:
+        return None
+    try:
+        if progress is not None:
+            await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
+            await progress.start_upload_animation()
+        return await bot.send_audio(
+            chat_id=chat_id,
+            audio=file_id,
+            caption=message.caption,
+            reply_markup=message.reply_markup,
+            **_SEND_TIMEOUTS,
+        )
+    except Exception:
+        logger.warning(
+            "file_id resend failed for %s, falling back to upload", track.video_id
+        )
+        return None
+
+
+async def _upload(
+    bot: Bot,
+    chat_id: int,
+    track: Track,
+    path: Path,
+    message: AudioMessage,
+    progress: ProgressManager | None,
+) -> Message:
+    if progress is not None:
+        await progress.set_step(Step.PROCESSING, StepStatus.ACTIVE)
+        await progress.start_animation(Step.PROCESSING)
+    artist = track.artist
+    if artist is None:
+        _, artist = _extract_audio_metadata(path)
+    thumbnail = _extract_thumbnail(path)
+    safe_filename = sanitize_filename(track.title) or track.video_id
+    if progress is not None:
+        await progress.set_step(Step.PROCESSING, StepStatus.DONE)
+        await progress.start_upload_animation()
+    with path.open("rb") as audio_file:
+        return await bot.send_audio(
+            chat_id=chat_id,
+            audio=audio_file,
+            thumbnail=thumbnail,
+            title=track.title,
+            performer=artist,
+            duration=track.duration_seconds,
+            caption=message.caption,
+            reply_markup=message.reply_markup,
+            filename=f"{safe_filename}{path.suffix}",
+            **_SEND_TIMEOUTS,
+        )
