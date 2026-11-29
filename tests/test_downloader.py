@@ -2210,6 +2210,52 @@ class TestPlaylistRetryBudget:
         # Without the budget every track would have retried.
         assert len(attempts) < len(entries) * _DOWNLOAD_ATTEMPTS
 
+    async def test_tracks_that_were_never_retried_do_not_spend_the_budget(
+        self, tmp_path: Path
+    ) -> None:
+        """A private track fails on its first attempt and burns no retries.
+
+        Counting it would leave every later track with a single attempt, so a
+        transient 403 further down the playlist would never be retried.
+        """
+        import yt_dlp
+
+        from src.downloader.client import _DOWNLOAD_ATTEMPTS
+
+        attempts: list[str] = []
+
+        def factory(opts):
+            mock_ydl = MagicMock()
+            mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
+            mock_ydl.__exit__ = MagicMock(return_value=False)
+
+            def extract_info(url, download):
+                attempts.append(url)
+                if "priv" in url:
+                    raise yt_dlp.utils.DownloadError("ERROR: Private video")
+                raise yt_dlp.utils.DownloadError("HTTP Error 403: Forbidden")
+
+            mock_ydl.extract_info.side_effect = extract_info
+            return mock_ydl
+
+        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        entries = [
+            ("privaaaaaaa", "Gone 1"),
+            ("privbbbbbbb", "Gone 2"),
+            ("okccccccccc", "Live"),
+        ]
+        with (
+            patch.object(
+                AudioDownloader, "_fetch_playlist_metadata", return_value=entries
+            ),
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError, match="unavailable or failed"),
+        ):
+            await downloader.download(_make_parsed_playlist())
+
+        live_attempts = [url for url in attempts if "okccccccccc" in url]
+        assert len(live_attempts) == _DOWNLOAD_ATTEMPTS
+
 
 # ---------------------------------------------------------------------------
 # One classifier and one options builder behind every yt-dlp call

@@ -732,8 +732,11 @@ class AudioDownloader:
             except FileTooLargeError as exc:
                 logger.warning("Skipping playlist track %s: %s", track_ref, exc)
                 continue
-            except DownloadError:
-                if attempts > 1:
+            except DownloadError as exc:
+                # A transient failure only escapes the retry loop once every
+                # attempt is spent. Anything else (a private or removed track)
+                # failed on its first attempt and says nothing about a block.
+                if attempts > 1 and exc.kind is FailureKind.TRANSIENT:
                     exhausted += 1
                     if exhausted == _PLAYLIST_RETRY_GIVEUP:
                         logger.warning(
