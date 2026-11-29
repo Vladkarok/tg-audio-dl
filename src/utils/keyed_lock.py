@@ -51,9 +51,15 @@ class KeyedLock:
         On a reentrant lock, a task that already holds *key* passes straight
         through: it is alone inside the block either way.
         """
-        entry = self._entries.setdefault(key, _Entry())
+        entry = self._entries.get(key)
+        if entry is None:
+            entry = self._entries[key] = _Entry()
 
-        if self._reentrant and entry.holder is asyncio.current_task():
+        current = asyncio.current_task()
+        # `current is not None` matters: outside a task current_task() is None,
+        # and so is holder for a key nobody holds, so `holder is current` would
+        # be true and the block would run without the lock at all.
+        if self._reentrant and current is not None and entry.holder is current:
             yield
             return
 

@@ -298,7 +298,12 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
 
     # Sweep once at startup: nothing cleaned up after the previous process,
     # and a crash during a download is exactly what leaves a .dl-* dir behind.
-    await _cleanup_tmp_job(None)  # type: ignore[arg-type]
+    # Best-effort: a cache directory we cannot tidy is no reason to refuse to
+    # start, and the scheduled run will try again.
+    try:
+        await _cleanup_tmp_job(None)  # type: ignore[arg-type]
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Startup tmp sweep failed: %s", exc)
 
     job_queue = application.job_queue
     if job_queue is None:

@@ -637,3 +637,22 @@ class TestHeartbeatSurvivesAFailedWrite:
             await asyncio.sleep(0)
 
         assert "Heartbeat refresher died" in caplog.text
+
+
+async def test_a_failing_startup_sweep_does_not_stop_the_bot(tmp_path):
+    """A cache dir we cannot tidy is no reason to refuse to start."""
+    settings = make_settings(cache_dir=tmp_path / "cache")
+
+    mock_app = MagicMock()
+    mock_app.bot_data = {"settings": settings}
+    mock_app.bot.set_my_commands = AsyncMock()
+
+    with (
+        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.AudioDownloader", return_value=MagicMock()),
+        patch("src.main._start_heartbeat"),
+        patch("src.main.cleanup_stale_tmp", side_effect=PermissionError("nope")),
+    ):
+        await post_init(mock_app)  # must not raise
+
+    assert mock_app.bot_data["cache"] is not None

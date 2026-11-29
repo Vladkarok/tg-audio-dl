@@ -140,3 +140,35 @@ class TestRegistryView:
         async with locks.hold("k"):
             assert "k" in locks
         assert "k" not in locks
+
+
+class TestTheLockAlwaysLocks:
+    async def test_it_still_excludes_when_there_is_no_current_task(
+        self, monkeypatch
+    ) -> None:
+        """Outside a task current_task() is None, and so is a fresh holder.
+
+        Comparing the two directly made the reentrant fast path match, and the
+        block then ran without taking the lock at all.
+        """
+        monkeypatch.setattr(asyncio, "current_task", lambda: None)
+        locks = KeyedLock(reentrant=True)
+        peak = 0
+        inside = 0
+
+        async def worker() -> None:
+            nonlocal peak, inside
+            async with locks.hold("k"):
+                inside += 1
+                peak = max(peak, inside)
+                await asyncio.sleep(0)
+                inside -= 1
+
+        await asyncio.gather(worker(), worker())
+
+        assert peak == 1, "the lock let two callers in at once"
+
+    async def test_a_fresh_key_is_really_acquired(self) -> None:
+        locks = KeyedLock(reentrant=True)
+        async with locks.hold("fresh"):
+            assert locks.is_held_by_current_task("fresh")
