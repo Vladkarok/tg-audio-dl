@@ -83,3 +83,15 @@ def patch_blocking_io_helpers(monkeypatch, request):
 
     monkeypatch.setattr(s3_module, "_run_blocking", helper)
     monkeypatch.setattr(downloader_module, "_run_blocking", helper)
+
+
+@pytest.fixture(autouse=True)
+def no_finish_delay(monkeypatch):
+    """Skip the pause before a finished progress message is deleted.
+
+    The pause is for people reading the chat; tests assert the sequence, not
+    the wait. Patching the module constant keeps asyncio.sleep untouched.
+    """
+    from src.bot import delivery
+
+    monkeypatch.setattr(delivery, "FINISH_DELAY_SECONDS", 0.0)

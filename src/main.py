@@ -17,6 +17,7 @@ from telegram.ext import (
     MessageHandler,
 )
 
+from src.bot.captions import CHAPTER_PAGE_CALLBACK_PATTERN
 from src.bot.filters import MediaURLFilter
 from src.bot.handlers import (
     handle_chapter_page_callback,
@@ -312,7 +313,11 @@ def build_application(settings: Settings) -> Application[Any, Any, Any, Any, Any
     app.add_handler(CommandHandler("refresh", handle_refresh))
     app.add_handler(CommandHandler("chapters", handle_chapters))
     app.add_handler(CommandHandler("timestamps", handle_timestamps))
-    app.add_handler(CallbackQueryHandler(handle_chapter_page_callback, pattern=r"^cp:"))
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_chapter_page_callback, pattern=CHAPTER_PAGE_CALLBACK_PATTERN
+        )
+    )
     app.add_handler(MessageHandler(MediaURLFilter(), handle_url))
 
     # Catch-all so pool/network errors are logged, not silently swallowed.

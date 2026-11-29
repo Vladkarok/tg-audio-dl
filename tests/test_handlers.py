@@ -1,6 +1,7 @@
 """Tests for src/bot/handlers.py — written first (TDD RED phase)."""
 
 import asyncio
+import sys
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
@@ -8,16 +9,19 @@ from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 import pytest
 from telegram.error import BadRequest
 
+import src.bot.captions as captions_module
+import src.bot.guard as guard_module
 import src.bot.handlers as handlers_module
-from src.bot.handlers import (
-    _RATE_LIMIT_CLEANUP_INTERVAL,
+from src.bot.captions import (
     _build_audio_message,
     _build_caption_result,
     _build_chapter_pages,
     _extract_chapter_page_title,
     _format_timestamp,
     _normalize_chapters,
-    _user_request_times,
+)
+from src.bot.guard import _RATE_LIMIT_CLEANUP_INTERVAL, _user_request_times
+from src.bot.handlers import (
     handle_chapter_page_callback,
     handle_chapters,
     handle_help,
@@ -34,15 +38,32 @@ from src.downloader.client import (
     TrackMetadata,
     VideoUnavailableError,
 )
+from tests.fakes import spy_cache
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
+# Where test "downloads" live: a real per-test directory, so the cache and the
+# upload see an existing file the way they do in production.
+_MEDIA_DIR = Path("/nonexistent")
+
+
+@pytest.fixture(autouse=True)
+def _media_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_MEDIA_DIR", tmp_path)
+
+
+def _media_file(video_id: str) -> Path:
+    path = _MEDIA_DIR / f"{video_id}.m4a"
+    path.write_bytes(b"fake audio")
+    return path
+
+
 def make_download_result(video_id="dQw4w9WgXcQ", title="Test Song"):
     return DownloadResult(
-        file_path=Path(f"/tmp/{video_id}.m4a"),
+        file_path=_media_file(video_id),
         video_id=video_id,
         title=title,
         artist="Test Artist",
@@ -88,17 +109,7 @@ def make_context(
         downloader.download = AsyncMock(return_value=[make_download_result()])
 
     if cache is None:
-        cache = MagicMock()
-        cache.exists = AsyncMock(return_value=False)
-        cache.get = AsyncMock(return_value=None)
-        cache.put = AsyncMock(return_value=Path("/tmp/dQw4w9WgXcQ.m4a"))
-        cache.get_file_id = AsyncMock(return_value=None)
-        cache.store_file_id = AsyncMock()
-        cache.get_chapters = AsyncMock(return_value=None)
-        cache.store_chapters = AsyncMock()
-        cache.get_manual_chapters = AsyncMock(return_value=None)
-        cache.store_manual_chapters = AsyncMock()
-        cache.delete_manual_chapters = AsyncMock(return_value=False)
+        cache = spy_cache()
 
     context = MagicMock()
     context.bot = MagicMock()
@@ -173,7 +184,7 @@ class TestHandleUrlCacheHit:
         cached_file.write_bytes(b"fake audio data")
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=cached_file)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -198,7 +209,7 @@ class TestHandleUrlFileIdCaching:
     async def test_cache_hit_with_file_id_sends_by_file_id(self, tmp_path):
         """Cache hit with stored file_id: bot.send_audio called with audio=file_id string."""
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_file_id = AsyncMock(return_value="AgACAgIA_cached_file_id")
         cache.get = AsyncMock(return_value=tmp_path / "dQw4w9WgXcQ.m4a")
@@ -231,7 +242,7 @@ class TestHandleUrlFileIdCaching:
         overflowing_chapters = tuple((i * 60, long_name) for i in range(15))
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_file_id = AsyncMock(return_value="AgACAgIA_cached_file_id")
         cache.get = AsyncMock(return_value=tmp_path / "dQw4w9WgXcQ.m4a")
@@ -256,7 +267,7 @@ class TestHandleUrlFileIdCaching:
     async def test_cache_hit_with_file_id_no_chapter_index_when_fits(self, tmp_path):
         """File_id resend path: send_message NOT called when chapters fit in caption."""
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_file_id = AsyncMock(return_value="AgACAgIA_cached_file_id")
         cache.get = AsyncMock(return_value=tmp_path / "dQw4w9WgXcQ.m4a")
@@ -290,7 +301,7 @@ class TestHandleUrlFileIdCaching:
         overflowing_chapters = tuple((i * 60, long_name) for i in range(15))
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_file_id = AsyncMock(return_value="AgACAgIA_cached_file_id")
         cache.get = AsyncMock(return_value=tmp_path / "dQw4w9WgXcQ.m4a")
@@ -325,7 +336,7 @@ class TestHandleUrlFileIdCaching:
         cached_file.write_bytes(b"fake audio data")
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=cached_file)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -362,7 +373,7 @@ class TestHandleUrlFileIdCaching:
         )
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=False)
         cache.put = AsyncMock(return_value=audio_file)
         cache.store_file_id = AsyncMock()
@@ -393,7 +404,7 @@ class TestHandleUrlCacheHitUX:
         cached_file.write_bytes(b"fake audio data")
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=cached_file)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -476,7 +487,7 @@ class TestHandleUrlCacheMiss:
         cached_file.write_bytes(b"audio")
 
         stored: set[str] = set()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(side_effect=lambda vid: vid in stored)
         cache.get = AsyncMock(return_value=cached_file)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -505,7 +516,7 @@ class TestHandleUrlCacheMiss:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.handlers._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
         ):
             await asyncio.gather(
                 handle_url(make_update(), context),
@@ -523,7 +534,7 @@ class TestHandleUrlChapterPagesOnDownload:
 
     def _result_with_chapters(self):
         return DownloadResult(
-            file_path=Path("/tmp/dQw4w9WgXcQ.m4a"),
+            file_path=_media_file("dQw4w9WgXcQ"),
             video_id="dQw4w9WgXcQ",
             title="Long Pod",
             artist=None,
@@ -555,7 +566,7 @@ class TestHandleUrlChapterPagesOnDownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.handlers._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
         ):
             await handle_url(update, context)
 
@@ -579,7 +590,7 @@ class TestHandleUrlChapterPagesOnDownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.handlers._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
         ):
             await handle_url(update, context)
 
@@ -751,7 +762,7 @@ class TestHandleUrlRateLimit:
             _user_request_times[uid] = [now - 120]
 
         # Force cleanup by setting counter near threshold
-        handlers_module._rate_limit_request_count = _RATE_LIMIT_CLEANUP_INTERVAL - 1
+        guard_module._rate_limit_request_count = _RATE_LIMIT_CLEANUP_INTERVAL - 1
 
         update = make_update(user_id=99999)
         context = make_context(rate_limit=5)
@@ -1002,7 +1013,7 @@ class TestHandleRedownload:
         audio_file.write_bytes(b"audio")
 
         update = make_update(text="/redownload https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.evict = AsyncMock()
         cache.exists = AsyncMock(return_value=False)
         cache.put = AsyncMock(return_value=audio_file)
@@ -1073,7 +1084,7 @@ class TestHandleRedownload:
         update = make_update(
             user_id=user_id, text="/redownload https://youtu.be/dQw4w9WgXcQ"
         )
-        cache = MagicMock()
+        cache = spy_cache()
         cache.evict = AsyncMock()
         context = make_context(cache=cache, rate_limit=5)
 
@@ -1091,7 +1102,7 @@ class TestHandleRedownload:
                 "https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
             )
         )
-        cache = MagicMock()
+        cache = spy_cache()
         cache.evict = AsyncMock()
         cache.exists = AsyncMock(return_value=False)
         cache.put = AsyncMock(return_value=Path("/tmp/x.m4a"))
@@ -1116,7 +1127,7 @@ class TestHandleRedownload:
         audio_file.write_bytes(b"audio")
 
         update = make_update(text="/redownload https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.evict = AsyncMock(side_effect=RuntimeError("s3 down"))
         cache.exists = AsyncMock(return_value=False)
         cache.put = AsyncMock(return_value=audio_file)
@@ -1157,7 +1168,7 @@ class TestHandleRedownload:
         cached.write_bytes(b"audio")
 
         stored = {"dQw4w9WgXcQ"}
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(side_effect=lambda vid: vid in stored)
         cache.get = AsyncMock(return_value=cached)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -1182,7 +1193,7 @@ class TestHandleRedownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.handlers._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
         ):
             await asyncio.gather(
                 handle_url(make_update(), context),
@@ -1207,7 +1218,7 @@ class TestHandleRefresh:
         audio_file.write_bytes(b"audio")
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=False)
         cache.evict = AsyncMock()
         cache.put = AsyncMock(return_value=audio_file)
@@ -1255,7 +1266,7 @@ class TestHandleRefresh:
         old_chapters = ((0, "Intro"), (60, "Chorus"))
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=audio_file)
         cache.get_file_id = AsyncMock(return_value="AgACAg_cached_fid")
@@ -1294,7 +1305,7 @@ class TestHandleRefresh:
         audio_file.write_bytes(b"audio")
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=audio_file)
         cache.get_file_id = AsyncMock(return_value="AgACAg_cached_fid")
@@ -1371,7 +1382,7 @@ class TestHandleRefresh:
         )
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=audio_file)
         cache.get_file_id = AsyncMock(return_value="AgACAg_cached_fid")
@@ -1411,7 +1422,7 @@ class TestHandleRefresh:
         old_chapters = ((0, "Old Intro"), (60, "Old Chorus"))
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=audio_file)
         cache.get_file_id = AsyncMock(return_value="AgACAg_cached_fid")
@@ -1447,7 +1458,7 @@ class TestHandleRefresh:
         audio_file.write_bytes(b"audio")
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_chapters = AsyncMock(return_value=None)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -1484,7 +1495,7 @@ class TestHandleRefresh:
                 "https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
             )
         )
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock()
         downloader = MagicMock()
         downloader.fetch_metadata = AsyncMock()
@@ -1535,7 +1546,7 @@ class TestHandleRefresh:
         new_chapters = ((0, "New"), (30, "Fresh"))
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=audio_file)
         cache.get_file_id = AsyncMock(return_value="AgACAg_stale_fid")
@@ -1580,7 +1591,7 @@ class TestHandleRefresh:
         audio_file.write_bytes(b"fresh audio")
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         # Stale-cache state: metadata says hit, but file retrieval fails.
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=None)
@@ -1660,7 +1671,7 @@ class TestHandleChapters:
         assert long_name in pages[0].caption
         assert "1:00 - Next" in pages[1].caption
         assert long_name not in pages[1].caption
-        assert all(len(page.caption) <= handlers_module._CAPTION_MAX for page in pages)
+        assert all(len(page.caption) <= captions_module._CAPTION_MAX for page in pages)
 
     def test_chapter_pages_reject_single_entry_that_cannot_fit(self):
         too_long_name = "A" * 970
@@ -1685,7 +1696,7 @@ class TestHandleChapters:
 
     async def test_chapters_cache_miss_does_not_download(self):
         update = make_update(text="/chapters https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=False)
         downloader = MagicMock()
         downloader.fetch_metadata = AsyncMock()
@@ -1704,7 +1715,7 @@ class TestHandleChapters:
         chapters = tuple((i * 60, f"Chapter {i}") for i in range(80))
 
         update = make_update(text="/chapters https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_chapters = AsyncMock(return_value=chapters)
         cache.get = AsyncMock(return_value=Path("/tmp/dQw4w9WgXcQ.m4a"))
@@ -1743,7 +1754,7 @@ class TestHandleChapters:
         chapters = tuple((i * 60, f"Chapter {i}") for i in range(80))
 
         update = make_update(text="/chapters https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_chapters = AsyncMock(return_value=chapters)
         cache.get = AsyncMock(return_value=Path("/tmp/dQw4w9WgXcQ.m4a"))
@@ -1784,7 +1795,7 @@ class TestHandleChapters:
         status.delete = AsyncMock()
         update.message.reply_text = AsyncMock(return_value=status)
 
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_chapters = AsyncMock(return_value=None)
         cache.store_chapters = AsyncMock()
@@ -1829,7 +1840,7 @@ class TestHandleChapterPageCallback:
         )
         update.callback_query = query
 
-        cache = MagicMock()
+        cache = spy_cache()
         cache.get_chapters = AsyncMock(return_value=chapters)
         context = make_context(cache=cache)
         context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
@@ -1862,7 +1873,7 @@ class TestHandleChapterPageCallback:
         query.edit_message_caption = AsyncMock(side_effect=edit_caption)
         update.callback_query = query
 
-        cache = MagicMock()
+        cache = spy_cache()
         cache.get_chapters = AsyncMock(return_value=chapters)
         context = make_context(cache=cache)
         context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
@@ -1887,7 +1898,7 @@ class TestHandleChapterPageCallback:
         await lock.acquire()
         handlers_module._chapter_page_edit_locks[(999, 42)] = lock
 
-        cache = MagicMock()
+        cache = spy_cache()
         cache.get_chapters = AsyncMock()
         context = make_context(cache=cache)
         context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
@@ -1917,7 +1928,7 @@ class TestHandleChapterPageCallback:
         )
         update.callback_query = query
 
-        cache = MagicMock()
+        cache = spy_cache()
         cache.get_chapters = AsyncMock(return_value=chapters)
         context = make_context(cache=cache)
         context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
@@ -1932,184 +1943,6 @@ class TestHandleChapterPageCallback:
 # ---------------------------------------------------------------------------
 # Existing tests
 # ---------------------------------------------------------------------------
-
-
-class TestSendAudioChapterIndex:
-    async def test_send_audio_sends_index_reply_when_overflow(self, tmp_path):
-        """When chapters overflow caption, a chapter index reply is sent."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from src.bot.handlers import _send_audio
-        from src.bot.progress import ProgressManager
-
-        audio_file = tmp_path / "test.m4a"
-        audio_file.write_bytes(b"fake")
-
-        long_name = "A" * 80
-        # 15 chapters × ~90 chars ≈ 1363 > 1024 → triggers Tier 2 overflow
-        chapters = tuple((i * 60, long_name) for i in range(15))
-        result = DownloadResult(
-            file_path=audio_file,
-            video_id="abc123",
-            title="My Podcast",
-            artist=None,
-            duration_seconds=600,
-            thumbnail_url=None,
-            file_size_bytes=4,
-            chapters=chapters,
-        )
-
-        bot = MagicMock()
-        sent_msg = MagicMock()
-        sent_msg.message_id = 42
-        bot.send_audio = AsyncMock(return_value=sent_msg)
-        bot.send_message = AsyncMock(return_value=MagicMock(message_id=43))
-
-        progress = MagicMock(spec=ProgressManager)
-        progress.set_step = AsyncMock()
-        progress.start_animation = AsyncMock()
-        progress.start_upload_animation = AsyncMock()
-
-        with patch("src.bot.handlers._extract_thumbnail", return_value=None):
-            await _send_audio(
-                bot, chat_id=999, result=result, progress=progress, paginate=False
-            )
-
-        bot.send_message.assert_called()
-        call_kwargs = bot.send_message.call_args
-        assert call_kwargs.kwargs.get("reply_to_message_id") == 42
-
-    async def test_send_audio_no_index_reply_when_caption_fits(self, tmp_path):
-        """When chapters fit in caption, no send_message is called."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from src.bot.handlers import _send_audio
-        from src.bot.progress import ProgressManager
-
-        audio_file = tmp_path / "test.m4a"
-        audio_file.write_bytes(b"fake")
-
-        chapters = ((0, "Intro"), (60, "Chorus"))
-        result = DownloadResult(
-            file_path=audio_file,
-            video_id="abc123",
-            title="Short Song",
-            artist=None,
-            duration_seconds=120,
-            thumbnail_url=None,
-            file_size_bytes=4,
-            chapters=chapters,
-        )
-
-        bot = MagicMock()
-        bot.send_audio = AsyncMock(return_value=MagicMock(message_id=10))
-        bot.send_message = AsyncMock()
-
-        progress = MagicMock(spec=ProgressManager)
-        progress.set_step = AsyncMock()
-        progress.start_animation = AsyncMock()
-        progress.start_upload_animation = AsyncMock()
-
-        with patch("src.bot.handlers._extract_thumbnail", return_value=None):
-            await _send_audio(
-                bot, chat_id=999, result=result, progress=progress, paginate=False
-            )
-
-        bot.send_message.assert_not_called()
-
-    async def test_send_audio_chapter_index_failure_swallowed(self, tmp_path):
-        """send_message failure for chapter index does not propagate out of _send_audio."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from telegram.error import NetworkError
-
-        from src.bot.handlers import _send_audio
-        from src.bot.progress import ProgressManager
-
-        audio_file = tmp_path / "test.m4a"
-        audio_file.write_bytes(b"fake")
-
-        long_name = "A" * 80
-        chapters = tuple((i * 60, long_name) for i in range(15))
-        result = DownloadResult(
-            file_path=audio_file,
-            video_id="abc123",
-            title="My Podcast",
-            artist=None,
-            duration_seconds=600,
-            thumbnail_url=None,
-            file_size_bytes=4,
-            chapters=chapters,
-        )
-
-        bot = MagicMock()
-        bot.send_audio = AsyncMock(return_value=MagicMock(message_id=99))
-        bot.send_message = AsyncMock(side_effect=NetworkError("timeout"))
-
-        progress = MagicMock(spec=ProgressManager)
-        progress.set_step = AsyncMock()
-        progress.start_animation = AsyncMock()
-        progress.start_upload_animation = AsyncMock()
-
-        # Must not raise even though send_message always fails
-        with patch("src.bot.handlers._extract_thumbnail", return_value=None):
-            await _send_audio(
-                bot, chat_id=999, result=result, progress=progress, paginate=False
-            )
-
-        # send_audio still succeeded
-        bot.send_audio.assert_called_once()
-
-    async def test_send_chapter_index_continues_after_chunk_failure(self, tmp_path):
-        """Each chunk is attempted independently — one failure does not drop the rest."""
-        from unittest.mock import AsyncMock, MagicMock, patch
-
-        from telegram.error import NetworkError
-
-        from src.bot.handlers import _send_audio
-        from src.bot.progress import ProgressManager
-
-        audio_file = tmp_path / "test.m4a"
-        audio_file.write_bytes(b"fake")
-
-        # Tier 4: 90 chapters with 100-char names → multiple index chunks (~3 at 4096 each)
-        chapters = tuple((i * 60, f"Chapter {'X' * 100} {i}") for i in range(90))
-        result = DownloadResult(
-            file_path=audio_file,
-            video_id="abc123",
-            title="Podcast",
-            artist=None,
-            duration_seconds=5400,
-            thumbnail_url=None,
-            file_size_bytes=4,
-            chapters=chapters,
-        )
-
-        call_count = 0
-
-        async def fail_first_then_succeed(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise NetworkError("timeout")
-            return MagicMock(message_id=100 + call_count)
-
-        bot = MagicMock()
-        bot.send_audio = AsyncMock(return_value=MagicMock(message_id=55))
-        bot.send_message = AsyncMock(side_effect=fail_first_then_succeed)
-
-        progress = MagicMock(spec=ProgressManager)
-        progress.set_step = AsyncMock()
-        progress.start_animation = AsyncMock()
-        progress.start_upload_animation = AsyncMock()
-
-        with patch("src.bot.handlers._extract_thumbnail", return_value=None):
-            await _send_audio(
-                bot, chat_id=999, result=result, progress=progress, paginate=False
-            )
-
-        # send_message must have been called more than once (continued after failure)
-        assert bot.send_message.call_count > 1
 
 
 # ---------------------------------------------------------------------------
@@ -2306,31 +2139,6 @@ class TestManualChaptersPrecedence:
         caption = context.bot.send_audio.await_args.kwargs["caption"]
         assert "Closer" in caption
         assert "Upstream" not in caption
-
-    async def test_empty_manual_override_suppresses_upstream_chapters(self):
-        context = make_context()
-        cache = context.bot_data["cache"]
-        cache.get_chapters = AsyncMock(return_value=((0, "Upstream"),))
-        cache.get_manual_chapters = AsyncMock(return_value=())
-
-        assert await handlers_module._effective_chapters(cache, "dQw4w9WgXcQ") is None
-
-    async def test_upstream_used_when_no_manual_set(self):
-        context = make_context()
-        cache = context.bot_data["cache"]
-        cache.get_chapters = AsyncMock(return_value=((0, "Upstream"),))
-
-        result = await handlers_module._effective_chapters(cache, "dQw4w9WgXcQ")
-        assert result == ((0, "Upstream"),)
-
-    async def test_manual_read_failure_falls_back_to_upstream(self):
-        context = make_context()
-        cache = context.bot_data["cache"]
-        cache.get_chapters = AsyncMock(return_value=((0, "Upstream"),))
-        cache.get_manual_chapters = AsyncMock(side_effect=OSError("gone"))
-
-        result = await handlers_module._effective_chapters(cache, "dQw4w9WgXcQ")
-        assert result == ((0, "Upstream"),)
 
 
 class TestTimestampsByReply:
@@ -2529,3 +2337,124 @@ class TestHelpTextScoping:
         text = update.message.reply_text.await_args.args[0]
         assert "/timestamps" not in text
         assert "/refresh" in text
+
+
+# ---------------------------------------------------------------------------
+# Paths the delivery refactor changed on purpose
+# ---------------------------------------------------------------------------
+
+_VID = "dQw4w9WgXcQ"
+
+
+async def _seeded_cache(tmp_path: Path, *, audio=True, file_id=None, chapters=None):
+    cache = spy_cache()
+    if audio:
+        path = tmp_path / f"{_VID}.m4a"
+        path.write_bytes(b"cached audio")
+        await cache.put(_VID, path)
+    if file_id is not None:
+        await cache.store_file_id(_VID, file_id)
+    if chapters is not None:
+        await cache.store_chapters(_VID, chapters)
+    return cache
+
+
+def _uploaded(file_id: str = "FRESH_FILE_ID") -> MagicMock:
+    sent = MagicMock(message_id=5)
+    sent.audio.file_id = file_id
+    return sent
+
+
+class TestChaptersFileIdFallback:
+    """/chapters used to raise when its file_id send failed; now it uploads."""
+
+    async def test_a_failed_file_id_send_falls_back_to_an_upload(self, tmp_path):
+        from telegram.error import NetworkError
+
+        cache = await _seeded_cache(
+            tmp_path, file_id="STALE", chapters=((0, "Intro"), (60, "Main"))
+        )
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+        context.bot.send_audio = AsyncMock(side_effect=[NetworkError("x"), _uploaded()])
+
+        with (
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch(
+                "src.bot.handlers._extract_audio_metadata",
+                return_value=("Song", "Artist"),
+            ),
+        ):
+            await handle_chapters(make_update(text=f"/chapters {_TS_URL}"), context)
+
+        assert context.bot.send_audio.await_count == 2
+        upload = context.bot.send_audio.await_args_list[1].kwargs
+        assert upload["title"] == "Song"
+        assert upload["caption"].startswith("🎵 Song")
+        assert await cache.get_file_id(_VID) == "FRESH_FILE_ID"
+
+    async def test_no_file_after_a_failed_file_id_send_says_so(self, tmp_path):
+        from telegram.error import NetworkError
+
+        cache = await _seeded_cache(
+            tmp_path, audio=False, file_id="STALE", chapters=((0, "Intro"),)
+        )
+        cache.exists = AsyncMock(return_value=True)  # the sidecars outlived the audio
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+        context.bot_data["downloader"].fetch_metadata = AsyncMock(
+            return_value=TrackMetadata(video_id=_VID, title="Song", chapters=None)
+        )
+        context.bot.send_audio = AsyncMock(side_effect=NetworkError("x"))
+        update = make_update(text=f"/chapters {_TS_URL}")
+
+        await handle_chapters(update, context)
+
+        # The stored file_id was tried first, as before the refactor.
+        context.bot.send_audio.assert_awaited_once()
+        assert context.bot.send_audio.await_args.kwargs["audio"] == "STALE"
+        update.message.reply_text.assert_awaited_with("Cached audio file is missing.")
+
+
+class TestCacheHitTitle:
+    """Every cache-hit send titles the track by the same rule."""
+
+    @pytest.mark.parametrize(
+        "tag_title",
+        [None, "https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
+        ids=["no-title-tag", "url-shaped-tag"],
+    )
+    async def test_unusable_title_tag_falls_back_to_the_video_id(
+        self, tmp_path, tag_title
+    ):
+        cache = await _seeded_cache(tmp_path)
+        context = make_context(cache=cache)
+        context.bot.send_audio = AsyncMock(return_value=_uploaded())
+
+        with (
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch(
+                "src.bot.handlers._extract_audio_metadata",
+                return_value=(tag_title, None),
+            ),
+        ):
+            await handle_url(make_update(text=_TS_URL), context)
+
+        sent = context.bot.send_audio.await_args.kwargs
+        assert sent["title"] == _VID
+        assert sent["caption"].startswith(f"🎵 {_VID}")
+        assert "Unknown Title" not in sent["caption"]
+
+
+class TestCacheHitReadFailure:
+    async def test_a_failed_cache_read_still_resends_the_file_id(self, tmp_path):
+        """A transient read error must not cost a file_id send that works."""
+        cache = await _seeded_cache(tmp_path, file_id="GOOD_FILE_ID")
+        cache.get = AsyncMock(side_effect=OSError("utime failed"))
+        context = make_context(cache=cache)
+        context.bot.send_audio = AsyncMock(return_value=_uploaded())
+
+        await handle_url(make_update(text=_TS_URL), context)
+
+        context.bot.send_audio.assert_awaited_once()
+        assert context.bot.send_audio.await_args.kwargs["audio"] == "GOOD_FILE_ID"
