@@ -5,7 +5,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Final, TypedDict
 from urllib.parse import urlsplit
 
 from pydantic import ValidationError
@@ -200,10 +200,28 @@ _EDITOR_COMMANDS: tuple[tuple[str, str], ...] = (
     ("timestamps", "Set chapter timestamps by hand"),
 )
 
+
+class _RequestTimeouts(TypedDict):
+    """Per-call timeout overrides, keyed as Bot methods name their kwargs.
+
+    A TypedDict rather than a dict[str, float]: unpacked with ``**``, mypy
+    checks each key against the method's parameters, so a typo is an error
+    instead of an unexpected keyword at startup.
+    """
+
+    read_timeout: float
+    write_timeout: float
+    connect_timeout: float
+
+
 # The menu is a nicety and must never hold up polling. Without these, the calls
 # inherit TELEGRAM_READ/WRITE_TIMEOUT_SECONDS (300s by default) and an unhealthy
 # endpoint keeps the bot offline for minutes at startup.
-_COMMAND_TIMEOUTS = {"read_timeout": 10, "write_timeout": 10, "connect_timeout": 10}
+_COMMAND_TIMEOUTS: Final[_RequestTimeouts] = {
+    "read_timeout": 10,
+    "write_timeout": 10,
+    "connect_timeout": 10,
+}
 
 
 async def _register_commands(
