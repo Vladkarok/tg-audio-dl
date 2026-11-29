@@ -8,8 +8,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telegram.error import NetworkError
 
-from src.bot.captions import AudioMessage, _build_audio_message
+from src.bot.captions import AudioMessage, build_audio_message
 from src.bot.delivery import Track, finish, send_track
+from src.bot.media import AudioTags
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.cache.memory import InMemoryCache
 
@@ -48,10 +49,9 @@ def _audio(tmp_path: Path) -> Path:
 @pytest.fixture(autouse=True)
 def _no_media_parsing():
     with (
-        patch("src.bot.delivery._extract_thumbnail", return_value=None),
         patch(
-            "src.bot.delivery._extract_audio_metadata",
-            return_value=("Tag Title", "Tag Artist"),
+            "src.bot.delivery.read_tags",
+            return_value=AudioTags("Tag Title", "Tag Artist"),
         ),
     ):
         yield
@@ -222,7 +222,7 @@ class TestWhichFileIsUploaded:
 class TestChapterIndexFollowUps:
     async def test_overflow_sends_the_index_as_a_reply(self, tmp_path: Path) -> None:
         bot = _bot(sent_id=42)
-        message = _build_audio_message("My Podcast", OVERFLOW, VID, paginate=False)
+        message = build_audio_message("My Podcast", OVERFLOW, VID, paginate=False)
         assert message.index_messages  # sanity: this set overflows the caption
 
         await send_track(
@@ -238,7 +238,7 @@ class TestChapterIndexFollowUps:
 
     async def test_a_caption_that_fits_sends_no_index(self, tmp_path: Path) -> None:
         bot = _bot()
-        message = _build_audio_message(
+        message = build_audio_message(
             "Song", ((0, "A"), (60, "B")), VID, paginate=False
         )
 
@@ -258,7 +258,7 @@ class TestChapterIndexFollowUps:
     ) -> None:
         bot = _bot()
         bot.send_message = AsyncMock(side_effect=NetworkError("timeout"))
-        message = _build_audio_message("My Podcast", OVERFLOW, VID, paginate=False)
+        message = build_audio_message("My Podcast", OVERFLOW, VID, paginate=False)
 
         sent = await send_track(
             bot,
@@ -285,7 +285,7 @@ class TestChapterIndexFollowUps:
             return MagicMock(message_id=100 + calls)
 
         bot.send_message = AsyncMock(side_effect=fail_first)
-        message = _build_audio_message("Podcast", MANY, VID, paginate=False)
+        message = build_audio_message("Podcast", MANY, VID, paginate=False)
 
         await send_track(
             bot,
@@ -302,7 +302,7 @@ class TestChapterIndexFollowUps:
         cache = InMemoryCache()
         await cache.store_file_id(VID, "OLD_FILE_ID")
         bot = _bot(sent_id=7)
-        message = _build_audio_message("My Podcast", OVERFLOW, VID, paginate=False)
+        message = build_audio_message("My Podcast", OVERFLOW, VID, paginate=False)
 
         await send_track(
             bot,

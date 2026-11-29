@@ -26,10 +26,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from telegram import Bot, Message
+from telegram import Bot, InputFile, Message
 
 from src.bot.captions import AudioMessage
-from src.bot.media import _extract_audio_metadata, _extract_thumbnail
+from src.bot.media import read_tags
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.cache.base import CacheBackend
 from src.utils.sanitize import sanitize_filename
@@ -227,10 +227,10 @@ async def _upload(
     if progress is not None:
         await progress.set_step(Step.PROCESSING, StepStatus.ACTIVE)
         await progress.start_animation(Step.PROCESSING)
-    artist = track.artist
-    if artist is None:
-        _, artist = _extract_audio_metadata(path)
-    thumbnail = _extract_thumbnail(path)
+    tags = read_tags(path)
+    artist = track.artist if track.artist is not None else tags.artist
+    cover = tags.thumbnail_jpeg()
+    thumbnail = InputFile(cover, filename="cover.jpg") if cover else None
     safe_filename = sanitize_filename(track.title) or track.video_id
     if progress is not None:
         await progress.set_step(Step.PROCESSING, StepStatus.DONE)

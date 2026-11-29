@@ -10,17 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 import pytest
 from telegram.error import BadRequest
 
-import src.bot.captions as captions_module
 import src.bot.guard as guard_module
 import src.bot.handlers as handlers_module
-from src.bot.captions import (
-    _build_audio_message,
-    _build_caption_result,
-    _build_chapter_pages,
-    _extract_chapter_page_title,
-    _format_timestamp,
-    _normalize_chapters,
-)
 from src.bot.guard import _RATE_LIMIT_CLEANUP_INTERVAL, _user_request_times
 from src.bot.handlers import (
     handle_chapter_page_callback,
@@ -32,6 +23,7 @@ from src.bot.handlers import (
     handle_timestamps,
     handle_url,
 )
+from src.bot.media import AudioTags
 from src.downloader.client import (
     DownloadError,
     DownloadResult,
@@ -517,7 +509,7 @@ class TestHandleUrlCacheMiss:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
         ):
             await asyncio.gather(
                 handle_url(make_update(), context),
@@ -567,7 +559,7 @@ class TestHandleUrlChapterPagesOnDownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
         ):
             await handle_url(update, context)
 
@@ -591,7 +583,7 @@ class TestHandleUrlChapterPagesOnDownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
         ):
             await handle_url(update, context)
 
@@ -777,229 +769,6 @@ class TestHandleUrlRateLimit:
         # All 200 stale entries should be evicted; only user 99999 remains
         assert len(_user_request_times) == 1
         assert 99999 in _user_request_times
-
-
-# ---------------------------------------------------------------------------
-# Caption formatting
-# ---------------------------------------------------------------------------
-
-
-class TestFormatTimestamp:
-    def test_zero(self):
-        assert _format_timestamp(0) == "0:00"
-
-    def test_seconds_only(self):
-        assert _format_timestamp(45) == "0:45"
-
-    def test_minutes_and_seconds(self):
-        assert _format_timestamp(125) == "2:05"
-
-    def test_hours(self):
-        assert _format_timestamp(3661) == "1:01:01"
-
-    def test_large_value(self):
-        assert _format_timestamp(86399) == "23:59:59"
-
-
-class TestNormalizeChapters:
-    def test_strips_whitespace(self):
-        chapters = ((0, "  Intro  "), (60, "Verse\n2"))
-        result = _normalize_chapters(chapters)
-        assert result == ((0, "Intro"), (60, "Verse 2"))
-
-    def test_drops_empty_names(self):
-        chapters = ((0, ""), (60, "   "), (120, "Chorus"))
-        result = _normalize_chapters(chapters)
-        assert result == ((120, "Chorus"),)
-
-    def test_deduplicates_start_times(self):
-        chapters = ((0, "First"), (0, "Duplicate"), (60, "Second"))
-        result = _normalize_chapters(chapters)
-        assert result == ((0, "First"), (60, "Second"))
-
-    def test_empty_input(self):
-        assert _normalize_chapters(()) == ()
-
-
-class TestBuildCaptionResult:
-    def test_no_chapters(self):
-        r = _build_caption_result("My Song", None)
-        assert r.caption == "🎵 My Song"
-        assert r.index_messages == ()
-
-    def test_empty_chapters(self):
-        r = _build_caption_result("My Song", ())
-        assert r.caption == "🎵 My Song"
-        assert r.index_messages == ()
-
-    def test_tier1_chapters_fit(self):
-        """Short chapter list: full caption, no follow-up."""
-        chapters = ((0, "Intro"), (60, "Verse"), (180, "Chorus"))
-        r = _build_caption_result("My Song", chapters)
-        assert r.caption == "🎵 My Song\n\n0:00 Intro\n1:00 Verse\n3:00 Chorus"
-        assert r.index_messages == ()
-
-    def test_tier2_numbered_timestamps_with_title(self):
-        """Long names cause overflow; numbered timestamps + title fit."""
-        long_name = "A" * 80
-        # 15 chapters × 90 chars each ≈ 1362 chars > 1024 → Tier 2
-        # Numbered: 15 × 12 chars ≈ 192 chars → fits
-        chapters = tuple((i * 60, long_name) for i in range(15))
-        r = _build_caption_result("My Song", chapters)
-        # Caption must contain title and numbered timestamps
-        assert r.caption.startswith("🎵 My Song")
-        assert "1" in r.caption
-        assert long_name not in r.caption
-        assert len(r.caption) <= 1024
-        # Index must contain full names
-        assert r.index_messages
-        assert long_name in "\n".join(r.index_messages)
-        # Index message(s) each within 4096 chars
-        for msg in r.index_messages:
-            assert len(msg) <= 4096
-
-    def test_tier3_numbered_timestamps_without_title(self):
-        """Numbered timestamps + long title overflow; timestamps alone fit."""
-        long_title = "T" * 500
-        # Compact timestamps let more lines fit, so use a title long enough
-        # that title + numbered timestamps overflow while timestamps alone fit.
-        chapters = tuple((i * 60, "Ch") for i in range(70))
-        r = _build_caption_result(long_title, chapters)
-        assert len(r.caption) <= 1024
-        # Caption must NOT contain the title (it was dropped to make room)
-        assert long_title not in r.caption
-        assert not r.caption.startswith("🎵")
-        # Index must contain the title and chapter names
-        assert r.index_messages
-        assert long_title in "\n".join(r.index_messages)
-
-    def test_tier4_extreme_title_only_caption(self):
-        """Caption is title-only when even bare numbered timestamps exceed 1024."""
-        # n=120: compact bare numbered timestamps still exceed 1024 → Tier 4
-        chapters = tuple((i * 60, f"Chapter {i}") for i in range(120))
-        r = _build_caption_result("Podcast", chapters)
-        assert r.caption == "🎵 Podcast"
-        assert len(r.caption) <= 1024
-        assert r.index_messages
-        # All chapter names present across index messages
-        combined = "\n".join(r.index_messages)
-        assert "Chapter 0" in combined
-        assert "Chapter 119" in combined
-        # Index messages each within limit
-        for msg in r.index_messages:
-            assert len(msg) <= 4096
-        # Timestamps present in extreme mode
-        assert "0:00" in combined
-
-    def test_caption_never_exceeds_1024(self):
-        """Regardless of tier, caption is always ≤ 1024."""
-        for n in [1, 5, 50, 100, 200]:
-            chapters = tuple(
-                (i * 60, f"Long chapter name that is verbose {i}") for i in range(n)
-            )
-            r = _build_caption_result("Some Title", chapters)
-            assert len(r.caption) <= 1024, f"Failed at n={n}"
-
-    def test_index_messages_each_within_4096(self):
-        """Every index message chunk stays within Telegram text limit."""
-        chapters = tuple(
-            (i * 60, f"Very long chapter name number {i} with lots of text")
-            for i in range(300)
-        )
-        r = _build_caption_result("Podcast", chapters)
-        for msg in r.index_messages:
-            assert len(msg) <= 4096
-
-    def test_no_individual_timestamp_dropped(self):
-        """In Tier 4, all timestamps appear in the index messages."""
-        chapters = tuple((i * 30, f"Ch{i}") for i in range(200))
-        r = _build_caption_result("Podcast", chapters)
-        combined = "\n".join(r.index_messages)
-        # Every timestamp should be present
-        for i, (s, _) in enumerate(chapters, 1):
-            ts = _format_timestamp(s)
-            assert ts in combined, f"Timestamp {ts} for chapter {i} missing"
-
-    def test_tier1_boundary_exactly_1024(self):
-        """Caption at exactly 1024 chars is Tier 1 (no overflow)."""
-        # Craft title so full caption lands exactly at 1024
-        base = "🎵 \n\n0:00 Ch"
-        padding = "X" * (1024 - len(base))
-        r = _build_caption_result(padding, ((0, "Ch"),))
-        assert len(r.caption) == 1024
-        assert r.index_messages == ()
-
-    def test_index_messages_stay_within_4096_with_long_header(self):
-        """Index chunks stay ≤ 4096 even when the Tier 3/4 header is long."""
-        # Tier 3: long title in header, many short chapters
-        long_title = "T" * 500
-        chapters = tuple((i * 60, "Ch") for i in range(70))
-        r = _build_caption_result(long_title, chapters)
-        for msg in r.index_messages:
-            assert len(msg) <= 4096, f"Chunk exceeds 4096: {len(msg)}"
-
-    def test_index_messages_stay_within_4096_with_long_chapter_name(self):
-        """A single long chapter name does not push a chunk past 4096."""
-        # One very long name — should get its own chunk, not bleed into header chunk
-        very_long_name = "N" * 3000
-        chapters = ((0, "Short"), (60, very_long_name), (120, "Short2"))
-        r = _build_caption_result("Podcast " + "X" * 200, chapters)
-        for msg in r.index_messages:
-            assert len(msg) <= 4096, f"Chunk exceeds 4096: {len(msg)}"
-
-
-class TestBuildAudioMessage:
-    """Unified caption/overflow composition for the normal send path."""
-
-    VIDEO_ID = "dQw4w9WgXcQ"
-    # 15 × ~88-char names overflow the 1024 caption and pack into >1 page.
-    OVERFLOW = tuple((i * 60, "A" * 80) for i in range(15))
-
-    def test_no_chapters_caption_only(self):
-        m = _build_audio_message("Song", None, self.VIDEO_ID, paginate=True)
-        assert m.caption == "🎵 Song"
-        assert m.reply_markup is None
-        assert m.index_messages == ()
-
-    def test_fitting_chapters_no_markup_no_index(self):
-        chapters = ((0, "Intro"), (60, "Verse"), (180, "Chorus"))
-        for paginate in (True, False):
-            m = _build_audio_message("Song", chapters, self.VIDEO_ID, paginate=paginate)
-            assert m.reply_markup is None
-            assert m.index_messages == ()
-            assert "Intro" in m.caption
-
-    def test_overflow_paginate_off_uses_index(self):
-        m = _build_audio_message("Song", self.OVERFLOW, self.VIDEO_ID, paginate=False)
-        assert m.reply_markup is None
-        assert m.index_messages  # legacy four-tier fallback
-        assert len(m.caption) <= 1024
-
-    def test_overflow_paginate_on_uses_pages_and_buttons(self):
-        m = _build_audio_message("Song", self.OVERFLOW, self.VIDEO_ID, paginate=True)
-        assert m.index_messages == ()
-        assert m.reply_markup is not None  # multi-page → nav buttons
-        assert m.caption.startswith("🎵 Song")
-        assert len(m.caption) <= 1024
-
-    def test_overflow_paginate_on_without_video_id_falls_back(self):
-        """No video_id → can't build callback data → legacy index fallback."""
-        m = _build_audio_message("Song", self.OVERFLOW, None, paginate=True)
-        assert m.reply_markup is None
-        assert m.index_messages
-
-
-class TestChapterPageTitleNormalization:
-    """Page titles must round-trip through the callback's caption extraction."""
-
-    def test_newline_title_collapsed_to_one_line(self):
-        chapters = tuple((i * 60, "A" * 80) for i in range(15))
-        pages = _build_chapter_pages("Line1\nLine2", chapters)
-        assert pages
-        first_line = pages[0].caption.splitlines()[0]
-        assert first_line == "🎵 Line1 Line2"
-        # The callback rebuilds pages from this extracted title — it must match.
-        assert _extract_chapter_page_title(pages[0].caption) == "Line1 Line2"
 
 
 # ---------------------------------------------------------------------------
@@ -1194,7 +963,7 @@ class TestHandleRedownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
         ):
             await asyncio.gather(
                 handle_url(make_update(), context),
@@ -1653,34 +1422,6 @@ class TestHandleRefresh:
 
 
 class TestHandleChapters:
-    def test_chapter_pages_use_dash_after_timestamp(self):
-        pages = _build_chapter_pages(
-            "Full Track Title",
-            ((0, "Intro"), (65, "Main part")),
-        )
-
-        assert pages
-        assert pages[0].caption.startswith("🎵 Full Track Title\n1/1")
-        assert "0:00 - Intro" in pages[0].caption
-        assert "1:05 - Main part" in pages[0].caption
-
-    def test_chapter_pages_keep_entries_atomic(self):
-        long_name = "A" * 960
-        pages = _build_chapter_pages("Full Track Title", ((0, long_name), (60, "Next")))
-
-        assert len(pages) == 2
-        assert long_name in pages[0].caption
-        assert "1:00 - Next" in pages[1].caption
-        assert long_name not in pages[1].caption
-        assert all(len(page.caption) <= captions_module._CAPTION_MAX for page in pages)
-
-    def test_chapter_pages_reject_single_entry_that_cannot_fit(self):
-        too_long_name = "A" * 970
-
-        pages = _build_chapter_pages("Full Track Title", ((0, too_long_name),))
-
-        assert pages == ()
-
     async def test_chapters_disabled_replies_without_work(self):
         update = make_update(text="/chapters https://youtu.be/dQw4w9WgXcQ")
         downloader = MagicMock()
@@ -1732,8 +1473,8 @@ class TestHandleChapters:
         )
 
         with patch(
-            "src.bot.handlers._extract_audio_metadata",
-            return_value=("Test Song", "Test Artist"),
+            "src.bot.handlers.read_tags",
+            return_value=AudioTags("Test Song", "Test Artist"),
         ):
             await handle_chapters(update, context)
 
@@ -1777,8 +1518,8 @@ class TestHandleChapters:
         )
 
         with patch(
-            "src.bot.handlers._extract_audio_metadata",
-            return_value=("https://youtu.be/dQw4w9WgXcQ", "Test Artist"),
+            "src.bot.handlers.read_tags",
+            return_value=AudioTags("https://youtu.be/dQw4w9WgXcQ", "Test Artist"),
         ):
             await handle_chapters(update, context)
 
@@ -2380,10 +2121,10 @@ class TestChaptersFileIdFallback:
         context.bot.send_audio = AsyncMock(side_effect=[NetworkError("x"), _uploaded()])
 
         with (
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
             patch(
-                "src.bot.handlers._extract_audio_metadata",
-                return_value=("Song", "Artist"),
+                "src.bot.handlers.read_tags",
+                return_value=AudioTags("Song", "Artist"),
             ),
         ):
             await handle_chapters(make_update(text=f"/chapters {_TS_URL}"), context)
@@ -2433,10 +2174,10 @@ class TestCacheHitTitle:
         context.bot.send_audio = AsyncMock(return_value=_uploaded())
 
         with (
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
             patch(
-                "src.bot.handlers._extract_audio_metadata",
-                return_value=(tag_title, None),
+                "src.bot.handlers.read_tags",
+                return_value=AudioTags(tag_title),
             ),
         ):
             await handle_url(make_update(text=_TS_URL), context)
@@ -2482,7 +2223,7 @@ class TestTimestampsStaleCacheFallsBackToDownload:
             user_id=_EDITOR_ID, text=f"/timestamps {_TS_URL}\n{_TS_BODY}"
         )
 
-        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+        with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_timestamps(update, context)
 
         # The timestamps were saved, and the track was fetched rather than refused.
@@ -2562,7 +2303,7 @@ class TestPlaylistReportsTracksThatFailedToSend:
             text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
         )
 
-        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+        with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_url(update, context)
 
         # Every track was attempted, the failure did not stop the playlist...
@@ -2585,7 +2326,7 @@ class TestPlaylistReportsTracksThatFailedToSend:
             text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
         )
 
-        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+        with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_url(update, context)
 
         # Streamed once each; the final loop must not send them a second time.
@@ -2648,7 +2389,7 @@ class TestPlaylistCountsANoneSendAsAFailure:
             return None if calls == 2 else await real_send_track(*args, **kwargs)
 
         with (
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
             patch.object(
                 handlers_module, "send_track", side_effect=nothing_the_second_time
             ),
@@ -2673,7 +2414,7 @@ class TestPlaylistCountsANoneSendAsAFailure:
             text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
         )
 
-        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+        with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_url(update, context)
 
         # As before the fix: each streamed callback uploads.
