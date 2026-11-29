@@ -1052,8 +1052,9 @@ async def _cache_and_upload_one(
 ) -> bool:
     """Cache a DownloadResult then upload it to Telegram.
 
-    Returns False when nothing could be sent: send_track found no file, which
-    happens when the cache evicted the track while storing it.
+    Returns False when send_track had nothing to send. A fresh download always
+    passes a path, so a file that vanished in the meantime usually surfaces as
+    an exception from the send instead; the caller counts both as a failure.
     """
     stored_path: Path | None = None
     try:

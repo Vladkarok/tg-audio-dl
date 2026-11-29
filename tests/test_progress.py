@@ -502,3 +502,40 @@ class TestCloseLeavesNothingRunning:
         assert progress._deferred_flush_task is None
         assert not progress._animation_tasks
         assert bot.edit_message_text.await_count == edits_after_close
+
+
+class TestAStateChangedMidEditIsSentAfterwards:
+    """A state set while the deferred flush's own edit is in flight.
+
+    _schedule_deferred_flush sees that deferred task as still pending and does
+    nothing, so the new state used to wait for some unrelated later update,
+    and a request ending right there showed stale progress instead of its
+    error.
+    """
+
+    async def test_the_error_reaches_the_user(self):
+        bot = MagicMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+        release = asyncio.Event()
+        texts: list[str] = []
+
+        async def edit(**kwargs):
+            texts.append(kwargs["text"])
+            if len(texts) == 2:  # the deferred flush's edit: hold it in flight
+                await release.wait()
+
+        bot.edit_message_text = AsyncMock(side_effect=edit)
+        progress = await ProgressManager(bot, chat_id=1, reply_to_message_id=1).create()
+
+        await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE, "40%")  # edit 1
+        await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE, "60%")  # deferred
+        while len(texts) < 2:  # wait until the deferred flush is mid-edit
+            await asyncio.sleep(0.05)
+
+        await progress.set_step(Step.UPLOADING, StepStatus.ERROR, "it broke")
+        release.set()
+        # Let that edit finish on its own before the request ends.
+        await asyncio.sleep(0.1)
+        await progress.close()
+
+        assert "it broke" in texts[-1], texts

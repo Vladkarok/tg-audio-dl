@@ -240,6 +240,9 @@ class ProgressManager:
             while self._edit_in_flight:
                 await asyncio.sleep(_DEBOUNCE_SECONDS)
             await self._flush_edit()
+        # An edit that was already in flight (a progress hook's) can schedule a
+        # trailing flush when it lands. Nothing may outlive close().
+        await self._cancel_deferred_flush()
 
     async def _stop_background(self) -> bool:
         """Cancel animations and the deferred flush; say if one was pending.
@@ -318,8 +321,13 @@ class ProgressManager:
         await self._flush_edit()
 
     def _schedule_deferred_flush(self, delay: float) -> None:
-        """Ensure exactly one trailing flush is pending."""
-        if self._deferred_flush_task is None or self._deferred_flush_task.done():
+        """Ensure exactly one trailing flush is pending.
+
+        A deferred flush that is itself running its edit counts as finished:
+        it rendered the state before this call, so a new one is needed.
+        """
+        task = self._deferred_flush_task
+        if task is None or task.done() or task is asyncio.current_task():
             self._deferred_flush_task = asyncio.create_task(self._deferred_flush(delay))
 
     async def _deferred_flush(self, delay: float) -> None:
@@ -345,11 +353,12 @@ class ProgressManager:
         # Advance the debounce clock BEFORE awaiting so concurrent callers
         # defer instead of each launching their own edit while this one runs.
         self._last_edit_time = time.monotonic()
+        sent_text = self._final_text or self.render()
         try:
             await self._bot.edit_message_text(
                 chat_id=self._chat_id,
                 message_id=self._message_id,
-                text=self._final_text or self.render(),
+                text=sent_text,
             )
         except BadRequest as exc:
             if "message is not modified" not in str(exc).lower():
@@ -361,3 +370,11 @@ class ProgressManager:
         finally:
             self._edit_in_flight = False
             self._last_edit_time = time.monotonic()
+        # A state set while this edit was in flight could not be in it, and a
+        # deferred flush asked for meanwhile may have been this very call. Make
+        # sure a trailing edit picks it up.
+        if (
+            self._message_id is not None
+            and (self._final_text or self.render()) != sent_text
+        ):
+            self._schedule_deferred_flush(_DEBOUNCE_SECONDS)
