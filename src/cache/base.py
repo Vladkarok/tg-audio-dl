@@ -12,6 +12,23 @@ from src.utils.media_files import validate_cache_key
 validate_video_id = validate_cache_key
 
 
+class EntryTooLargeError(Exception):
+    """A file is larger than the whole cache budget, so it cannot be cached.
+
+    Storing it anyway would make LRU eviction delete it on the spot and leave
+    the caller holding a path to nothing. It is raised before the file is
+    moved, so the caller still has it and can send it uncached.
+    """
+
+    def __init__(self, size_bytes: int, max_size_bytes: int) -> None:
+        super().__init__(
+            f"{size_bytes} bytes is larger than the cache budget of "
+            f"{max_size_bytes} bytes"
+        )
+        self.size_bytes = size_bytes
+        self.max_size_bytes = max_size_bytes
+
+
 class CacheBackend(ABC):
     @abstractmethod
     async def get(self, video_id: str) -> Path | None:
@@ -19,7 +36,11 @@ class CacheBackend(ABC):
 
     @abstractmethod
     async def put(self, video_id: str, file_path: Path) -> Path:
-        """Store file in cache, return final cached path."""
+        """Store file in cache, return final cached path.
+
+        The returned path exists when put returns. If put raises, the file is
+        still at *file_path*, unless it was lost while being stored.
+        """
 
     @abstractmethod
     async def exists(self, video_id: str) -> bool:

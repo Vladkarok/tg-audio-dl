@@ -15,7 +15,7 @@ from pathlib import Path
 
 import aiofiles
 
-from src.cache.base import CacheBackend
+from src.cache.base import CacheBackend, EntryTooLargeError
 from src.utils.media_files import (
     AUDIO_EXTENSIONS,
     is_cache_key,
@@ -123,10 +123,16 @@ class DiskCache(CacheBackend):
     async def put(self, video_id: str, file_path: Path) -> Path:
         """Move or copy *file_path* into cache; trigger LRU eviction if needed.
 
-        The returned path preserves the extension of *file_path*.
+        The returned path preserves the extension of *file_path*, and it
+        exists: the new file is never a candidate for the eviction its own put
+        triggers. A file larger than the whole budget is refused up front with
+        EntryTooLargeError, because no eviction could make room for it.
         """
         validate_cache_key(video_id)
         validate_audio_file(file_path)
+        size = file_path.stat().st_size
+        if size > self.max_size_bytes:
+            raise EntryTooLargeError(size, self.max_size_bytes)
         self._ensure_cache_dir()
         dest = self.cache_dir / f"{video_id}{file_path.suffix}"
 
@@ -165,7 +171,26 @@ class DiskCache(CacheBackend):
             with contextlib.suppress(OSError):
                 stale.unlink()
 
-        await self.evict_lru_if_needed()
+        # From here on the file has moved, so raising would hand the caller
+        # back a source path that is gone. Eviction is only about the budget;
+        # its failure must not undo a store that succeeded.
+        with contextlib.suppress(OSError):
+            # Stored counts as used. A long download keeps the atime it was
+            # created with, older than entries read while it ran, and would be
+            # the next put's first victim.
+            os.utime(dest, None)
+        try:
+            await self.evict_lru_if_needed(keep=dest)
+        except Exception:
+            logger.warning(
+                "DiskCache: LRU eviction failed after storing %s",
+                dest.name,
+                exc_info=True,
+            )
+        if not dest.exists():
+            # Only another put's eviction, landing while a cross-device copy
+            # was awaiting, can get here.
+            raise FileNotFoundError(f"{dest} was evicted while it was stored")
         return dest
 
     async def exists(self, video_id: str) -> bool:
@@ -332,8 +357,13 @@ class DiskCache(CacheBackend):
     # LRU eviction
     # ------------------------------------------------------------------
 
-    async def evict_lru_if_needed(self) -> None:
-        """Delete oldest-accessed files until total size is within budget."""
+    async def evict_lru_if_needed(self, *, keep: Path | None = None) -> None:
+        """Delete oldest-accessed files until total size is within budget.
+
+        *keep* is never deleted: it is the file the calling put just stored
+        and is about to return. put refuses anything larger than the budget,
+        so evicting everything else always gets under it.
+        """
         async with self._lock:
             total = await self.total_size_bytes()
             if total <= self.max_size_bytes:
@@ -355,6 +385,8 @@ class DiskCache(CacheBackend):
             for _atime, path in stats:
                 if total <= self.max_size_bytes:
                     break
+                if path == keep:
+                    continue
                 try:
                     size = path.stat().st_size
                     path.unlink()

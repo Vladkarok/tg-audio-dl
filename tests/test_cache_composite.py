@@ -91,6 +91,21 @@ class TestCompositeCacheGet:
         # disk.put should be called to backfill
         disk.put.assert_called_once_with("dQw4w9WgXcQ", s3_downloaded)
 
+    async def test_a_backfill_the_disk_refuses_returns_the_s3_copy(
+        self, tmp_path: Path
+    ) -> None:
+        """Too large for the disk budget: send the downloaded copy instead (#55)."""
+        s3_downloaded = tmp_path / "s3_download.m4a"
+        s3_downloaded.write_bytes(b"X" * 200)
+        disk = DiskCache(tmp_path / "disk", max_size_bytes=100)
+        s3 = _make_mock_s3(get_return=s3_downloaded)
+        cache = CompositeCache(disk=disk, s3=s3)
+
+        result = await cache.get("dQw4w9WgXcQ")
+
+        assert result == s3_downloaded
+        assert result.exists()
+
     async def test_composite_get_full_miss(self) -> None:
         """Both disk and S3 miss → returns None."""
         disk = _make_mock_disk(get_return=None)
