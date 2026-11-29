@@ -9,7 +9,6 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
-import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -35,11 +34,11 @@ from src.bot.captions import (
     _format_timestamp as _format_timestamp,  # re-exported for tests
 )
 from src.bot.deps import deps
+from src.bot.guard import admit, is_allowed
 from src.bot.media import _extract_audio_metadata, _extract_thumbnail
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.bot.timestamps import TimestampParseError, parse_timestamps
 from src.cache.base import CacheBackend
-from src.config import Settings
 from src.downloader.client import (
     DownloadError,
     DownloadProgress,
@@ -47,7 +46,7 @@ from src.downloader.client import (
     FileTooLargeError,
     VideoUnavailableError,
 )
-from src.downloader.url_parser import ParsedURL, URLType, extract_media_urls
+from src.downloader.url_parser import ParsedURL, URLType
 from src.utils.sanitize import clean_title, sanitize_filename
 
 logger = logging.getLogger(__name__)
@@ -75,13 +74,9 @@ def _user_facing_error(exc: Exception) -> str:
 
 
 # ---------------------------------------------------------------------------
-# In-memory rate-limit store: user_id → list of request timestamps
+# Locks
 # ---------------------------------------------------------------------------
 
-_user_request_times: dict[int, list[float]] = {}
-_rate_limit_lock = asyncio.Lock()
-_rate_limit_request_count: int = 0
-_RATE_LIMIT_CLEANUP_INTERVAL: int = 20
 _chapter_page_edit_locks: dict[tuple[int, int], asyncio.Lock] = {}
 
 # Per-media download locks (lock, refcount). Serialize the whole cache-check →
@@ -167,79 +162,27 @@ _HELP_TEXT_EDITOR = (
 
 
 # ---------------------------------------------------------------------------
-# Shared access-control + rate-limit helpers
-# ---------------------------------------------------------------------------
-
-
-def _is_user_allowed(user_id: int, settings: Settings) -> bool:
-    """Return True if *user_id* is permitted (or the allow-list is empty)."""
-    allowed = settings.ALLOWED_USER_IDS
-    return not allowed or user_id in allowed
-
-
-async def _consume_rate_limit(user_id: int, settings: Settings) -> bool:
-    """Atomically check-and-record the per-user sliding-window rate limit.
-
-    Returns True when the request fits within the 60-second window (a slot
-    has been consumed); False when the user has exceeded their limit.
-    """
-    async with _rate_limit_lock:
-        global _rate_limit_request_count  # noqa: PLW0603
-        rate_limit: int = settings.RATE_LIMIT_PER_MINUTE
-        now = time.monotonic()
-        timestamps = _user_request_times.get(user_id, [])
-        recent = [t for t in timestamps if now - t < 60.0]
-        if len(recent) >= rate_limit:
-            if recent:
-                _user_request_times[user_id] = recent
-            else:
-                _user_request_times.pop(user_id, None)
-            return False
-        recent.append(now)
-        _user_request_times[user_id] = recent
-
-        # Periodic cleanup of stale entries to prevent unbounded growth
-        _rate_limit_request_count += 1
-        if _rate_limit_request_count >= _RATE_LIMIT_CLEANUP_INTERVAL:
-            _rate_limit_request_count = 0
-            stale_uids = [
-                uid
-                for uid, ts in _user_request_times.items()
-                if not any(now - t < 60.0 for t in ts)
-            ]
-            for uid in stale_uids:
-                del _user_request_times[uid]
-    return True
-
-
-# ---------------------------------------------------------------------------
 # Command handlers
 # ---------------------------------------------------------------------------
 
 
 async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Reply with welcome message explaining bot usage."""
-    if update.message is None or update.effective_user is None:
+    request = admit(update, context, label="/start")
+    if request is None:
         return
-    settings = deps(context).settings
-    if not _is_user_allowed(update.effective_user.id, settings):
-        logger.warning("Rejected /start from user %d", update.effective_user.id)
-        return
-    await update.message.reply_text(_WELCOME_TEXT)
+    await request.reply(_WELCOME_TEXT)
 
 
 async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Reply with help text."""
-    if update.message is None or update.effective_user is None:
-        return
-    settings = deps(context).settings
-    if not _is_user_allowed(update.effective_user.id, settings):
-        logger.warning("Rejected /help from user %d", update.effective_user.id)
+    request = admit(update, context, label="/help")
+    if request is None:
         return
     help_text = _HELP_TEXT
-    if _is_timestamp_editor(update.effective_user.id, settings):
+    if request.is_editor:
         help_text += _HELP_TEXT_EDITOR
-    await update.message.reply_text(help_text)
+    await request.reply(help_text)
 
 
 # ---------------------------------------------------------------------------
@@ -249,49 +192,16 @@ async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Main handler: parse URL → check cache → download → upload."""
-    if update.effective_user is None or update.message is None:
+    request = admit(update, context, label="a URL")
+    if request is None:
         return
-
-    settings = deps(context).settings
-
-    user_id: int = update.effective_user.id
-    text: str = update.message.text or ""
-
-    # --- Access control ---------------------------------------------------
-    if not _is_user_allowed(user_id, settings):
-        logger.warning("Rejected user %d (not in ALLOWED_USER_IDS)", user_id)
+    parsed_url = request.first_url()
+    if parsed_url is None:
+        return  # silently ignore messages without a supported URL
+    if not await request.take_rate_slot():
         return
-
-    # --- Parse URL --------------------------------------------------------
-    parsed_urls = extract_media_urls(text)
-    if not parsed_urls:
-        return  # silently ignore non-YouTube messages
-
-    parsed_url = parsed_urls[0]
-
-    # --- Rate limiting ----------------------------------------------------
-    if not await _consume_rate_limit(user_id, settings):
-        await update.message.reply_text(
-            "You have reached the rate limit. Please wait a minute."
-        )
-        return
-
-    # --- Progress message -------------------------------------------------
-    progress = ProgressManager(
-        context.bot,
-        chat_id=update.message.chat_id,
-        reply_to_message_id=update.message.message_id,
-    )
-    await progress.create()
-
-    try:
+    async with request.progress("handle_url") as progress:
         await _process_url(update, context, progress, parsed_url)
-    except Exception:
-        logger.exception("Unexpected error in handle_url for user %d", user_id)
-        with contextlib.suppress(Exception):
-            await progress.set_step(
-                Step.UPLOADING, StepStatus.ERROR, "An unexpected error occurred"
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -311,41 +221,19 @@ async def handle_redownload(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     Useful when the upstream audio has changed or when sidecar metadata
     (chapters, file_id) needs a clean reset.
     """
-    if update.effective_user is None or update.message is None:
+    request = admit(update, context, label="/redownload")
+    if request is None:
+        return
+    parsed_url = request.first_url()
+    if parsed_url is None:
+        await request.reply(_REDOWNLOAD_USAGE)
+        return
+    if not await request.take_rate_slot():
         return
 
-    settings = deps(context).settings
-    user_id: int = update.effective_user.id
-    text: str = update.message.text or ""
-
-    if not _is_user_allowed(user_id, settings):
-        logger.warning("Rejected user %d (not in ALLOWED_USER_IDS)", user_id)
-        return
-
-    parsed_urls = extract_media_urls(text)
-    if not parsed_urls:
-        await update.message.reply_text(_REDOWNLOAD_USAGE)
-        return
-
-    parsed_url = parsed_urls[0]
-
-    if not await _consume_rate_limit(user_id, settings):
-        await update.message.reply_text(
-            "You have reached the rate limit. Please wait a minute."
-        )
-        return
-
-    cache = deps(context).cache
-
-    progress = ProgressManager(
-        context.bot,
-        chat_id=update.message.chat_id,
-        reply_to_message_id=update.message.message_id,
-    )
-    await progress.create()
-
+    cache = request.deps.cache
     video_id = parsed_url.video_id
-    try:
+    async with request.progress("handle_redownload") as progress:
         if video_id:
             # Evict + redownload under the per-media lock so the eviction is
             # serialized against any in-flight same-id request — otherwise it
@@ -360,12 +248,6 @@ async def handle_redownload(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             # Playlists have no top-level cache key — nothing to evict, no dedup.
             await _process_url_locked(
                 update, context, progress, parsed_url, force_redownload=True
-            )
-    except Exception:
-        logger.exception("Unexpected error in handle_redownload for user %d", user_id)
-        with contextlib.suppress(Exception):
-            await progress.set_step(
-                Step.UPLOADING, StepStatus.ERROR, "An unexpected error occurred"
             )
 
 
@@ -388,16 +270,6 @@ _TIMESTAMPS_USAGE = (
 )
 
 
-def _is_timestamp_editor(user_id: int, settings: Settings) -> bool:
-    """Return True if *user_id* may write manual chapters.
-
-    Fail-closed, unlike :func:`_is_user_allowed`: manual chapters are stored
-    per video_id and shown to everyone who requests that track, so an empty
-    TIMESTAMP_EDITOR_IDS means nobody can edit rather than everybody.
-    """
-    return user_id in settings.TIMESTAMP_EDITOR_IDS
-
-
 async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Store hand-entered chapters for a track and resend it with them applied.
 
@@ -406,52 +278,41 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     previous set — there is no append or edit-by-index, so what the curator
     sees in the message is exactly what is stored.
     """
-    if update.effective_user is None or update.message is None:
+    request = admit(update, context, label="/timestamps")
+    if request is None:
+        return
+    if not request.is_editor:
+        logger.warning("Rejected /timestamps from non-editor user %d", request.user_id)
+        await request.reply("You are not allowed to edit timestamps for this bot.")
         return
 
-    settings = deps(context).settings
-    user_id: int = update.effective_user.id
-    text: str = update.message.text or ""
-
-    if not _is_user_allowed(user_id, settings):
-        logger.warning("Rejected user %d (not in ALLOWED_USER_IDS)", user_id)
-        return
-
-    if not _is_timestamp_editor(user_id, settings):
-        logger.warning("Rejected /timestamps from non-editor user %d", user_id)
-        await update.message.reply_text(
-            "You are not allowed to edit timestamps for this bot."
-        )
-        return
-
-    first_line, _, body = text.partition("\n")
-    cache = deps(context).cache
-    downloader = deps(context).downloader
+    settings = request.settings
+    first_line, _, body = request.text.partition("\n")
+    cache = request.deps.cache
+    downloader = request.deps.downloader
 
     # Two ways in: name the track by URL, or reply to an audio message the bot
     # already sent. The reply form is the one you reach for when the track is
     # sitting right there in the chat.
-    replied = update.message.reply_to_message
+    replied = request.message.reply_to_message
     replied_audio = getattr(replied, "audio", None) if replied is not None else None
 
-    parsed_urls = extract_media_urls(first_line)
-    parsed_url: ParsedURL | None = None
+    parsed_url = request.first_url(first_line)
     video_id: str | None = None
 
-    if parsed_urls:
-        parsed_url = parsed_urls[0]
+    if parsed_url is not None:
         # Manual chapters are keyed by the cache key, so the URL must resolve to
         # a concrete one. Playlists have no single key; on.soundcloud.com short
         # URLs only get theirs after a download resolves the slug, and storing
         # under a guess would file the list where nothing looks for it.
         if parsed_url.url_type == URLType.PLAYLIST:
-            await update.message.reply_text(
+            await request.reply(
                 "/timestamps supports single tracks only (not playlists)."
             )
             return
         video_id = parsed_url.video_id
         if not video_id:
-            await update.message.reply_text(
+            await request.reply(
                 "Please use the full track URL — this short link has no cache key "
                 "until it is resolved."
             )
@@ -459,19 +320,16 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     elif replied_audio is not None:
         video_id = await cache.find_by_file_id(replied_audio.file_id)
         if video_id is None:
-            await update.message.reply_text(
+            await request.reply(
                 "I can't tell which track that message is — it may predate the "
                 "current cache entry. Send /timestamps with the track URL instead."
             )
             return
     else:
-        await update.message.reply_text(_TIMESTAMPS_USAGE)
+        await request.reply(_TIMESTAMPS_USAGE)
         return
 
-    if not await _consume_rate_limit(user_id, settings):
-        await update.message.reply_text(
-            "You have reached the rate limit. Please wait a minute."
-        )
+    if not await request.take_rate_slot():
         return
 
     # --- Clear mode -------------------------------------------------------
@@ -494,7 +352,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     chapters=remaining,
                     paginate=settings.CHAPTER_PAGES_ENABLED,
                 )
-        await update.message.reply_text(
+        await request.reply(
             "Removed your timestamps for this track."
             if removed
             else "No hand-entered timestamps were stored for this track."
@@ -502,7 +360,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     if body.strip() == "":
-        await update.message.reply_text(_TIMESTAMPS_USAGE)
+        await request.reply(_TIMESTAMPS_USAGE)
         return
 
     # --- Parse ------------------------------------------------------------
@@ -533,7 +391,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     try:
         chapters = parse_timestamps(body, duration_seconds=duration)
     except TimestampParseError as exc:
-        await update.message.reply_text(f"❌ {exc}")
+        await request.reply(f"❌ {exc}")
         return
 
     # --- Store, then show the result --------------------------------------
@@ -545,9 +403,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await cache.store_manual_chapters(video_id, chapters)
         except Exception:
             logger.exception("Failed to store manual chapters for %s", video_id)
-            await update.message.reply_text(
-                "❌ Could not save the timestamps. Please try again."
-            )
+            await request.reply("❌ Could not save the timestamps. Please try again.")
             return
 
         # --- Reply form: edit the message that is already in the chat ----
@@ -562,7 +418,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 chapters=chapters,
                 paginate=settings.CHAPTER_PAGES_ENABLED,
             )
-            await update.message.reply_text(
+            await request.reply(
                 f"✅ Added {len(chapters)} timestamps."
                 if edited
                 else f"✅ Saved {len(chapters)} timestamps, but that message "
@@ -571,19 +427,13 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
 
         if not await cache.exists(video_id):
-            await update.message.reply_text(
+            await request.reply(
                 f"✅ Saved {len(chapters)} timestamps. Send the link to download "
                 "the track and they will be applied."
             )
             return
 
-        progress = ProgressManager(
-            context.bot,
-            chat_id=update.message.chat_id,
-            reply_to_message_id=update.message.message_id,
-        )
-        await progress.create()
-        try:
+        async with request.progress("handle_timestamps") as progress:
             await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
             await progress.set_step(
                 Step.PROCESSING, StepStatus.DONE, "Timestamps saved"
@@ -605,14 +455,6 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 # deadlock trying to take it again.
                 allow_download_fallback=False,
             )
-        except Exception:
-            logger.exception(
-                "Unexpected error in handle_timestamps for user %d", user_id
-            )
-            with contextlib.suppress(Exception):
-                await progress.set_step(
-                    Step.UPLOADING, StepStatus.ERROR, "An unexpected error occurred"
-                )
 
 
 # ---------------------------------------------------------------------------
@@ -851,50 +693,30 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     - Always resends on the hit path — the user asked for a refresh, so a
       silent "nothing changed" would be confusing.
     """
-    if update.effective_user is None or update.message is None:
+    request = admit(update, context, label="/refresh")
+    if request is None:
         return
-
-    settings = deps(context).settings
-    user_id: int = update.effective_user.id
-    text: str = update.message.text or ""
-
-    if not _is_user_allowed(user_id, settings):
-        logger.warning("Rejected user %d (not in ALLOWED_USER_IDS)", user_id)
+    parsed_url = request.first_url()
+    if parsed_url is None:
+        await request.reply(_REFRESH_USAGE)
         return
-
-    parsed_urls = extract_media_urls(text)
-    if not parsed_urls:
-        await update.message.reply_text(_REFRESH_USAGE)
-        return
-
-    parsed_url = parsed_urls[0]
 
     # Refresh is a per-video operation; playlist-level metadata has no
     # cached chapters to refresh.
     if parsed_url.url_type != URLType.SINGLE:
-        await update.message.reply_text(
+        await request.reply(
             "/refresh supports single videos only (not playlists or mixes)."
         )
         return
 
-    if not await _consume_rate_limit(user_id, settings):
-        await update.message.reply_text(
-            "You have reached the rate limit. Please wait a minute."
-        )
+    if not await request.take_rate_slot():
         return
 
-    cache = deps(context).cache
-    downloader = deps(context).downloader
+    cache = request.deps.cache
+    downloader = request.deps.downloader
     video_id = parsed_url.video_id
 
-    progress = ProgressManager(
-        context.bot,
-        chat_id=update.message.chat_id,
-        reply_to_message_id=update.message.message_id,
-    )
-    await progress.create()
-
-    try:
+    async with request.progress("handle_refresh") as progress:
         # --- Cache miss → full download (no silent no-op) ----------------
         # parsed_url.video_id is None for on.soundcloud.com short URLs; we
         # can't key the cache without resolving the slug first. Falling
@@ -958,12 +780,6 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             display_title=display_title,
             chapters=display_chapters,
         )
-    except Exception:
-        logger.exception("Unexpected error in handle_refresh for user %d", user_id)
-        with contextlib.suppress(Exception):
-            await progress.set_step(
-                Step.UPLOADING, StepStatus.ERROR, "An unexpected error occurred"
-            )
 
 
 _CHAPTERS_USAGE = (
@@ -979,41 +795,30 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     never downloads audio from the source. Normal URL handling remains the
     stable path.
     """
-    if update.effective_user is None or update.message is None:
+    request = admit(update, context, label="/chapters")
+    if request is None:
+        return
+    if not request.settings.CHAPTER_PAGES_ENABLED:
+        await request.reply("Chapter pages are disabled.")
         return
 
-    settings = deps(context).settings
-    if not settings.CHAPTER_PAGES_ENABLED:
-        await update.message.reply_text("Chapter pages are disabled.")
+    parsed_url = request.first_url()
+    if parsed_url is None:
+        await request.reply(_CHAPTERS_USAGE)
         return
-
-    user_id = update.effective_user.id
-    if not _is_user_allowed(user_id, settings):
-        logger.warning("Rejected user %d (not in ALLOWED_USER_IDS)", user_id)
-        return
-
-    parsed_urls = extract_media_urls(update.message.text or "")
-    if not parsed_urls:
-        await update.message.reply_text(_CHAPTERS_USAGE)
-        return
-
-    parsed_url = parsed_urls[0]
     if parsed_url.url_type != URLType.SINGLE or not parsed_url.video_id:
-        await update.message.reply_text("/chapters supports cached single tracks only.")
+        await request.reply("/chapters supports cached single tracks only.")
         return
 
-    if not await _consume_rate_limit(user_id, settings):
-        await update.message.reply_text(
-            "You have reached the rate limit. Please wait a minute."
-        )
+    if not await request.take_rate_slot():
         return
 
-    cache = deps(context).cache
-    downloader = deps(context).downloader
+    cache = request.deps.cache
+    downloader = request.deps.downloader
     video_id = parsed_url.video_id
 
     if not await cache.exists(video_id):
-        await update.message.reply_text(
+        await request.reply(
             "This track is not cached yet. Send the URL normally first."
         )
         return
@@ -1022,7 +827,7 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     display_title = video_id
     metadata_checked = False
     if not chapters:
-        status = await update.message.reply_text("Fetching chapter metadata...")
+        status = await request.reply("Fetching chapter metadata...")
         try:
             metadata = await downloader.fetch_metadata(parsed_url)
         except (VideoUnavailableError, DownloadError) as exc:
@@ -1044,7 +849,7 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await status.delete()
 
     if not chapters:
-        await update.message.reply_text("No chapters found for this track.")
+        await request.reply("No chapters found for this track.")
         return
 
     cached_path = await cache.get(video_id)
@@ -1069,22 +874,18 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     pages = _build_chapter_pages(display_title, chapters)
     if not pages:
-        await update.message.reply_text(
-            "Chapter titles are too long for paginated captions."
-        )
+        await request.reply("Chapter titles are too long for paginated captions.")
         return
 
     markup = _build_chapter_pages_markup(video_id, pages)
     if len(pages) > 1 and markup is None:
-        await update.message.reply_text(
-            "This cache key is too long for Telegram callback buttons."
-        )
+        await request.reply("This cache key is too long for Telegram callback buttons.")
         return
 
     file_id = await cache.get_file_id(video_id)
     if file_id:
         await context.bot.send_audio(
-            chat_id=update.message.chat_id,
+            chat_id=request.message.chat_id,
             audio=file_id,
             caption=pages[0].caption,
             reply_markup=markup,
@@ -1094,14 +895,14 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if cached_path is None:
-        await update.message.reply_text("Cached audio file is missing.")
+        await request.reply("Cached audio file is missing.")
         return
 
     safe_filename = sanitize_filename(display_title) or video_id
     thumbnail = _extract_thumbnail(cached_path)
     with cached_path.open("rb") as audio_file:
         msg = await context.bot.send_audio(
-            chat_id=update.message.chat_id,
+            chat_id=request.message.chat_id,
             audio=audio_file,
             thumbnail=thumbnail,
             title=display_title,
@@ -1136,7 +937,7 @@ async def handle_chapter_page_callback(
         await query.answer("Chapter pages are disabled.", show_alert=True)
         return
 
-    if update.effective_user is not None and not _is_user_allowed(
+    if update.effective_user is not None and not is_allowed(
         update.effective_user.id, settings
     ):
         await query.answer("Not allowed.", show_alert=True)

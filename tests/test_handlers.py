@@ -8,16 +8,16 @@ from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 import pytest
 from telegram.error import BadRequest
 
+import src.bot.guard as guard_module
 import src.bot.handlers as handlers_module
+from src.bot.guard import _RATE_LIMIT_CLEANUP_INTERVAL, _user_request_times
 from src.bot.handlers import (
-    _RATE_LIMIT_CLEANUP_INTERVAL,
     _build_audio_message,
     _build_caption_result,
     _build_chapter_pages,
     _extract_chapter_page_title,
     _format_timestamp,
     _normalize_chapters,
-    _user_request_times,
     handle_chapter_page_callback,
     handle_chapters,
     handle_help,
@@ -742,7 +742,7 @@ class TestHandleUrlRateLimit:
             _user_request_times[uid] = [now - 120]
 
         # Force cleanup by setting counter near threshold
-        handlers_module._rate_limit_request_count = _RATE_LIMIT_CLEANUP_INTERVAL - 1
+        guard_module._rate_limit_request_count = _RATE_LIMIT_CLEANUP_INTERVAL - 1
 
         update = make_update(user_id=99999)
         context = make_context(rate_limit=5)
