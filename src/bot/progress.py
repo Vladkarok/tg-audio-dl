@@ -61,7 +61,12 @@ def step_icon(step: Step, status: StepStatus) -> str:
     return _STATUS_ICONS[status]
 
 
+# The shortest gap between two edits of one message.
 _DEBOUNCE_SECONDS: float = 1.0
+# How often a caller waiting on an edit in flight checks whether it landed.
+_EDIT_POLL_SECONDS: float = 1.0
+# A playlist track's title in the header, cut so it stays on one line.
+_PLAYLIST_TITLE_MAX = 80
 
 
 # ---------------------------------------------------------------------------
@@ -205,12 +210,16 @@ class ProgressManager:
         """
         await self._cancel_deferred_flush()
         self._final_text = text
-        while self._edit_in_flight:
-            await asyncio.sleep(_DEBOUNCE_SECONDS)
+        await self._wait_for_edit_in_flight()
         # The in-flight edit may have just rendered _final_text itself; send
         # it anyway rather than reason about whether it did.
         self._last_edit_time = 0.0
         await self._flush_edit()
+
+    async def _wait_for_edit_in_flight(self) -> None:
+        """Return once no edit of this message is in flight."""
+        while self._edit_in_flight:
+            await asyncio.sleep(_EDIT_POLL_SECONDS)
 
     async def _cancel_deferred_flush(self) -> None:
         """Stop the pending trailing flush, if there is one."""
@@ -237,8 +246,7 @@ class ProgressManager:
         """
         had_pending = await self._stop_background()
         if had_pending:
-            while self._edit_in_flight:
-                await asyncio.sleep(_DEBOUNCE_SECONDS)
+            await self._wait_for_edit_in_flight()
             await self._flush_edit()
         # An edit that was already in flight (a progress hook's) can schedule a
         # trailing flush when it lands. Nothing may outlive close().
@@ -278,7 +286,7 @@ class ProgressManager:
                 f"🎵 Playlist — Track {self._playlist_track} / {self._playlist_total}"
             )
             if self._playlist_track_title:
-                title = self._playlist_track_title[:80]
+                title = self._playlist_track_title[:_PLAYLIST_TITLE_MAX]
                 header = f"{header}\n📄 {title}"
         else:
             header = "🎵 Processing your request..."
@@ -334,8 +342,7 @@ class ProgressManager:
         """Wait out the debounce window and any in-flight edit, then flush."""
         try:
             await asyncio.sleep(delay)
-            while self._edit_in_flight:
-                await asyncio.sleep(_DEBOUNCE_SECONDS)
+            await self._wait_for_edit_in_flight()
             await self._flush_edit()
         except asyncio.CancelledError:
             pass
