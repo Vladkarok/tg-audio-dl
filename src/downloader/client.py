@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 from urllib.parse import urlparse as _urlparse
 
 import yt_dlp
@@ -46,7 +47,11 @@ from src.downloader.failures import FailureKind as FailureKind
 from src.downloader.failures import FileTooLargeError as FileTooLargeError
 from src.downloader.failures import GeoBlockedError as GeoBlockedError
 from src.downloader.failures import VideoUnavailableError as VideoUnavailableError
-from src.downloader.failures import failure_from, unexpected_failure
+from src.downloader.failures import (
+    failure_from,
+    redacted_cause,
+    unexpected_failure,
+)
 from src.downloader.url_parser import (
     ParsedURL,
     Platform,
@@ -166,6 +171,70 @@ def _js_runtimes() -> dict[str, dict[str, str]]:
     return {"deno": {}}
 
 
+class _ProxyRedactor:
+    """Removes a proxy URL and its credentials from text bound for a log.
+
+    Built from the proxy one yt-dlp call actually used, so the text of that
+    call's errors is redacted for exactly that route. The whole URL becomes
+    ``<proxy>`` (credentials or not: a log has no use for it), a userinfo
+    left elsewhere in the text is dropped, and the password on its own, raw or
+    percent-decoded, becomes ``<redacted>``.
+    """
+
+    def __init__(self, proxy_url: str | None) -> None:
+        self._replacements: list[tuple[str, str]] = []
+        if not proxy_url:
+            return
+        self._replacements.append((proxy_url, "<proxy>"))
+        try:
+            netloc = _urlparse(proxy_url).netloc
+        except ValueError:
+            return
+        userinfo, at, _host = netloc.rpartition("@")
+        if not at:
+            return
+        password = userinfo.partition(":")[2]
+        for form in dict.fromkeys((userinfo, unquote(userinfo))):
+            self._replacements.append((f"{form}@", ""))
+        for form in dict.fromkeys((password, unquote(password))):
+            if form:
+                self._replacements.append((form, "<redacted>"))
+
+    def __call__(self, text: str) -> str:
+        for secret, replacement in self._replacements:
+            text = text.replace(secret, replacement)
+        return text
+
+
+class _YtdlpLog:
+    """yt-dlp's ``logger`` option: its error lines, redacted, into our log.
+
+    Without a logger, yt-dlp prints each ERROR line straight to stderr, which
+    is the container log, before raising. That line can quote the proxy URL,
+    so it has to pass the same redaction as our error. Once a logger is set
+    yt-dlp stops honouring ``quiet`` and ``no_warnings`` and hands it
+    everything; this drops what those options dropped.
+    """
+
+    def __init__(self, redact: _ProxyRedactor) -> None:
+        self._redact = redact
+
+    def debug(self, msg: str) -> None:
+        """Progress and status lines, which ``quiet`` silenced."""
+
+    def info(self, msg: str) -> None:
+        """Not called by yt-dlp today; silenced like ``debug`` if it ever is."""
+
+    def warning(self, msg: str) -> None:
+        """Warnings, which ``no_warnings`` silenced."""
+
+    def error(self, msg: str) -> None:
+        # Our caller raises right after and the handler logs that error, so
+        # this is a warning; it is the only record of why a skipped playlist
+        # track failed.
+        logger.warning("yt-dlp: %s", self._redact(msg))
+
+
 class _Purpose(Enum):
     """What a yt-dlp call is for. Decides the purpose-specific options."""
 
@@ -191,7 +260,8 @@ def _ydl_options(
     unblock, and ``js_runtimes`` answers YouTube's signature challenge, which
     even metadata-only calls can hit. *proxy_url* is the network route for this
     one call, passed in rather than read from the downloader, so an attempt can
-    choose its route.
+    choose its route. yt-dlp's own error lines go through ``logger``, redacted
+    for that route.
 
     A fresh dict per call: YoutubeDL edits the one it is given.
     """
@@ -200,6 +270,7 @@ def _ydl_options(
         "no_warnings": True,
         "socket_timeout": socket_timeout,
         "js_runtimes": _js_runtimes(),
+        "logger": _YtdlpLog(_ProxyRedactor(proxy_url)),
     }
     if proxy_url is not None:
         opts["proxy"] = proxy_url
@@ -741,10 +812,11 @@ class AudioDownloader:
         Every yt-dlp call (download, metadata, playlist probe) goes through
         here, so every failure is classified the same way: see
         :mod:`src.downloader.failures`. Our error's message is redacted before
-        it is classified or stored. The original yt-dlp exception stays chained
-        as ``__cause__`` and keeps its own text, so a traceback can still show
-        it.
+        it is classified or stored, and so is everything chained to it: the
+        cause is a redacted copy of yt-dlp's exception and its chain, never
+        the exception itself (see :func:`redacted_cause`).
         """
+        redact = _ProxyRedactor(ydl_opts.get("proxy"))
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info: dict[str, Any] = ydl.extract_info(url, download=download)
@@ -756,11 +828,16 @@ class AudioDownloader:
             yt_dlp.utils.ExtractorError,
             yt_dlp.utils.UnsupportedError,
         ) as exc:
-            raise failure_from(self._sanitize_error(str(exc)), context=context) from exc
+            failure = failure_from(redact(str(exc)), context=context)
+            upstream: BaseException = exc
         except Exception as exc:
-            raise unexpected_failure(
-                self._sanitize_error(f"unexpected error: {exc}"), context=context
-            ) from exc
+            failure = unexpected_failure(
+                redact(f"unexpected error: {exc}"), context=context
+            )
+            upstream = exc
+        # Raised here rather than inside the handler, where Python would attach
+        # the unredacted exception as __context__ despite the explicit cause.
+        raise failure from redacted_cause(upstream, redact)
 
     # ------------------------------------------------------------------
     # DownloadResult construction
@@ -916,21 +993,6 @@ class AudioDownloader:
     # ------------------------------------------------------------------
     # Cleanup helpers
     # ------------------------------------------------------------------
-
-    def _sanitize_error(self, msg: str) -> str:
-        """Strip proxy credentials from error messages."""
-        if self._proxy_url and "@" in self._proxy_url:
-            msg = msg.replace(self._proxy_url, "<proxy>")
-            # Also strip just the userinfo part
-            with contextlib.suppress(Exception):
-                p = _urlparse(self._proxy_url)
-                if p.username:
-                    if p.password:
-                        cred = f"{p.username}:{p.password}@"
-                    else:
-                        cred = f"{p.username}@"
-                    msg = msg.replace(cred, "")
-        return msg
 
     def _cleanup_partials(self, yt_id: str | None) -> None:
         """Remove any partial files for *yt_id* from the flat download_dir."""

@@ -21,7 +21,7 @@ from src.downloader.client import (
     VideoUnavailableError,
     _js_runtimes,
 )
-from src.downloader.failures import FailureKind
+from src.downloader.failures import FailureKind, UpstreamCause
 from src.downloader.url_parser import ParsedURL, Platform, URLType
 
 # ---------------------------------------------------------------------------
@@ -2415,3 +2415,160 @@ class TestEveryCallGetsTheSharedOptions:
         # The probe only lists entries; every track really downloads.
         assert download_flags[0] == (True, False)
         assert all(flags == (False, True) for flags in download_flags[1:])
+
+
+# ---------------------------------------------------------------------------
+# Proxy credentials never reach a log line or a traceback (issue #41)
+# ---------------------------------------------------------------------------
+
+
+def _chain(exc: BaseException) -> list[BaseException]:
+    """Every exception reachable from *exc*, whether a traceback prints it or not."""
+    found: list[BaseException] = []
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        link = pending.pop()
+        if link is None or any(link is seen for seen in found):
+            continue
+        found.append(link)
+        pending.extend((link.__cause__, link.__context__))
+    return found
+
+
+class TestProxyCredentialsAreRedacted:
+    """yt-dlp may quote the authenticated proxy URL; no log may carry it."""
+
+    # Assembled rather than written out: a credential-shaped literal, even a
+    # fake one, trips the repository's secret scanning.
+    PASSWORD = "-".join(("s3cr3t", "p@ss"))
+    PROXY = "http://alice:" + PASSWORD.replace("@", "%40") + "@proxy.example:8080"
+
+    def _downloader(self, tmp_path: Path, proxy: str | None = None) -> AudioDownloader:
+        return AudioDownloader(
+            tmp_path, max_file_size_bytes=10**9, proxy_url=proxy or self.PROXY
+        )
+
+    def _ydl_raising(self, outer: type[Exception], message: str):
+        """A YoutubeDL stand-in that fails with a chained, credential-laden error."""
+
+        def extract(url, download=True):  # noqa: FBT002
+            try:
+                raise ConnectionError(f"tunnel via {self.PROXY} as {self.PASSWORD}")
+            except ConnectionError as inner:
+                raise outer(message) from inner
+
+        def factory(opts):
+            mock_ydl = _make_ydl_mock({})
+            mock_ydl.extract_info.side_effect = extract
+            return mock_ydl
+
+        return factory
+
+    def _assert_clean(self, error: BaseException) -> str:
+        import traceback
+
+        printed = "".join(traceback.format_exception(error))
+        for text in [printed, *(str(link) for link in _chain(error))]:
+            assert "alice" not in text
+            assert self.PASSWORD not in text
+            assert self.PASSWORD.replace("@", "%40") not in text
+            assert "proxy.example" not in text
+        return printed
+
+    async def test_the_raised_chain_and_its_traceback_are_redacted(
+        self, tmp_path: Path
+    ) -> None:
+        import yt_dlp
+
+        factory = self._ydl_raising(
+            yt_dlp.utils.DownloadError,
+            f"ERROR: [youtube] abc: Unable to download webpage via {self.PROXY}",
+        )
+        with (
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await self._downloader(tmp_path).download(_make_parsed_single())
+
+        printed = self._assert_clean(excinfo.value)
+        # Still debuggable: the cause, its type and the inner error are there.
+        assert "<proxy>" in printed
+        assert "yt_dlp.utils.DownloadError" in printed
+        assert "ConnectionError: tunnel via <proxy> as <redacted>" in printed
+
+    async def test_an_exception_yt_dlp_did_not_raise_is_redacted_too(
+        self, tmp_path: Path
+    ) -> None:
+        factory = self._ydl_raising(RuntimeError, f"boom at {self.PROXY}")
+        with (
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await self._downloader(tmp_path).fetch_metadata(_make_parsed_single())
+
+        printed = self._assert_clean(excinfo.value)
+        assert "RuntimeError: boom at <proxy>" in printed
+
+    async def test_a_logged_download_error_carries_no_credentials(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """What the handler's logger.exception("Download error") would write."""
+        import logging
+
+        import yt_dlp
+
+        factory = self._ydl_raising(
+            yt_dlp.utils.DownloadError, f"ERROR: proxy {self.PROXY} refused"
+        )
+        caplog.set_level(logging.DEBUG)
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory):
+            try:
+                await self._downloader(tmp_path).download(_make_parsed_single())
+            except DownloadError:
+                logging.getLogger("test").exception("Download error")
+
+        assert "Download error" in caplog.text
+        assert "alice" not in caplog.text
+        assert self.PASSWORD not in caplog.text
+
+    def test_yt_dlp_error_lines_are_redacted_into_our_log(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Without a logger yt-dlp prints its ERROR line, unredacted, to stderr."""
+        import logging
+
+        from src.downloader.client import _Purpose, _ydl_options
+
+        opts = _ydl_options(
+            _Purpose.DOWNLOAD,
+            proxy_url=self.PROXY,
+            cookies_file=None,
+            socket_timeout=30,
+            output_dir=tmp_path,
+        )
+        caplog.set_level(logging.DEBUG)
+        opts["logger"].error(f"ERROR: Unable to connect to {self.PROXY}")
+        opts["logger"].warning(f"WARNING: {self.PROXY}")  # no_warnings drops it
+        opts["logger"].debug(f"[download] via {self.PROXY}")  # quiet drops it
+
+        assert "ERROR: Unable to connect to <proxy>" in caplog.text
+        assert "alice" not in caplog.text
+        assert "proxy.example" not in caplog.text
+
+    async def test_a_proxy_without_credentials_is_redacted(
+        self, tmp_path: Path
+    ) -> None:
+        import yt_dlp
+
+        proxy = "socks5://10.9.8.7:1080"
+        factory = _raising_ydl_cls(f"ERROR: could not reach {proxy}")
+        with (
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await self._downloader(tmp_path, proxy=proxy).download(
+                _make_parsed_single()
+            )
+        assert str(excinfo.value) == "Download failed: ERROR: could not reach <proxy>"
+        assert type(excinfo.value.__cause__) is UpstreamCause
+        assert yt_dlp.utils.DownloadError not in map(type, _chain(excinfo.value))

@@ -9,9 +9,11 @@ from src.downloader.failures import (
     FailureKind,
     FileTooLargeError,
     GeoBlockedError,
+    UpstreamCause,
     VideoUnavailableError,
     classify,
     failure_from,
+    redacted_cause,
     unexpected_failure,
 )
 
@@ -215,3 +217,49 @@ class TestUnexpectedFailure:
             "unexpected error: Connection reset by peer", context="Download failed"
         )
         assert error.kind is FailureKind.TRANSIENT
+
+
+class TestRedactedCause:
+    """The stand-in that replaces yt-dlp's exception as our error's cause."""
+
+    @staticmethod
+    def _redact(text: str) -> str:
+        return text.replace("secret", "<redacted>")
+
+    def test_every_link_a_traceback_prints_is_kept_and_redacted(self) -> None:
+        try:
+            try:
+                raise OSError("inner secret")
+            except OSError as inner:
+                raise ValueError("outer secret") from inner
+        except ValueError as exc:
+            cause = redacted_cause(exc, self._redact)
+            frames = exc.__traceback__
+
+        assert type(cause) is UpstreamCause
+        assert str(cause) == (
+            "ValueError: outer <redacted>\n  from OSError: inner <redacted>"
+        )
+        # The frames survive, so a traceback still shows where it failed.
+        assert cause.__traceback__ is frames
+
+    def test_a_suppressed_context_is_left_out_as_a_traceback_would(self) -> None:
+        try:
+            try:
+                raise OSError("hidden")
+            except OSError:
+                raise ValueError("shown") from None
+        except ValueError as exc:
+            cause = redacted_cause(exc, self._redact)
+        assert str(cause) == "ValueError: shown"
+
+    def test_a_cyclic_chain_terminates(self) -> None:
+        first, second = ValueError("a"), ValueError("b")
+        first.__cause__, second.__cause__ = second, first
+        assert str(redacted_cause(first, self._redact)) == (
+            "ValueError: a\n  from ValueError: b"
+        )
+
+    def test_it_is_not_a_download_error(self) -> None:
+        # A caller catching DownloadError must never catch the cause by mistake.
+        assert not issubclass(UpstreamCause, DownloadError)

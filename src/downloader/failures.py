@@ -15,6 +15,7 @@ statuses are the exception, see :data:`_TRANSIENT_STATUS_RE`.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from enum import Enum
 
 
@@ -188,3 +189,48 @@ def unexpected_failure(message: str, *, context: str) -> DownloadError:
     transient = _names_transient_cause(message.lower())
     kind = FailureKind.TRANSIENT if transient else FailureKind.PERMANENT
     return DownloadError(f"{context}: {message}", kind=kind)
+
+
+# ---------------------------------------------------------------------------
+# The cause behind our error
+# ---------------------------------------------------------------------------
+
+
+class UpstreamCause(Exception):
+    """The exception behind one of our errors, with its text redacted.
+
+    yt-dlp's messages can quote the proxy URL, credentials included, and a
+    logged traceback prints every exception in the chain, not just ours. So our
+    error is never chained to yt-dlp's exception itself but to this stand-in:
+    it keeps the original's frames, so the traceback still points at the line
+    that failed, and the text of every exception in the original chain, each
+    redacted. Never raised on its own and never a :class:`DownloadError`, so no
+    caller can catch it by mistake.
+    """
+
+
+def redacted_cause(exc: BaseException, redact: Callable[[str], str]) -> UpstreamCause:
+    """Return the redacted stand-in for *exc* and the chain behind it.
+
+    The chain is walked the way a traceback prints it (``__cause__``, else an
+    unsuppressed ``__context__``). Raise our error ``from`` the result outside
+    the ``except`` block, or Python attaches *exc* as ``__context__`` anyway.
+    """
+    links: list[str] = []
+    seen: set[int] = set()
+    link: BaseException | None = exc
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        links.append(f"{_qualified_name(link)}: {redact(str(link))}")
+        if link.__cause__ is not None:
+            link = link.__cause__
+        else:
+            link = None if link.__suppress_context__ else link.__context__
+    return UpstreamCause("\n  from ".join(links)).with_traceback(exc.__traceback__)
+
+
+def _qualified_name(exc: BaseException) -> str:
+    cls = type(exc)
+    if cls.__module__ == "builtins":
+        return cls.__qualname__
+    return f"{cls.__module__}.{cls.__qualname__}"
