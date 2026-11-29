@@ -2320,3 +2320,107 @@ class TestHelpTextScoping:
         text = update.message.reply_text.await_args.args[0]
         assert "/timestamps" not in text
         assert "/refresh" in text
+
+
+# ---------------------------------------------------------------------------
+# Paths the delivery refactor changed on purpose
+# ---------------------------------------------------------------------------
+
+_VID = "dQw4w9WgXcQ"
+
+
+async def _seeded_cache(tmp_path: Path, *, audio=True, file_id=None, chapters=None):
+    cache = spy_cache()
+    if audio:
+        path = tmp_path / f"{_VID}.m4a"
+        path.write_bytes(b"cached audio")
+        await cache.put(_VID, path)
+    if file_id is not None:
+        await cache.store_file_id(_VID, file_id)
+    if chapters is not None:
+        await cache.store_chapters(_VID, chapters)
+    return cache
+
+
+def _uploaded(file_id: str = "FRESH_FILE_ID") -> MagicMock:
+    sent = MagicMock(message_id=5)
+    sent.audio.file_id = file_id
+    return sent
+
+
+class TestChaptersFileIdFallback:
+    """/chapters used to raise when its file_id send failed; now it uploads."""
+
+    async def test_a_failed_file_id_send_falls_back_to_an_upload(self, tmp_path):
+        from telegram.error import NetworkError
+
+        cache = await _seeded_cache(
+            tmp_path, file_id="STALE", chapters=((0, "Intro"), (60, "Main"))
+        )
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+        context.bot.send_audio = AsyncMock(side_effect=[NetworkError("x"), _uploaded()])
+
+        with (
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch(
+                "src.bot.handlers._extract_audio_metadata",
+                return_value=("Song", "Artist"),
+            ),
+        ):
+            await handle_chapters(make_update(text=f"/chapters {_TS_URL}"), context)
+
+        assert context.bot.send_audio.await_count == 2
+        upload = context.bot.send_audio.await_args_list[1].kwargs
+        assert upload["title"] == "Song"
+        assert upload["caption"].startswith("🎵 Song")
+        assert await cache.get_file_id(_VID) == "FRESH_FILE_ID"
+
+    async def test_no_file_after_a_failed_file_id_send_says_so(self, tmp_path):
+        from telegram.error import NetworkError
+
+        cache = await _seeded_cache(
+            tmp_path, audio=False, file_id="STALE", chapters=((0, "Intro"),)
+        )
+        cache.exists = AsyncMock(return_value=True)  # the sidecars outlived the audio
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+        context.bot_data["downloader"].fetch_metadata = AsyncMock(
+            return_value=TrackMetadata(video_id=_VID, title="Song", chapters=None)
+        )
+        context.bot.send_audio = AsyncMock(side_effect=NetworkError("x"))
+        update = make_update(text=f"/chapters {_TS_URL}")
+
+        await handle_chapters(update, context)
+
+        update.message.reply_text.assert_awaited_with("Cached audio file is missing.")
+
+
+class TestCacheHitTitle:
+    """Every cache-hit send titles the track by the same rule."""
+
+    @pytest.mark.parametrize(
+        "tag_title",
+        [None, "https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
+        ids=["no-title-tag", "url-shaped-tag"],
+    )
+    async def test_unusable_title_tag_falls_back_to_the_video_id(
+        self, tmp_path, tag_title
+    ):
+        cache = await _seeded_cache(tmp_path)
+        context = make_context(cache=cache)
+        context.bot.send_audio = AsyncMock(return_value=_uploaded())
+
+        with (
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch(
+                "src.bot.handlers._extract_audio_metadata",
+                return_value=(tag_title, None),
+            ),
+        ):
+            await handle_url(make_update(text=_TS_URL), context)
+
+        sent = context.bot.send_audio.await_args.kwargs
+        assert sent["title"] == _VID
+        assert sent["caption"].startswith(f"🎵 {_VID}")
+        assert "Unknown Title" not in sent["caption"]
