@@ -439,3 +439,47 @@ class TestCloseStopsBackgroundWork:
 
         # A flush that slips in during the delete renders nothing.
         assert seen == [None]
+
+
+class TestCloseKeepsTheLastWord:
+    """close() runs when a request ends badly, right after the error is set.
+
+    Updates arrive faster than the one-per-second debounce while work is
+    going on, so that error state is usually waiting in a deferred flush.
+    Cancelling the flush would leave the user looking at stale progress
+    instead of the reason it failed.
+    """
+
+    async def test_a_pending_state_is_rendered_not_dropped(self):
+        bot = MagicMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+        bot.edit_message_text = AsyncMock()
+
+        progress = await ProgressManager(bot, chat_id=1, reply_to_message_id=1).create()
+        await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE, "40%")
+        # Inside the debounce window: this one is deferred, not sent.
+        await progress.set_step(
+            Step.UPLOADING, StepStatus.ERROR, "1 of 3 tracks could not be sent"
+        )
+
+        await progress.close()
+
+        last = bot.edit_message_text.await_args.kwargs["text"]
+        assert "1 of 3 tracks could not be sent" in last
+
+    async def test_delete_does_not_bother_rendering_first(self):
+        bot = MagicMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+        bot.edit_message_text = AsyncMock()
+        bot.delete_message = AsyncMock()
+
+        progress = await ProgressManager(bot, chat_id=1, reply_to_message_id=1).create()
+        await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE, "40%")
+        await progress.set_step(Step.UPLOADING, StepStatus.DONE)
+        edits_before = bot.edit_message_text.await_count
+
+        await progress.delete()
+
+        # The message is going away; one more edit would only cost a request.
+        assert bot.edit_message_text.await_count == edits_before
+        bot.delete_message.assert_awaited_once()

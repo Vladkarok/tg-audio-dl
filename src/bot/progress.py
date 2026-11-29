@@ -225,18 +225,35 @@ class ProgressManager:
     async def close(self) -> None:
         """Stop every background task this manager owns, leaving the message.
 
-        Called when a request ends badly: the error text stays on screen, but
+        Called when a request ends badly: the error stays on screen, but
         nothing keeps editing it. Without this, an animation started just
         before the failure goes on editing the message once a second for the
         life of the process, each tick competing for the HTTPX pool.
+
+        A state still waiting in the deferred flush is sent first, once. It is
+        usually the error itself: updates arrive faster than the debounce
+        while work is going on, so cancelling the flush would leave the user
+        looking at stale progress instead of the reason it failed.
         """
+        had_pending = await self._stop_background()
+        if had_pending:
+            while self._edit_in_flight:
+                await asyncio.sleep(_DEBOUNCE_SECONDS)
+            await self._flush_edit()
+
+    async def _stop_background(self) -> bool:
+        """Cancel animations and the deferred flush; say if one was pending."""
+        had_pending = self._deferred_flush_task is not None
         await self._cancel_deferred_flush()
         for step in list(self._animation_tasks):
             await self._stop_animation(step)
+        return had_pending
 
     async def delete(self) -> None:
         """Stop all background tasks and delete the status message."""
-        await self.close()
+        # No final render: the message is about to go, so it would only cost
+        # a request.
+        await self._stop_background()
         message_id, self._message_id = self._message_id, None
         # Cleared first: a flush that slips through now renders nothing
         # rather than editing a message that is about to stop existing.
