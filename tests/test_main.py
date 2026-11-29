@@ -586,3 +586,54 @@ async def test_post_init_refuses_to_start_without_a_job_queue(tmp_path):
         pytest.raises(RuntimeError, match="job-queue"),
     ):
         await post_init(mock_app)
+
+
+class TestHeartbeatSurvivesAFailedWrite:
+    """A dead refresher means a restart loop with nothing in the log."""
+
+    def test_a_failed_write_is_reported_not_raised(self, tmp_path, monkeypatch, caplog):
+        import logging as _logging
+
+        from src import main as main_module
+
+        unwritable = tmp_path / "missing" / "heartbeat"
+        monkeypatch.setattr(main_module, "HEARTBEAT_PATH", unwritable)
+
+        with caplog.at_level(_logging.ERROR):
+            assert main_module._record_heartbeat() is False
+
+        assert "heartbeat" in caplog.text.lower()
+
+    async def test_the_loop_keeps_going_after_a_failed_write(
+        self, tmp_path, monkeypatch
+    ):
+        from src import main as main_module
+
+        monkeypatch.setattr(main_module, "HEARTBEAT_PATH", tmp_path / "no" / "beat")
+        monkeypatch.setattr(
+            main_module, "_heartbeat_probe", AsyncMock(return_value=True)
+        )
+
+        task = asyncio.create_task(main_module._heartbeat_loop(MagicMock(), 0.01, 1.0))
+        await asyncio.sleep(0.05)
+        still_running = not task.done()
+        task.cancel()
+
+        assert still_running
+
+    async def test_a_dying_refresher_is_logged(self, caplog):
+        import logging as _logging
+
+        from src import main as main_module
+
+        async def boom() -> None:
+            raise RuntimeError("heartbeat exploded")
+
+        task = asyncio.create_task(boom())
+        task.add_done_callback(main_module._log_heartbeat_exit)
+        with caplog.at_level(_logging.CRITICAL):
+            with contextlib.suppress(RuntimeError):
+                await task
+            await asyncio.sleep(0)
+
+        assert "Heartbeat refresher died" in caplog.text
