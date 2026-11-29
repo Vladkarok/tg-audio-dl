@@ -8,11 +8,13 @@ loop, the playlist give-up counter, the user-facing message) reads ``kind``
 instead of matching strings again.
 
 Matching is case-insensitive and substring-based: yt-dlp's wording drifts
-between releases, so the markers are stable keywords, not exact messages.
+between releases, so the markers are stable keywords, not exact messages. HTTP
+statuses are the exception, see :data:`_TRANSIENT_STATUS_RE`.
 """
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 
 
@@ -63,11 +65,6 @@ _UNAVAILABLE_MARKERS = (
 # the same way. Errors not listed here (unsupported URL, no extractor) are
 # deterministic.
 _TRANSIENT_MARKERS = (
-    "403",
-    "429",
-    "500",
-    "502",
-    "503",
     "too many requests",
     "unable to download video data",
     "connection reset",
@@ -77,6 +74,25 @@ _TRANSIENT_MARKERS = (
     "temporary failure",
     "incomplete read",
     "remote end closed",
+)
+
+# The HTTP statuses worth a retry: 403 (see above), 429, 500, 502 and 503.
+# They count only where yt-dlp names them as a status. A bare "503" would
+# match any digits in the message, and yt-dlp quotes URLs in its errors:
+# "Unsupported URL: https://soundcloud.com/artist/track-500" would be retried
+# twice before the user saw it. A word boundary does not help, because "-" is
+# one.
+#
+# The three phrasings, all from the installed yt-dlp and its HTTP stack:
+# - "HTTP Error 403: Forbidden": str() of yt-dlp's networking HTTPError, and
+#   of urllib's, which an error that escapes yt-dlp may still be.
+# - "<HTTPError 403: Forbidden>": its repr(), which ExtractorError appends as
+#   "(caused by <HTTPError 403: ...>)" after its own note.
+# - "Tunnel connection failed: 502 Bad Gateway": an HTTP proxy refusing the
+#   CONNECT (urllib3 and http.client). A residential proxy whose exit node
+#   failed answers this way, and the next attempt gets another node.
+_TRANSIENT_STATUS_RE = re.compile(
+    r"(?:http error|<httperror|tunnel connection failed:) (?:403|429|500|502|503)\b"
 )
 
 
@@ -98,6 +114,8 @@ def classify(message: str) -> FailureKind:
 
 
 def _names_transient_cause(lower: str) -> bool:
+    if _TRANSIENT_STATUS_RE.search(lower):
+        return True
     return any(marker in lower for marker in _TRANSIENT_MARKERS)
 
 

@@ -72,6 +72,80 @@ class TestClassify:
         assert classify("HTTP Error 403: Private video") is FailureKind.UNAVAILABLE
 
 
+_TRANSIENT_STATUSES = [
+    (403, "Forbidden"),
+    (429, "Too Many Requests"),
+    (500, "Internal Server Error"),
+    (502, "Bad Gateway"),
+    (503, "Service Unavailable"),
+]
+
+
+class TestHttpStatuses:
+    """A status counts only where yt-dlp reports it as one, never as bare digits.
+
+    Each phrasing is tested on its own, so dropping one from the classifier
+    fails here rather than silently turning a real transient error permanent.
+    """
+
+    @pytest.mark.parametrize(("status", "reason"), _TRANSIENT_STATUSES)
+    def test_http_error_text(self, status: int, reason: str) -> None:
+        # str() of yt-dlp's networking HTTPError, as YoutubeDL reports it.
+        message = f"ERROR: [youtube] abc: Unable to download webpage: HTTP Error {status}: {reason}"
+        assert classify(message) is FailureKind.TRANSIENT
+
+    @pytest.mark.parametrize(("status", "reason"), _TRANSIENT_STATUSES)
+    def test_http_error_repr_in_a_caused_by_note(
+        self, status: int, reason: str
+    ) -> None:
+        # ExtractorError appends the cause's repr() when its note omits the text.
+        message = (
+            "ERROR: [youtube] abc: Unable to download API page "
+            f"(caused by <HTTPError {status}: {reason}>)"
+        )
+        assert classify(message) is FailureKind.TRANSIENT
+
+    @pytest.mark.parametrize(("status", "reason"), _TRANSIENT_STATUSES)
+    def test_proxy_tunnel_refusal(self, status: int, reason: str) -> None:
+        # urllib3 / http.client when an HTTP proxy refuses the CONNECT.
+        message = (
+            "ERROR: [youtube] abc: Unable to download webpage: ('Unable to connect "
+            f"to proxy', OSError('Tunnel connection failed: {status} {reason}'))"
+        )
+        assert classify(message) is FailureKind.TRANSIENT
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            # The case from issue #40: a status-like number in a quoted URL.
+            "ERROR: Unsupported URL: https://soundcloud.com/artist/track-500",
+            "ERROR: Unsupported URL: https://soundcloud.com/artist/403",
+            # A proxy URL without credentials is not redacted, so its port shows.
+            "ERROR: Unable to download webpage: socks5://proxy.example:5030 refused",
+            "ERROR: [soundcloud] 1502500: Unable to extract track info",
+            "ERROR: Requested format is not available (itag 429)",
+        ],
+    )
+    def test_digits_that_are_not_a_status_are_permanent(self, message: str) -> None:
+        assert classify(message) is FailureKind.PERMANENT
+
+    def test_a_status_outside_the_list_is_permanent(self) -> None:
+        assert classify("ERROR: [youtube] abc: HTTP Error 404: Not Found") is (
+            FailureKind.PERMANENT
+        )
+
+    def test_an_unexpected_failure_reads_statuses_the_same_way(self) -> None:
+        quoted = unexpected_failure(
+            "unexpected error: bad path /track-503", context="Download failed"
+        )
+        real = unexpected_failure(
+            "unexpected error: HTTP Error 503: Service Unavailable",
+            context="Download failed",
+        )
+        assert quoted.kind is FailureKind.PERMANENT
+        assert real.kind is FailureKind.TRANSIENT
+
+
 class TestFailureFrom:
     def test_geo_block_becomes_geo_blocked_error(self) -> None:
         error = failure_from("not available in your country", context="Download failed")
