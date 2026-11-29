@@ -9,8 +9,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.cache import CompositeCache, create_cache
+from src.cache.base import Eviction
 from src.cache.disk import DiskCache
 from src.cache.s3 import S3Cache
+from tests.fakes import FakeRemoteTier
 
 
 @pytest.fixture
@@ -51,7 +53,7 @@ def _make_mock_s3(
     s3.get.return_value = get_return
     s3.exists.return_value = exists_return
     s3.put.return_value = put_return
-    s3.evict_confirmed.return_value = True
+    s3.delete.return_value = True
     return s3
 
 
@@ -127,7 +129,7 @@ class TestCompositeCachePut:
         self, source_file: Path, cached_disk_path: Path
     ) -> None:
         disk = _make_mock_disk(put_return=cached_disk_path)
-        s3 = _make_mock_s3(put_return=source_file)
+        s3 = _make_mock_s3()
         cache = CompositeCache(disk=disk, s3=s3)
 
         result = await cache.put("dQw4w9WgXcQ", source_file)
@@ -192,31 +194,43 @@ class TestCompositeCacheExists:
 class TestCompositeCacheEvict:
     async def test_composite_evict_calls_both(self) -> None:
         disk = _make_mock_disk()
+        disk.evict.return_value = Eviction.COMPLETE
         s3 = _make_mock_s3()
         cache = CompositeCache(disk=disk, s3=s3)
 
-        await cache.evict("dQw4w9WgXcQ")
+        assert await cache.evict("dQw4w9WgXcQ") is Eviction.COMPLETE
 
         disk.evict.assert_called_once_with("dQw4w9WgXcQ")
-        # evict_confirmed both deletes and reports whether it really happened.
-        s3.evict_confirmed.assert_called_once_with("dQw4w9WgXcQ")
+        # delete both deletes and reports whether it really happened.
+        s3.delete.assert_called_once_with("dQw4w9WgXcQ")
 
 
 # ---------------------------------------------------------------------------
-# total_size_bytes()
+# probe() and total_size_bytes()
 # ---------------------------------------------------------------------------
+
+
+class TestCompositeCacheProbe:
+    async def test_probe_is_the_remote_tiers(self, tmp_path: Path) -> None:
+        """Callers probe the cache, not cache.s3, so they need no isinstance."""
+        remote = FakeRemoteTier(tmp_path / "remote")
+        cache = CompositeCache(disk=DiskCache(tmp_path, 10**9), s3=remote)
+        await cache.probe()
+
+        remote.reachable = False
+        with pytest.raises(ConnectionError):
+            await cache.probe()
 
 
 class TestCompositeCacheTotalSize:
-    async def test_composite_total_size_sums_both(self) -> None:
+    async def test_composite_total_size_is_the_disk_tiers(self) -> None:
+        """The budget LRU enforces is a disk budget; S3 has none."""
         disk = _make_mock_disk()
         disk.total_size_bytes = AsyncMock(return_value=500)
         s3 = _make_mock_s3()
-        s3.total_size_bytes = AsyncMock(return_value=1000)
         cache = CompositeCache(disk=disk, s3=s3)
 
-        total = await cache.total_size_bytes()
-        assert total == 1500
+        assert await cache.total_size_bytes() == 500
 
 
 # ---------------------------------------------------------------------------
@@ -280,44 +294,48 @@ class TestCompositeManualChapterEviction:
 
     @staticmethod
     def _composite(tmp_path: Path):
-        from src.cache import CompositeCache
-        from src.cache.disk import DiskCache
-
         disk = DiskCache(tmp_path / "disk", max_size_bytes=10**9)
-        s3 = MagicMock()
-        s3.evict = AsyncMock()
-        s3.evict_confirmed = AsyncMock(return_value=True)
-        return CompositeCache(disk=disk, s3=s3), disk, s3
+        remote = FakeRemoteTier(tmp_path / "remote")
+        return CompositeCache(disk=disk, s3=remote), disk, remote
 
     async def test_clean_eviction_drops_them(self, tmp_path: Path) -> None:
-        cache, disk, s3 = self._composite(tmp_path)
-        s3.exists = AsyncMock(return_value=False)
+        cache, disk, _remote = self._composite(tmp_path)
         await disk.store_manual_chapters("AAAAAAAAAAA", ((0, "Intro"),))
 
-        await cache.evict("AAAAAAAAAAA")
+        assert await cache.evict("AAAAAAAAAAA") is Eviction.COMPLETE
 
         assert await disk.get_manual_chapters("AAAAAAAAAAA") is None
 
     async def test_unconfirmed_s3_eviction_keeps_them(self, tmp_path: Path) -> None:
         """A delete S3 did not acknowledge means the reset was not clean."""
-        cache, disk, s3 = self._composite(tmp_path)
-        s3.evict_confirmed = AsyncMock(return_value=False)
+        cache, disk, remote = self._composite(tmp_path)
+        src = tmp_path / "src.m4a"
+        src.write_bytes(b"audio")
+        await cache.put("AAAAAAAAAAA", src)
+        await cache.store_file_id("AAAAAAAAAAA", "FILEID")
         await disk.store_manual_chapters("AAAAAAAAAAA", ((0, "Intro"),))
+        remote.reachable = False
 
-        await cache.evict("AAAAAAAAAAA")
+        assert await cache.evict("AAAAAAAAAAA") is Eviction.PARTIAL
 
         assert await disk.get_manual_chapters("AAAAAAAAAAA") == ((0, "Intro"),)
+        # The local copy and the sidecars that go with it are still dropped.
+        assert await disk.exists("AAAAAAAAAAA") is False
+        assert await disk.get_file_id("AAAAAAAAAAA") is None
 
     async def test_probe_failure_is_not_treated_as_deletion(
         self, tmp_path: Path
     ) -> None:
         """An S3 outage makes exists() answer 'no' too, so eviction must key off
         the delete result rather than a follow-up probe."""
-        cache, disk, s3 = self._composite(tmp_path)
-        s3.evict_confirmed = AsyncMock(return_value=False)
+        cache, disk, _remote = self._composite(tmp_path)
+        s3 = MagicMock()
+        s3.delete = AsyncMock(return_value=False)
         s3.exists = AsyncMock(return_value=False)
+        cache = CompositeCache(disk=disk, s3=s3)
         await disk.store_manual_chapters("AAAAAAAAAAA", ((0, "Intro"),))
 
         await cache.evict("AAAAAAAAAAA")
 
         assert await disk.get_manual_chapters("AAAAAAAAAAA") == ((0, "Intro"),)
+        s3.exists.assert_not_called()

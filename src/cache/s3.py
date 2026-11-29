@@ -1,11 +1,12 @@
-"""Optional S3 cache backend.
+"""The optional S3 tier behind the disk cache.
 
-Uses the synchronous ``boto3`` client wrapped in ``asyncio.to_thread`` so that
-S3 I/O never blocks the event loop.  This pattern is also fully compatible with
-``moto`` in tests.
+A RemoteTier, not a CacheBackend: CompositeCache is its only user, and it
+stores audio only. Uses the synchronous ``boto3`` client wrapped in
+``asyncio.to_thread`` so that S3 I/O never blocks the event loop. This pattern
+is also fully compatible with ``moto`` in tests.
 
-All S3 errors are caught and logged; operations degrade gracefully
-(get → None, put → original path, exists → False, total_size → 0).
+All S3 errors are caught and logged; operations degrade gracefully (get →
+None, put → nothing stored, exists → False, delete → False). Only probe raises.
 """
 
 import asyncio
@@ -18,7 +19,6 @@ from pathlib import Path
 import boto3
 from botocore.exceptions import ClientError
 
-from src.cache.base import CacheBackend
 from src.utils.media_files import AUDIO_EXTENSIONS, validate_cache_key
 
 logger = logging.getLogger(__name__)
@@ -47,8 +47,8 @@ async def _run_blocking[**P, T](
     return await asyncio.to_thread(func, *args, **kwargs)
 
 
-class S3Cache(CacheBackend):
-    """S3-backed cache using boto3 wrapped with ``asyncio.to_thread``."""
+class S3Cache:
+    """S3-backed RemoteTier using boto3 wrapped with ``asyncio.to_thread``."""
 
     def __init__(self, bucket: str, region: str, local_tmp_dir: Path) -> None:
         self._bucket = bucket
@@ -111,7 +111,7 @@ class S3Cache(CacheBackend):
         await _run_blocking(_check)
 
     # ------------------------------------------------------------------
-    # CacheBackend interface
+    # RemoteTier interface
     # ------------------------------------------------------------------
 
     async def get(self, video_id: str) -> Path | None:
@@ -145,8 +145,8 @@ class S3Cache(CacheBackend):
             logger.warning("S3Cache.get failed for %s", video_id, exc_info=True)
             return None
 
-    async def put(self, video_id: str, file_path: Path) -> Path:
-        """Upload *file_path* to S3 preserving extension; return original path."""
+    async def put(self, video_id: str, file_path: Path) -> None:
+        """Upload a copy of *file_path* to S3, preserving its extension."""
         validate_cache_key(video_id)
         key = _s3_key(video_id, file_path.suffix)
 
@@ -164,16 +164,13 @@ class S3Cache(CacheBackend):
 
         try:
             await _run_blocking(_upload)
-            return file_path
         except ClientError as exc:
             code, msg = self._extract_error(exc)
             logger.warning(
                 "S3Cache.put failed for %s: code=%s msg=%s", video_id, code, msg
             )
-            return file_path
         except Exception:
             logger.warning("S3Cache.put failed for %s", video_id, exc_info=True)
-            return file_path
 
     async def exists(self, video_id: str) -> bool:
         validate_cache_key(video_id)
@@ -193,16 +190,12 @@ class S3Cache(CacheBackend):
             logger.warning("S3Cache.exists failed for %s", video_id, exc_info=True)
             return False
 
-    async def evict(self, video_id: str) -> None:
-        await self.evict_confirmed(video_id)
-
-    async def evict_confirmed(self, video_id: str) -> bool:
+    async def delete(self, video_id: str) -> bool:
         """Delete the object and report whether it is *definitely* gone.
 
-        :meth:`evict` and :meth:`exists` both fold S3 errors into a result that
-        looks normal (nothing raised, "does not exist"). That is fine for the
-        read paths, but a caller about to destroy irreplaceable local data on
-        the strength of "S3 no longer has it" has to be able to tell a real
+        :meth:`exists` folds S3 errors into "does not exist". That is fine for
+        the read paths, but a caller about to destroy irreplaceable local data
+        on the strength of "S3 no longer has it" has to be able to tell a real
         absence from an outage. Only a delete that raised nothing counts.
         """
         validate_cache_key(video_id)
@@ -217,36 +210,10 @@ class S3Cache(CacheBackend):
         except ClientError as exc:
             code, msg = self._extract_error(exc)
             logger.warning(
-                "S3Cache.evict failed for %s: code=%s msg=%s", video_id, code, msg
+                "S3Cache.delete failed for %s: code=%s msg=%s", video_id, code, msg
             )
             return False
         except Exception:
-            logger.warning("S3Cache.evict failed for %s", video_id, exc_info=True)
+            logger.warning("S3Cache.delete failed for %s", video_id, exc_info=True)
             return False
         return True
-
-    async def get_file_id(self, video_id: str) -> str | None:
-        """file_ids are local to a single bot instance — not stored in S3."""
-        return None
-
-    async def store_file_id(self, video_id: str, file_id: str) -> None:
-        """file_ids are local to a single bot instance — not stored in S3."""
-
-    async def total_size_bytes(self) -> int:
-        def _sum_sizes() -> int:
-            total = 0
-            paginator = self._client.get_paginator("list_objects_v2")
-            for page in paginator.paginate(Bucket=self._bucket, Prefix=_S3_KEY_PREFIX):
-                for obj in page.get("Contents", []):
-                    total += obj.get("Size", 0)
-            return total
-
-        try:
-            return await _run_blocking(_sum_sizes)
-        except ClientError as exc:
-            code, msg = self._extract_error(exc)
-            logger.warning("S3Cache.total_size_bytes failed: code=%s msg=%s", code, msg)
-            return 0
-        except Exception:
-            logger.warning("S3Cache.total_size_bytes failed", exc_info=True)
-            return 0

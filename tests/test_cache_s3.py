@@ -130,23 +130,17 @@ class TestS3CachePutGetExistsEvict:
             cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
 
             await cache.put("dQw4w9WgXcQ", source_file)
-            await cache.evict("dQw4w9WgXcQ")
+            assert await cache.delete("dQw4w9WgXcQ") is True
             assert await cache.exists("dQw4w9WgXcQ") is False
 
-    async def test_s3_total_size(self, local_tmp: Path, tmp_path: Path) -> None:
+    async def test_s3_delete_of_a_missing_object_is_confirmed(
+        self, local_tmp: Path
+    ) -> None:
+        """Nothing there is as gone as it gets."""
         with mock_aws():
             _make_bucket()
             cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
-
-            f1 = tmp_path / "a.m4a"
-            f2 = tmp_path / "b.m4a"
-            f1.write_bytes(b"A" * 100)
-            f2.write_bytes(b"B" * 200)
-            await cache.put("AAAAAAAAAAA", f1)
-            await cache.put("BBBBBBBBBBB", f2)
-
-            total = await cache.total_size_bytes()
-            assert total == 300
+            assert await cache.delete("missingVidX") is True
 
 
 # ---------------------------------------------------------------------------
@@ -196,12 +190,12 @@ class TestS3CacheValidatesVideoId:
             with pytest.raises(InvalidCacheKeyError):
                 await cache.exists("has/slash")
 
-    async def test_s3_rejects_invalid_video_id_evict(self, local_tmp: Path) -> None:
+    async def test_s3_rejects_invalid_video_id_delete(self, local_tmp: Path) -> None:
         with mock_aws():
             _make_bucket()
             cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
             with pytest.raises(InvalidCacheKeyError):
-                await cache.evict("a" * 65)
+                await cache.delete("a" * 65)
 
 
 class TestS3CacheGracefulErrors:
@@ -225,8 +219,8 @@ class TestS3CacheGracefulErrors:
         """If S3 upload fails, put() logs a warning but does not raise."""
         cache, mock_client = _make_cache_with_mock_client(local_tmp)
         mock_client.upload_file.side_effect = Exception("upload error")
-        result = await cache.put("dQw4w9WgXcQ", source_file)
-        assert result == source_file
+        await cache.put("dQw4w9WgXcQ", source_file)  # must not raise
+        assert source_file.exists(), "put uploads a copy; the file stays"
 
     async def test_s3_exists_client_error_non_404(self, local_tmp: Path) -> None:
         """Non-404 ClientError in exists() → warning logged, returns False."""
@@ -242,26 +236,17 @@ class TestS3CacheGracefulErrors:
         result = await cache.exists("dQw4w9WgXcQ")
         assert result is False
 
-    async def test_s3_evict_graceful_on_error(self, local_tmp: Path) -> None:
-        """Exception in evict() → warning logged, no raise."""
+    async def test_s3_delete_failure_is_reported_not_raised(
+        self, local_tmp: Path
+    ) -> None:
+        """A failed delete must not read as "gone": evict keys off it."""
         cache, mock_client = _make_cache_with_mock_client(local_tmp)
         mock_client.delete_object.side_effect = Exception("delete failed")
-        await cache.evict("dQw4w9WgXcQ")  # must not raise
+        assert await cache.delete("dQw4w9WgXcQ") is False
 
-    async def test_s3_total_size_graceful_on_error(self, local_tmp: Path) -> None:
-        """Exception in total_size_bytes() → returns 0."""
+    async def test_s3_delete_unconfirmed_when_the_lookup_fails(
+        self, local_tmp: Path
+    ) -> None:
         cache, mock_client = _make_cache_with_mock_client(local_tmp)
-        mock_client.get_paginator.side_effect = Exception("list failed")
-        total = await cache.total_size_bytes()
-        assert total == 0
-
-    async def test_s3_get_file_id_always_returns_none(self, local_tmp: Path) -> None:
-        """S3Cache.get_file_id always returns None (file_ids are local)."""
-        cache, _ = _make_cache_with_mock_client(local_tmp)
-        result = await cache.get_file_id("dQw4w9WgXcQ")
-        assert result is None
-
-    async def test_s3_store_file_id_is_noop(self, local_tmp: Path) -> None:
-        """S3Cache.store_file_id is a no-op — does not raise."""
-        cache, _ = _make_cache_with_mock_client(local_tmp)
-        await cache.store_file_id("dQw4w9WgXcQ", "some_file_id")
+        mock_client.head_object.side_effect = _make_client_error("403")
+        assert await cache.delete("dQw4w9WgXcQ") is False

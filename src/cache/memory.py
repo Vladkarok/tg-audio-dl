@@ -11,10 +11,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.cache.base import CacheBackend
+from src.cache.base import CacheBackend, Chapters, Eviction
 from src.utils.media_files import validate_audio_file, validate_cache_key
-
-Chapters = tuple[tuple[int, str], ...]
 
 
 class InMemoryCache(CacheBackend):
@@ -45,13 +43,17 @@ class InMemoryCache(CacheBackend):
         path = self._audio.get(video_id)
         return path is not None and path.exists()
 
-    async def evict(self, video_id: str) -> None:
+    async def probe(self) -> None:
+        """Nothing to check."""
+
+    async def evict(self, video_id: str) -> Eviction:
         """Drop the audio and every sidecar, like DiskCache's clean reset."""
         validate_cache_key(video_id)
         self._audio.pop(video_id, None)
         self._file_ids.pop(video_id, None)
         self._chapters.pop(video_id, None)
         self._manual.pop(video_id, None)
+        return Eviction.COMPLETE
 
     async def total_size_bytes(self) -> int:
         return sum(p.stat().st_size for p in self._audio.values() if p.exists())

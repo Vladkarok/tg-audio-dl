@@ -15,7 +15,7 @@ from pathlib import Path
 
 import aiofiles
 
-from src.cache.base import CacheBackend, EntryTooLargeError
+from src.cache.base import CacheBackend, EntryTooLargeError, Eviction
 from src.utils.media_files import (
     AUDIO_EXTENSIONS,
     is_cache_key,
@@ -32,6 +32,7 @@ _FILE_ID_RE = re.compile(r"^[A-Za-z0-9_\-.=]{1,512}$")
 # re-fetched from yt-dlp at any time, but hand-entered ones cannot be recovered
 # from anywhere, so they outlive the audio and are reused when it is downloaded
 # again. They are removed only by an explicit evict() (i.e. /redownload).
+# evict_audio() and LRU eviction drop exactly these.
 _SIDECAR_SUFFIXES = frozenset((".fid", ".chapters.json"))
 
 # Schema version of the manual chapters sidecar envelope.
@@ -197,29 +198,39 @@ class DiskCache(CacheBackend):
         validate_cache_key(video_id)
         return self._locate_audio(video_id) is not None
 
-    async def evict(self, video_id: str, *, drop_manual: bool = True) -> None:
-        """Remove the audio and its sidecars.
+    async def evict(self, video_id: str) -> Eviction:
+        """Remove the audio and every sidecar, hand-entered chapters included.
 
-        *drop_manual* is False when the caller could not confirm the audio is
-        gone everywhere (see CompositeCache.evict) — hand-entered chapters are
-        irreplaceable, so they are kept unless the reset really is clean.
+        Explicit eviction is the /redownload "clean reset" path: the upstream
+        audio may be a different edit now, so hand-entered timestamps for the
+        old one must not be silently reattached to it.
+        """
+        await self.evict_audio(video_id)
+        with contextlib.suppress(FileNotFoundError):
+            self._manual_chapters_path(video_id).unlink()
+        return Eviction.COMPLETE
+
+    async def evict_audio(self, video_id: str) -> None:
+        """Remove the audio and the sidecars that go with it, as LRU does.
+
+        Hand-entered chapters are kept. CompositeCache uses this when it cannot
+        confirm the remote copy is gone, so they are still there when that copy
+        is restored.
         """
         validate_cache_key(video_id)
-        # Remove any audio file regardless of extension
         path = self._locate_audio(video_id)
         if path is not None:
             with contextlib.suppress(FileNotFoundError):
                 path.unlink()
-        with contextlib.suppress(FileNotFoundError):
-            self._fid_path(video_id).unlink()
-        with contextlib.suppress(FileNotFoundError):
-            self._chapters_path(video_id).unlink()
-        # Explicit eviction is the /redownload "clean reset" path: the upstream
-        # audio may be a different edit now, so hand-entered timestamps for the
-        # old one must not be silently reattached to it.
-        if drop_manual:
+        self._drop_sidecars(video_id)
+
+    def _drop_sidecars(self, video_id: str) -> None:
+        for suffix in _SIDECAR_SUFFIXES:
             with contextlib.suppress(FileNotFoundError):
-                self._manual_chapters_path(video_id).unlink()
+                (self.cache_dir / f"{video_id}{suffix}").unlink()
+
+    async def probe(self) -> None:
+        """Nothing to check: the directory is created on the first write."""
 
     async def get_file_id(self, video_id: str) -> str | None:
         """Return stored Telegram file_id or None if not stored."""
@@ -392,12 +403,7 @@ class DiskCache(CacheBackend):
                     path.unlink()
                     total -= size
                     logger.info("DiskCache: evicted %s (LRU)", path.name)
-                    # Clean up orphaned sidecar files
-                    video_id = path.stem
-                    for suf in _SIDECAR_SUFFIXES:
-                        sidecar = self.cache_dir / f"{video_id}{suf}"
-                        with contextlib.suppress(FileNotFoundError):
-                            sidecar.unlink()
+                    self._drop_sidecars(path.stem)
                 except FileNotFoundError:
                     pass
 
