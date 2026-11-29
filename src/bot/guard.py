@@ -150,6 +150,12 @@ class Request:
                 await progress.set_step(
                     Step.UPLOADING, StepStatus.ERROR, "An unexpected error occurred"
                 )
+        finally:
+            # Whatever happened, stop the background edits. An animation left
+            # running would keep editing this message for the life of the
+            # process, each tick taking a connection from the pool.
+            with contextlib.suppress(Exception):
+                await progress.close()
 
 
 def admit(
