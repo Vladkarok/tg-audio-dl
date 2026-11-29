@@ -44,6 +44,21 @@ fi
 sed -i "s|^GHCR_IMAGE=.*|GHCR_IMAGE=${GHCR_IMAGE}|" .env
 grep -q '^GHCR_IMAGE=' .env || echo "GHCR_IMAGE=${GHCR_IMAGE}" >> .env
 
+# docker-compose.yml used to hardcode where host.docker.internal points; it
+# now reads HOST_DOCKER_INTERNAL from .env and falls back to the Docker host,
+# which is not the same address when the proxy listens on the LAN IP. Carry an
+# existing deployment's mapping over once, read from the running container, so
+# the upgrade does not quietly move the proxy.
+if ! grep -q '^HOST_DOCKER_INTERNAL=' .env; then
+  mapped=$( (docker inspect youtube-download-bot-bot-1 \
+    --format '{{range .HostConfig.ExtraHosts}}{{println .}}{{end}}' </dev/null 2>/dev/null || true) \
+    | sed -nE '/^host\.docker\.internal[:=]/{s///p;q;}')
+  if [[ -n $mapped ]]; then
+    echo "HOST_DOCKER_INTERNAL=${mapped}" >> .env
+    echo "Kept host.docker.internal -> ${mapped} in .env"
+  fi
+fi
+
 docker compose pull bot
 # Prove the new bot image and the sidecar's new mounts agree on where tracks
 # live, before anything running is recreated: on failure the current bot and

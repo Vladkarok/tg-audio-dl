@@ -427,3 +427,17 @@ class TestTheUploadDoesNotReadTheFileIntoMemory:
             )
         # Falls back to the cached file's own name rather than failing.
         assert Path(bot.send_audio.await_args.kwargs["audio"]) == audio
+
+
+def test_delivery_links_where_the_startup_sweep_looks(tmp_path: Path) -> None:
+    """delivery makes upload links in <cache>/.uploads; post_init sweeps
+    Settings.upload_links_dir at startup. If the names drift, crash leftovers
+    are never swept."""
+    from src.bot import delivery
+    from src.config import Settings
+
+    settings = Settings(
+        TELEGRAM_BOT_TOKEN="123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",  # noqa: S106 — a dummy token
+        CACHE_DIR=tmp_path,
+    )
+    assert settings.upload_links_dir == tmp_path / delivery._UPLOAD_LINK_DIR

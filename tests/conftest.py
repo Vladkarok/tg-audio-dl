@@ -31,6 +31,10 @@ def clear_env_vars(monkeypatch):
         "HEARTBEAT_INTERVAL_SECONDS",
         "HEARTBEAT_PROBE_TIMEOUT_SECONDS",
         "HEARTBEAT_MAX_FAILURES",
+        "COOKIES_FILE",
+        "TELEGRAM_READ_TIMEOUT_SECONDS",
+        "TELEGRAM_WRITE_TIMEOUT_SECONDS",
+        "TELEGRAM_CONNECT_TIMEOUT_SECONDS",
     ]
     for var in vars_to_clear:
         monkeypatch.delenv(var, raising=False)

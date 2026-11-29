@@ -252,13 +252,16 @@ If it shows your home IP — the tunnel works.
 
 ### 4.1 Add PROXY_URL to .env on the server
 
-Docker containers reach microsocks via `host.docker.internal`, which is mapped to the host's
-LAN IP in `docker-compose.yml` through `extra_hosts`:
+Docker containers reach microsocks via `host.docker.internal`. `docker-compose.yml` maps it to
+`HOST_DOCKER_INTERNAL` from `.env`, so set that to the host's LAN IP rather than editing the
+compose file:
 
-```yaml
-extra_hosts:
-  - "host.docker.internal:10.0.0.65"   # host LAN IP — adjust to match yours
+```bash
+echo 'HOST_DOCKER_INTERNAL=<host LAN IP>' >> ~/youtube-download-bot/.env   # e.g. from `ip addr show ens3`
 ```
+
+An existing deployment does not need this by hand: `scripts/deploy.sh` copies the mapping the
+running container already has into `.env` the first time it deploys a compose file that reads it.
 
 > **Why not `host-gateway`?** Docker's `host-gateway` resolves to the Docker bridge interface IP
 > (`172.17.0.1`). If that bridge interface is down or on a different subnet than the container's
@@ -310,6 +313,6 @@ sudo iptables -A INPUT -p tcp --dport 1080 -j DROP
 | `ping 172.20.0.2` fails | Check MikroTik input firewall allows UDP 13231. Check `sudo wg show` for handshake. |
 | `curl --socks5-hostname` hangs | Check `sudo systemctl status microsocks` and `wg-routing`. Check `iptables -t mangle -L -n`. Also verify the WG endpoint bypass rule exists: `ip rule list` should show your home IP → lookup main before the fwmark rule. |
 | `curl` shows Oracle IP (not home IP) | Check MASQUERADE: `iptables -t nat -L POSTROUTING -n` should show MASQUERADE on wg0. |
-| Bot gets "Connection refused" to proxy | Either microsocks is down (`systemctl status microsocks`), or `host.docker.internal` resolves to the wrong host IP. Confirm microsocks binds to `0.0.0.0` (`ss -tlnp \| grep 1080`). Check that `extra_hosts` in `docker-compose.yml` maps `host.docker.internal` to the host's LAN IP (`ip addr show ens3`), not to `host-gateway` (which resolves to the docker0 bridge — often down). |
+| Bot gets "Connection refused" to proxy | Either microsocks is down (`systemctl status microsocks`), or `host.docker.internal` resolves to the wrong host IP. Confirm microsocks binds to `0.0.0.0` (`ss -tlnp \| grep 1080`). Check that `HOST_DOCKER_INTERNAL` in `.env` is the host's LAN IP (`ip addr show ens3`); unset, it falls back to `host-gateway`, which resolves to the docker0 bridge (often down). |
 | Bot still gets "Sign in to confirm" | Verify `PROXY_URL` is in `.env`. Run `docker exec ... env \| grep PROXY` to confirm. |
 | microsocks won't start | Check `sudo systemctl status microsocks -l`. |
