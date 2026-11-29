@@ -59,11 +59,20 @@ person would describe.
 
 `cache/base.py` defines `CacheBackend`. `create_cache()` returns `DiskCache`, or
 `CompositeCache` (disk in front of S3) when S3 is enabled. `InMemoryCache` exists
-for tests; `tests/test_cache_contract.py` holds every adapter to the same
+for tests; `tests/test_cache_contract.py` holds every `CacheBackend` to the same
 behaviour.
 
+`S3Cache` is not a `CacheBackend` but a `RemoteTier`, the narrower interface
+`CompositeCache` needs behind the disk: its `delete` tells "gone" from "could
+not reach S3". `utils/media_files.py` owns the cache key check and the audio
+extensions, which every tier shares.
+
 A cached track is an audio file plus **sidecars** next to it: the Telegram
-`file_id`, the uploader's chapters, and any hand-entered chapters.
+`file_id`, the uploader's chapters, and any hand-entered chapters. S3 keeps a
+copy of the uploader's chapters next to the audio, so a track LRU dropped from
+disk comes back with them. An explicit evict returns an `Eviction`: `PARTIAL`
+when the S3 copy could not be confirmed gone, in which case the hand-entered
+chapters are kept.
 
 ### Shared
 
@@ -105,7 +114,7 @@ updater tags on its own only when `master` holds nothing else unreleased.
 
 ## Tests
 
-`pytest`, 776 of them, with the coverage gate at 80%. Two conventions worth
+`pytest`, about a thousand of them, with the coverage gate at 80%. Two conventions worth
 keeping:
 
 - Tests go through a module's interface. Where a seam exists, they swap the
