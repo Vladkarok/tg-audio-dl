@@ -5,17 +5,23 @@
 # CACHE_DIR and the sidecar opens that path itself. If the sidecar cannot read,
 # at the same path, a file the bot wrote, every upload fails.
 #
-# Run it from the compose project directory after the sidecar has been
-# (re)created and BEFORE the bot is switched to the new image: a one-off
-# container of the new image writes a probe file into CACHE_DIR, and the running
-# sidecar must be able to read it. On failure it says what is wrong and exits
-# non-zero, so the deploy stops while the old bot is still serving.
+# Run it from the compose project directory after `docker compose pull` and
+# BEFORE anything running is recreated. Both halves use one-off containers built
+# from the configuration about to be deployed: a container of the new bot image
+# writes a probe file into CACHE_DIR, and a container of the sidecar, with the
+# sidecar's new mounts, must read it. Nothing running is touched, so on failure
+# the deploy stops with the current bot and sidecar still serving.
+#
+# Every docker command gets an explicit stdin. deploy.sh runs its remote steps
+# as `bash -s` over ssh, so an inherited stdin is the rest of the deploy script:
+# a command that reads it (`docker compose exec/run` without </dev/null do)
+# silently swallows every step after this one.
 #
 # The probe file is left in CACHE_DIR/.uploads; the bot's startup sweep removes
 # everything there when it starts, which the deploy does next.
 set -euo pipefail
 
-out=$(docker compose run --rm --no-deps -T --entrypoint python3 bot - <<'PY'
+if ! out=$(docker compose run --rm --no-deps -T --entrypoint python3 bot - <<'PY'
 import uuid
 
 from src.config import get_settings
@@ -26,17 +32,36 @@ probe = uploads / f"deploy-probe-{uuid.uuid4().hex}"
 probe.write_text("ok")
 print(probe)
 PY
-)
-# The path is the last line; anything the image printed before it is noise.
-probe=$(printf '%s\n' "$out" | tail -n 1)
-
-if ! docker compose exec -T telegram-bot-api sh -c 'test -r "$1"' _ "$probe"; then
+); then
   {
-    echo "The Bot API server cannot read $probe, which the bot just wrote."
-    echo "The bot sends tracks as file:// paths, so both services must mount the"
-    echo "cache at the same path (./cache -> /app/cache in docker-compose.yml) and"
-    echo "CACHE_DIR in .env must be inside it. Not switching the bot."
+    echo "Could not run the new bot image to write a probe into CACHE_DIR."
+    echo "Usually .env no longer validates, or ./cache is not writable by UID 10001."
+    echo "Nothing has been recreated yet."
   } >&2
   exit 1
 fi
-echo "Shared cache OK: the Bot API server can read $probe."
+# The path is the last line; anything the image printed before it is noise.
+probe=$(printf '%s\n' "$out" | tail -n 1)
+
+status=0
+docker compose run --rm --no-deps -T --entrypoint sh telegram-bot-api \
+  -c 'test -r "$1"' _ "$probe" </dev/null || status=$?
+
+case $status in
+  0)
+    echo "Shared cache OK: the Bot API server can read $probe."
+    ;;
+  1)
+    {
+      echo "The Bot API server could not read $probe, which the bot just wrote."
+      echo "The bot sends tracks as file:// paths, so both services must mount the"
+      echo "cache at the same path (./cache -> /app/cache in docker-compose.yml) and"
+      echo "CACHE_DIR in .env must be inside it. Nothing has been recreated yet."
+    } >&2
+    exit 1
+    ;;
+  *)
+    echo "Could not start a sidecar container to check the mount (exit $status). Nothing has been recreated yet." >&2
+    exit 1
+    ;;
+esac

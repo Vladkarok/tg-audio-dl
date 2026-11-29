@@ -44,6 +44,12 @@ sed -i "s|^GHCR_IMAGE=.*|GHCR_IMAGE=${GHCR_IMAGE}|" .env
 grep -q '^GHCR_IMAGE=' .env || echo "GHCR_IMAGE=${GHCR_IMAGE}" >> .env
 
 docker compose pull bot
+# Prove the new bot image and the sidecar's new mounts agree on where tracks
+# live, before anything running is recreated: on failure the current bot and
+# sidecar are untouched and still serving. stdin is /dev/null on purpose: this
+# whole block is read by `bash -s` from the ssh pipe, and a docker command that
+# inherits that stdin swallows every step after it.
+bash scripts/verify_shared_cache.sh </dev/null
 # Apply docker-compose.yml to the sidecar before the bot starts against it:
 # the bot hands the Bot API server a path into the shared cache mount, and a
 # sidecar still running with an older mount set cannot open the file it is
@@ -52,10 +58,6 @@ docker compose pull bot
 # Named explicitly, so the bot is started exactly once, by the line below:
 # each start drops pending updates, and two starts drop twice as many.
 docker compose up -d --remove-orphans telegram-bot-api
-# Before the bot switches to the new image, prove the sidecar can read what
-# that image writes into CACHE_DIR. If not, stop here: the old bot is still
-# running and still uploads the old way, so nothing is broken yet.
-bash scripts/verify_shared_cache.sh
 docker compose up -d --force-recreate bot
 docker image prune -af
 

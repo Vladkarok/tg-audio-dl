@@ -124,11 +124,12 @@ container is capped at 512 MB.
 For that to work, **both containers mount the cache at the same path**
 (`/app/cache`), the Bot API server read-only, and `CACHE_DIR` stays inside it.
 
-The deploy checks this itself. After the sidecar is updated and before the bot
-switches to the new image, `scripts/verify_shared_cache.sh` starts a one-off
-container of the new image, writes a probe file into `CACHE_DIR`, and requires
-the running sidecar to read it at the same path. If it cannot, the deploy stops
-with a message saying why, while the old bot is still serving.
+The deploy checks this itself, before it recreates anything.
+`scripts/verify_shared_cache.sh` starts a one-off container of the new bot
+image to write a probe file into `CACHE_DIR`, and a one-off container of the
+sidecar, with the mounts from the new `docker-compose.yml`, which must read it
+at the same path. If it cannot, the deploy stops with a message saying why,
+and the running bot and sidecar are untouched.
 
 The filename the user gets when saving comes from the path, not from an
 upload parameter, so the bot hardlinks the track under its title in
