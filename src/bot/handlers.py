@@ -674,7 +674,13 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    chapters = await request.deps.chapters.displayed(video_id)
+    chapters_of = request.deps.chapters
+    if await chapters_of.is_suppressed(video_id):
+        # Not "nothing stored": an editor said this track has none. Fetching
+        # metadata here would show the hidden upstream list and overwrite it.
+        await request.reply("No chapters found for this track.")
+        return
+    chapters = await chapters_of.displayed(video_id)
     display_title = video_id
     metadata_checked = False
     if not chapters:
@@ -688,7 +694,7 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         display_title = _usable_track_title(metadata.title, video_id) or video_id
         chapters = metadata.chapters
         if chapters:
-            await request.deps.chapters.store_upstream(video_id, chapters)
+            await chapters_of.store_upstream(video_id, chapters)
         with contextlib.suppress(Exception):
             await status.delete()
 
@@ -938,7 +944,32 @@ async def _process_url_inner(
                 return
             await progress.set_downloading_progress(dp.percentage)
 
-        handled_ids: set[str] = set()
+        # A track counts as sent only once its upload succeeded. A playlist
+        # streams each track as it finishes downloading, and the downloader
+        # swallows an exception from that callback so one bad track does not
+        # stop the rest; counting a track before its upload ran would report
+        # success for a track the user never got.
+        sent_ids: set[str] = set()
+        failed_ids: list[str] = []
+
+        async def upload(result: DownloadResult) -> None:
+            try:
+                await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
+                sent = await _cache_and_upload_one(
+                    bot=context.bot,
+                    chat_id=chat_id,
+                    result=result,
+                    progress=progress,
+                    cache=cache,
+                    paginate=paginate,
+                )
+            except Exception:
+                logger.exception("Could not send %s", result.video_id)
+                sent = False
+            if sent:
+                sent_ids.add(result.video_id)
+            else:
+                failed_ids.append(result.video_id)
 
         async def on_track_start(idx: int, total: int, title: str) -> None:
             await progress.set_playlist_context(
@@ -946,24 +977,12 @@ async def _process_url_inner(
             )
             await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE)
 
-        async def on_track_ready(result: DownloadResult) -> None:
-            handled_ids.add(result.video_id)
-            await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
-            await _cache_and_upload_one(
-                bot=context.bot,
-                chat_id=chat_id,
-                result=result,
-                progress=progress,
-                cache=cache,
-                paginate=paginate,
-            )
-
         results = await downloader.download(
             parsed_url,
             progress_callback=on_progress,
             max_tracks=settings.PLAYLIST_MAX_TRACKS,
             track_start_callback=on_track_start if is_playlist else None,
-            track_ready_callback=on_track_ready if is_playlist else None,
+            track_ready_callback=upload if is_playlist else None,
         )
     except FileTooLargeError as exc:
         logger.exception("File too large for user download")
@@ -987,20 +1006,25 @@ async def _process_url_inner(
     # --- Cache store + Upload -------------------------------------------
     await progress.set_step(Step.DOWNLOADING, StepStatus.DONE)
 
-    # Upload any results not already streamed via on_track_ready
+    # Upload whatever was not already streamed (a single track, or a playlist
+    # track whose callback never ran). A track streamed and failed is not
+    # retried here; a playlist that lists one video twice still sends it twice,
+    # because each streamed callback uploads.
+    seen = sent_ids | set(failed_ids)
     for result in results:
-        if result.video_id in handled_ids:
-            continue
-        await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
-        await _cache_and_upload_one(
-            bot=context.bot,
-            chat_id=chat_id,
-            result=result,
-            progress=progress,
-            cache=cache,
-            paginate=paginate,
-        )
+        if result.video_id not in seen:
+            await upload(result)
 
+    if failed_ids:
+        attempted = len(sent_ids) + len(failed_ids)
+        await progress.set_step(
+            Step.UPLOADING,
+            StepStatus.ERROR,
+            f"{len(failed_ids)} of {attempted} tracks could not be sent"
+            if attempted > 1
+            else "The track could not be sent",
+        )
+        return  # leave the message up so the user sees it; guard stops the rest
     await finish(progress)
 
 
@@ -1025,8 +1049,13 @@ async def _cache_and_upload_one(
     cache: CacheBackend,
     *,
     paginate: bool,
-) -> None:
-    """Cache a DownloadResult then upload it to Telegram."""
+) -> bool:
+    """Cache a DownloadResult then upload it to Telegram.
+
+    Returns False when send_track had nothing to send. A fresh download always
+    passes a path, so a file that vanished in the meantime usually surfaces as
+    an exception from the send instead; the caller counts both as a failure.
+    """
     stored_path: Path | None = None
     try:
         stored_path = await cache.put(result.video_id, result.file_path)
@@ -1042,7 +1071,7 @@ async def _cache_and_upload_one(
     message = _build_audio_message(
         title, display_chapters, result.video_id, paginate=paginate and pageable
     )
-    await send_track(
+    sent = await send_track(
         bot,
         cache,
         chat_id=chat_id,
@@ -1057,6 +1086,7 @@ async def _cache_and_upload_one(
         progress=progress,
         use_file_id=False,
     )
+    return sent is not None
 
 
 async def _edit_error(bot: Bot, progress: ProgressManager, text: str) -> None:

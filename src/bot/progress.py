@@ -225,18 +225,43 @@ class ProgressManager:
     async def close(self) -> None:
         """Stop every background task this manager owns, leaving the message.
 
-        Called when a request ends badly: the error text stays on screen, but
+        Called when a request ends badly: the error stays on screen, but
         nothing keeps editing it. Without this, an animation started just
         before the failure goes on editing the message once a second for the
         life of the process, each tick competing for the HTTPX pool.
+
+        A state still waiting in the deferred flush is sent first, once. It is
+        usually the error itself: updates arrive faster than the debounce
+        while work is going on, so cancelling the flush would leave the user
+        looking at stale progress instead of the reason it failed.
         """
+        had_pending = await self._stop_background()
+        if had_pending:
+            while self._edit_in_flight:
+                await asyncio.sleep(_DEBOUNCE_SECONDS)
+            await self._flush_edit()
+        # An edit that was already in flight (a progress hook's) can schedule a
+        # trailing flush when it lands. Nothing may outlive close().
         await self._cancel_deferred_flush()
+
+    async def _stop_background(self) -> bool:
+        """Cancel animations and the deferred flush; say if one was pending.
+
+        Animations go first: cancelling the flush awaits it, and a still
+        running animation tick could schedule a fresh one in that gap, which
+        would then outlive close().
+        """
         for step in list(self._animation_tasks):
             await self._stop_animation(step)
+        had_pending = self._deferred_flush_task is not None
+        await self._cancel_deferred_flush()
+        return had_pending
 
     async def delete(self) -> None:
         """Stop all background tasks and delete the status message."""
-        await self.close()
+        # No final render: the message is about to go, so it would only cost
+        # a request.
+        await self._stop_background()
         message_id, self._message_id = self._message_id, None
         # Cleared first: a flush that slips through now renders nothing
         # rather than editing a message that is about to stop existing.
@@ -296,8 +321,13 @@ class ProgressManager:
         await self._flush_edit()
 
     def _schedule_deferred_flush(self, delay: float) -> None:
-        """Ensure exactly one trailing flush is pending."""
-        if self._deferred_flush_task is None or self._deferred_flush_task.done():
+        """Ensure exactly one trailing flush is pending.
+
+        A deferred flush that is itself running its edit counts as finished:
+        it rendered the state before this call, so a new one is needed.
+        """
+        task = self._deferred_flush_task
+        if task is None or task.done() or task is asyncio.current_task():
             self._deferred_flush_task = asyncio.create_task(self._deferred_flush(delay))
 
     async def _deferred_flush(self, delay: float) -> None:
@@ -323,11 +353,12 @@ class ProgressManager:
         # Advance the debounce clock BEFORE awaiting so concurrent callers
         # defer instead of each launching their own edit while this one runs.
         self._last_edit_time = time.monotonic()
+        sent_text = self._final_text or self.render()
         try:
             await self._bot.edit_message_text(
                 chat_id=self._chat_id,
                 message_id=self._message_id,
-                text=self._final_text or self.render(),
+                text=sent_text,
             )
         except BadRequest as exc:
             if "message is not modified" not in str(exc).lower():
@@ -339,3 +370,11 @@ class ProgressManager:
         finally:
             self._edit_in_flight = False
             self._last_edit_time = time.monotonic()
+        # A state set while this edit was in flight could not be in it, and a
+        # deferred flush asked for meanwhile may have been this very call. Make
+        # sure a trailing edit picks it up.
+        if (
+            self._message_id is not None
+            and (self._final_text or self.render()) != sent_text
+        ):
+            self._schedule_deferred_flush(_DEBOUNCE_SECONDS)

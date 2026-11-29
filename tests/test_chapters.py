@@ -98,3 +98,17 @@ class TestManualSet:
         assert await chapters.manual(VID) == MANUAL
         assert await chapters.clear_manual(VID) is True
         assert await chapters.clear_manual(VID) is False
+
+
+class TestSuppressed:
+    async def test_an_empty_manual_set_is_suppression(self) -> None:
+        chapters, _ = await _with(upstream=UPSTREAM, manual=())
+        assert await chapters.is_suppressed(VID) is True
+
+    async def test_nothing_stored_is_not_suppression(self) -> None:
+        chapters, _ = await _with(upstream=UPSTREAM)
+        assert await chapters.is_suppressed(VID) is False
+
+    async def test_a_real_manual_set_is_not_suppression(self) -> None:
+        chapters, _ = await _with(manual=MANUAL)
+        assert await chapters.is_suppressed(VID) is False
