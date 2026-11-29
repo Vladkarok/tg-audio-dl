@@ -17,6 +17,7 @@ file and the socket timeout included. Only the test URL is its own.
 from __future__ import annotations
 
 import importlib.metadata
+import logging
 import re
 import shutil
 import socket
@@ -253,17 +254,18 @@ def metadata_options(settings: Settings) -> dict[str, Any]:
     Built by the bot's own _ydl_options, so proxy, cookiefile and
     socket_timeout are the ones a real request would use. The one change:
     warnings stay on, since they are what explains a degraded extraction.
+    They go through the bot's redacting yt-dlp logger, as its errors do: this
+    runs in the deploy log.
     """
     from src.downloader.client import _Purpose, _ydl_options
 
-    opts = _ydl_options(
+    return _ydl_options(
         _Purpose.METADATA,
         proxy_url=settings.PROXY_URL,
         cookies_file=settings.COOKIES_FILE,
         socket_timeout=_SOCKET_TIMEOUT_SECONDS,
+        show_warnings=True,
     )
-    opts["no_warnings"] = False
-    return opts
 
 
 def check_extraction(settings: Settings) -> int:
@@ -304,6 +306,9 @@ def _summary(failures: int) -> int:
 
 def main() -> int:
     print("\n=== tg-audio-dl smoke test ===\n")
+    # yt-dlp's warnings arrive through the bot's logger (see
+    # metadata_options); this is where they are printed.
+    logging.basicConfig(level=logging.WARNING, format=f"  {WARN} %(message)s")
     failures = 0
 
     # --- 1. ffmpeg available ---

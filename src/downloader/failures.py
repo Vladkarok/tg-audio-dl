@@ -8,11 +8,16 @@ loop, the playlist give-up counter, the user-facing message) reads ``kind``
 instead of matching strings again.
 
 Matching is case-insensitive and substring-based: yt-dlp's wording drifts
-between releases, so the markers are stable keywords, not exact messages.
+between releases, so the markers are stable keywords, not exact messages. HTTP
+statuses are the exception, see :data:`_TRANSIENT_STATUS_RE`.
 """
 
 from __future__ import annotations
 
+import re
+import textwrap
+import traceback
+from collections.abc import Callable
 from enum import Enum
 
 
@@ -63,11 +68,6 @@ _UNAVAILABLE_MARKERS = (
 # the same way. Errors not listed here (unsupported URL, no extractor) are
 # deterministic.
 _TRANSIENT_MARKERS = (
-    "403",
-    "429",
-    "500",
-    "502",
-    "503",
     "too many requests",
     "unable to download video data",
     "connection reset",
@@ -76,7 +76,30 @@ _TRANSIENT_MARKERS = (
     "read timed out",
     "temporary failure",
     "incomplete read",
+    # A connection dropped mid-body. yt-dlp words its IncompleteRead as
+    # "N bytes read, M more expected", and http.client's repr names the class.
+    "more expected",
+    "incompleteread",
     "remote end closed",
+)
+
+# The HTTP statuses worth a retry: 403 (see above), 429, 500, 502 and 503.
+# They count only where yt-dlp names them as a status. A bare "503" would
+# match any digits in the message, and yt-dlp quotes URLs in its errors:
+# "Unsupported URL: https://soundcloud.com/artist/track-500" would be retried
+# twice before the user saw it. A word boundary does not help, because "-" is
+# one.
+#
+# The three phrasings, all from the installed yt-dlp and its HTTP stack:
+# - "HTTP Error 403: Forbidden": str() of yt-dlp's networking HTTPError, and
+#   of urllib's, which an error that escapes yt-dlp may still be.
+# - "<HTTPError 403: Forbidden>": its repr(), which ExtractorError appends as
+#   "(caused by <HTTPError 403: ...>)" after its own note.
+# - "Tunnel connection failed: 502 Bad Gateway": an HTTP proxy refusing the
+#   CONNECT (urllib3 and http.client). A residential proxy whose exit node
+#   failed answers this way, and the next attempt gets another node.
+_TRANSIENT_STATUS_RE = re.compile(
+    r"(?:http error|<httperror|tunnel connection failed:) (?:403|429|500|502|503)\b"
 )
 
 
@@ -98,6 +121,8 @@ def classify(message: str) -> FailureKind:
 
 
 def _names_transient_cause(lower: str) -> bool:
+    if _TRANSIENT_STATUS_RE.search(lower):
+        return True
     return any(marker in lower for marker in _TRANSIENT_MARKERS)
 
 
@@ -144,29 +169,103 @@ class FileTooLargeError(DownloadError):
         )
 
 
-def failure_from(message: str, *, context: str) -> DownloadError:
-    """Build the error for a failed yt-dlp call from its (redacted) message.
+def _unchanged(text: str) -> str:
+    return text
+
+
+def failure_from(
+    message: str,
+    *,
+    context: str,
+    redact: Callable[[str], str] = _unchanged,
+) -> DownloadError:
+    """Build the error for a failed yt-dlp call from its message.
 
     *context* names the operation ("Download failed", ...) and prefixes the
     message for the generic kinds. Unavailable and geo-blocked errors keep the
     bare yt-dlp message, which already says what happened.
+
+    The kind is read from *message* as yt-dlp wrote it; only the stored text
+    goes through *redact*. Redaction can replace a short secret wherever it
+    appears, a "403" included, and must not change how a failure is treated.
     """
     kind = classify(message)
+    text = redact(message)
     if kind is FailureKind.GEO_BLOCKED:
-        return GeoBlockedError(message)
+        return GeoBlockedError(text)
     if kind is FailureKind.UNAVAILABLE:
-        return VideoUnavailableError(message)
-    return DownloadError(f"{context}: {message}", kind=kind)
+        return VideoUnavailableError(text)
+    return DownloadError(f"{context}: {text}", kind=kind)
 
 
-def unexpected_failure(message: str, *, context: str) -> DownloadError:
+def unexpected_failure(
+    message: str,
+    *,
+    context: str,
+    redact: Callable[[str], str] = _unchanged,
+) -> DownloadError:
     """Build the error for an exception yt-dlp did not raise itself.
 
     Its text is not a yt-dlp report, so it is never read as "unavailable" or
     "geo-blocked": a geo phrase quoted in some unrelated error must not send
     the download through a fallback route. It can still be transient (a raw
     connection reset that escaped yt-dlp's own handling is worth a retry).
+    *redact* applies to the stored text only, as in :func:`failure_from`.
     """
     transient = _names_transient_cause(message.lower())
     kind = FailureKind.TRANSIENT if transient else FailureKind.PERMANENT
-    return DownloadError(f"{context}: {message}", kind=kind)
+    return DownloadError(f"{context}: {redact(message)}", kind=kind)
+
+
+# ---------------------------------------------------------------------------
+# The cause behind our error
+# ---------------------------------------------------------------------------
+
+
+class UpstreamCause(Exception):
+    """The exception behind one of our errors, with its text redacted.
+
+    yt-dlp's messages can quote the proxy URL, credentials included, and a
+    logged traceback prints every exception in the chain, not just ours. So our
+    error is never chained to yt-dlp's exception itself but to this stand-in:
+    it keeps the original's frames, so the traceback still points at the line
+    that failed, and the text of every exception in the original chain, each
+    redacted, followed by that exception's own frames. For a yt-dlp error the
+    original is the DownloadError raised in ``trouble()``; the frames that
+    explain it belong to the extractor and transport errors behind it. Never
+    raised on its own and never a :class:`DownloadError`, so no caller can
+    catch it by mistake.
+    """
+
+
+def redacted_cause(exc: BaseException, redact: Callable[[str], str]) -> UpstreamCause:
+    """Return the redacted stand-in for *exc* and the chain behind it.
+
+    The chain is walked the way a traceback prints it (``__cause__``, else an
+    unsuppressed ``__context__``). Raise our error ``from`` the result outside
+    the ``except`` block, or Python attaches *exc* as ``__context__`` anyway.
+    """
+    links: list[str] = []
+    seen: set[int] = set()
+    link: BaseException | None = exc
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        entry = f"{_qualified_name(link)}: {redact(str(link))}"
+        if link is not exc and link.__traceback__ is not None:
+            # File, line and source only: no exception text, which would
+            # bypass the redaction.
+            frames = "".join(traceback.format_tb(link.__traceback__)).rstrip()
+            entry += "\n" + textwrap.indent(frames, "  ")
+        links.append(entry)
+        if link.__cause__ is not None:
+            link = link.__cause__
+        else:
+            link = None if link.__suppress_context__ else link.__context__
+    return UpstreamCause("\n  from ".join(links)).with_traceback(exc.__traceback__)
+
+
+def _qualified_name(exc: BaseException) -> str:
+    cls = type(exc)
+    if cls.__module__ == "builtins":
+        return cls.__qualname__
+    return f"{cls.__module__}.{cls.__qualname__}"

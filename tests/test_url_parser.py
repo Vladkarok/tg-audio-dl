@@ -1,11 +1,14 @@
-"""Tests for src/downloader/url_parser.py - Phase 2.
+"""Tests for src/downloader/url_parser.py.
 
-Covers all 16 URL cases from the spec plus edge cases for:
-- canonical_url normalization
-- tracking param stripping
-- video_id / playlist_id extraction
-- extract_media_urls() helper
+Each URL form the parsers accept is one row: the raw URL and the whole
+ParsedURL it must become, so a row asserts the type, ids, canonical URL and
+platform at once. A rejected form is a row in the matching None table. A new
+form is a new row. The classes after the tables cover what a row cannot say:
+properties every SoundCloud cache key shares, and extract_media_urls, which
+finds URLs in free text.
 """
+
+import re
 
 import pytest
 
@@ -14,6 +17,7 @@ from src.downloader.url_parser import (
     Platform,
     URLType,
     extract_media_urls,
+    parse_platform_url,
     parse_soundcloud_url,
     parse_youtube_url,
 )
@@ -23,9 +27,17 @@ from src.downloader.url_parser import (
 # ---------------------------------------------------------------------------
 
 VIDEO_ID = "dQw4w9WgXcQ"
+OTHER_VIDEO_ID = "AbCdEfG1234"
 PLAYLIST_ID = "PLxxxxxxxxxxxxxxxxxxxxx"
 RADIO_ID = "RDdQw4w9WgXcQ"
 RADIO_MM_ID = "RDMMdQw4w9WgXcQ"
+
+SC_ARTIST = "rick-astley"
+SC_TRACK = "never-gonna-give-you-up"
+SC_SET = "greatest-hits"
+SC_TRACK_URL = f"https://soundcloud.com/{SC_ARTIST}/{SC_TRACK}"
+# Pinned: a cache key that changes orphans every track already stored under it.
+SC_TRACK_KEY = "sc_rick-astley_never-gonna-give-you-up_b5c006e333"
 
 
 def canonical_single(vid: str) -> str:
@@ -36,616 +48,400 @@ def canonical_playlist(pid: str) -> str:
     return f"https://www.youtube.com/playlist?list={pid}"
 
 
-# ===========================================================================
-# parse_youtube_url — return type and basic contract
-# ===========================================================================
+def yt_single(vid: str = VIDEO_ID) -> ParsedURL:
+    return ParsedURL(
+        url_type=URLType.SINGLE,
+        video_id=vid,
+        playlist_id=None,
+        canonical_url=canonical_single(vid),
+        platform=Platform.YOUTUBE,
+    )
 
 
-class TestReturnType:
-    """parse_youtube_url always returns ParsedURL | None."""
-
-    def test_returns_parsed_url_for_valid(self):
-        result = parse_youtube_url(f"https://www.youtube.com/watch?v={VIDEO_ID}")
-        assert isinstance(result, ParsedURL)
-
-    def test_returns_none_for_invalid(self):
-        assert parse_youtube_url("https://google.com") is None
-
-    def test_returns_none_for_empty_string(self):
-        assert parse_youtube_url("") is None
-
-    def test_returns_none_for_plain_text(self):
-        assert parse_youtube_url("just some text without a url") is None
-
-    def test_never_raises_on_malformed_input(self):
-        """Must return None, never raise, for any garbage input."""
-        garbage_inputs = [
-            "http://",
-            "://broken",
-            "https://",
-            "not_a_url_at_all",
-            "https://youtube.com",  # no path, no video id
-            "https://www.youtube.com/watch",  # no v= param
-            "https://www.youtube.com/watch?v=",  # empty v=
-        ]
-        for inp in garbage_inputs:
-            result = parse_youtube_url(inp)
-            assert result is None, f"Expected None for {inp!r}, got {result!r}"
+def yt_radio(vid: str = VIDEO_ID) -> ParsedURL:
+    """A mix is downloaded as its seed video, so it canonicalises to that video."""
+    return ParsedURL(
+        url_type=URLType.RADIO_MIX,
+        video_id=vid,
+        playlist_id=None,
+        canonical_url=canonical_single(vid),
+        platform=Platform.YOUTUBE,
+    )
 
 
-# ===========================================================================
-# SINGLE — standard watch URL
-# ===========================================================================
+def yt_playlist(pid: str = PLAYLIST_ID) -> ParsedURL:
+    return ParsedURL(
+        url_type=URLType.PLAYLIST,
+        video_id=None,
+        playlist_id=pid,
+        canonical_url=canonical_playlist(pid),
+        platform=Platform.YOUTUBE,
+    )
 
 
-class TestSingleWatchURL:
-    """Case 1: https://www.youtube.com/watch?v=ID"""
+def sc_single(url: str, key: str | None) -> ParsedURL:
+    """SoundCloud keeps the URL as sent; *key* is None for a short link."""
+    return ParsedURL(
+        url_type=URLType.SINGLE,
+        video_id=key,
+        playlist_id=None,
+        canonical_url=url,
+        platform=Platform.SOUNDCLOUD,
+    )
 
-    def test_url_type_is_single(self):
-        result = parse_youtube_url(f"https://www.youtube.com/watch?v={VIDEO_ID}")
-        assert result.url_type == URLType.SINGLE
 
-    def test_video_id_extracted(self):
-        result = parse_youtube_url(f"https://www.youtube.com/watch?v={VIDEO_ID}")
-        assert result.video_id == VIDEO_ID
+def sc_set(url: str, playlist_id: str) -> ParsedURL:
+    return ParsedURL(
+        url_type=URLType.PLAYLIST,
+        video_id=None,
+        playlist_id=playlist_id,
+        canonical_url=url,
+        platform=Platform.SOUNDCLOUD,
+    )
 
-    def test_playlist_id_is_none(self):
-        result = parse_youtube_url(f"https://www.youtube.com/watch?v={VIDEO_ID}")
-        assert result.playlist_id is None
 
-    def test_canonical_url(self):
-        result = parse_youtube_url(f"https://www.youtube.com/watch?v={VIDEO_ID}")
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_original_url_preserved(self):
-        raw = f"https://www.youtube.com/watch?v={VIDEO_ID}"
-        result = parse_youtube_url(raw)
-        assert result.original_url == raw
+def _watch(query: str) -> str:
+    return f"https://www.youtube.com/watch?{query}"
 
 
 # ===========================================================================
-# SINGLE — youtu.be short links
+# parse_youtube_url — every accepted form
 # ===========================================================================
 
-
-class TestSingleYouTuBe:
-    """Cases 2–3: https://youtu.be/ID and https://youtu.be/ID?si=..."""
-
-    def test_youtu_be_plain(self):
-        result = parse_youtube_url(f"https://youtu.be/{VIDEO_ID}")
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-        assert result.video_id == VIDEO_ID
-
-    def test_youtu_be_canonical_url(self):
-        result = parse_youtube_url(f"https://youtu.be/{VIDEO_ID}")
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_youtu_be_with_si_tracking_param(self):
-        result = parse_youtube_url(f"https://youtu.be/{VIDEO_ID}?si=abc123tracking")
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-        assert result.video_id == VIDEO_ID
-
-    def test_youtu_be_si_stripped_from_canonical(self):
-        result = parse_youtube_url(f"https://youtu.be/{VIDEO_ID}?si=abc123tracking")
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_youtu_be_original_url_preserved(self):
-        raw = f"https://youtu.be/{VIDEO_ID}?si=abc123"
-        result = parse_youtube_url(raw)
-        assert result.original_url == raw
-
-
-# ===========================================================================
-# SINGLE — tracking param stripping (case 4)
-# ===========================================================================
-
-
-class TestTrackingParamStripping:
-    """Case 4: si=, feature=, index=, t= are stripped from canonical_url."""
-
-    def test_si_stripped_from_watch_url(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&si=somevalue"
-        )
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_feature_stripped(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&feature=youtu.be"
-        )
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_index_stripped(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&index=3"
-        )
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_t_timestamp_stripped(self):
-        result = parse_youtube_url(f"https://www.youtube.com/watch?v={VIDEO_ID}&t=42")
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_multiple_tracking_params_stripped(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&si=abc&feature=share&index=2&t=10"
-        )
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_video_id_still_correct_after_stripping(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&si=abc&feature=share"
-        )
-        assert result.video_id == VIDEO_ID
-
-
-# ===========================================================================
-# SINGLE — Shorts (case 5)
-# ===========================================================================
-
-
-class TestSingleShorts:
-    """Case 5: https://www.youtube.com/shorts/ID"""
-
-    def test_shorts_url_type_is_single(self):
-        result = parse_youtube_url(f"https://www.youtube.com/shorts/{VIDEO_ID}")
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-
-    def test_shorts_video_id_extracted(self):
-        result = parse_youtube_url(f"https://www.youtube.com/shorts/{VIDEO_ID}")
-        assert result.video_id == VIDEO_ID
-
-    def test_shorts_canonical_url(self):
-        result = parse_youtube_url(f"https://www.youtube.com/shorts/{VIDEO_ID}")
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_shorts_playlist_id_is_none(self):
-        result = parse_youtube_url(f"https://www.youtube.com/shorts/{VIDEO_ID}")
-        assert result.playlist_id is None
-
-
-# ===========================================================================
-# SINGLE — /live/<id>, /embed/<id>, /v/<id> path forms
-# ===========================================================================
-
-
-class TestSingleLivePermalink:
-    """Live-stream / premiere permalinks: youtube.com/live/ID."""
-
-    def test_live_url_type_is_single(self):
-        result = parse_youtube_url(f"https://www.youtube.com/live/{VIDEO_ID}")
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-
-    def test_live_video_id_extracted(self):
-        result = parse_youtube_url(f"https://www.youtube.com/live/{VIDEO_ID}")
-        assert result.video_id == VIDEO_ID
-
-    def test_live_canonical_url(self):
-        result = parse_youtube_url(f"https://www.youtube.com/live/{VIDEO_ID}")
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_live_with_tracking_param(self):
-        result = parse_youtube_url(f"https://www.youtube.com/live/{VIDEO_ID}?si=abc")
-        assert result is not None
-        assert result.video_id == VIDEO_ID
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-
-class TestSingleEmbed:
-    """Embed permalinks: youtube.com/embed/ID and old /v/ID."""
-
-    def test_embed_url_type_is_single(self):
-        result = parse_youtube_url(f"https://www.youtube.com/embed/{VIDEO_ID}")
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-
-    def test_embed_video_id_extracted(self):
-        result = parse_youtube_url(f"https://www.youtube.com/embed/{VIDEO_ID}")
-        assert result.video_id == VIDEO_ID
-
-    def test_embed_canonical_url(self):
-        result = parse_youtube_url(f"https://www.youtube.com/embed/{VIDEO_ID}")
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_old_v_path_video_id_extracted(self):
-        result = parse_youtube_url(f"https://www.youtube.com/v/{VIDEO_ID}")
-        assert result is not None
-        assert result.video_id == VIDEO_ID
-        assert result.canonical_url == canonical_single(VIDEO_ID)
+YOUTUBE_FORMS = [
+    # The standard watch URL, and the hosts that serve it.
+    pytest.param(_watch(f"v={VIDEO_ID}"), yt_single(), id="watch"),
+    pytest.param(
+        f"https://music.youtube.com/watch?v={VIDEO_ID}", yt_single(), id="music-host"
+    ),
+    pytest.param(f"https://m.youtube.com/watch?v={VIDEO_ID}", yt_single(), id="mobile"),
+    pytest.param(
+        f"https://WWW.YOUTUBE.COM/watch?v={VIDEO_ID}", yt_single(), id="uppercase-host"
+    ),
+    pytest.param(
+        f"https://www.youtube.com:443/watch?v={VIDEO_ID}", yt_single(), id="port-443"
+    ),
+    # Tracking parameters never reach the canonical URL.
+    pytest.param(_watch(f"v={VIDEO_ID}&si=somevalue"), yt_single(), id="watch-si"),
+    pytest.param(
+        _watch(f"v={VIDEO_ID}&feature=youtu.be"), yt_single(), id="watch-feature"
+    ),
+    pytest.param(_watch(f"v={VIDEO_ID}&index=3"), yt_single(), id="watch-index"),
+    pytest.param(_watch(f"v={VIDEO_ID}&t=42"), yt_single(), id="watch-timestamp"),
+    pytest.param(
+        _watch(f"v={VIDEO_ID}&si=abc&feature=share&index=2&t=10"),
+        yt_single(),
+        id="watch-all-tracking",
+    ),
+    pytest.param(
+        _watch(f"v={VIDEO_ID}&si=abc&feature=share"),
+        yt_single(),
+        id="watch-si-feature",
+    ),
+    # youtu.be short links.
+    pytest.param(f"https://youtu.be/{VIDEO_ID}", yt_single(), id="youtu.be"),
+    pytest.param(f"https://YouTu.be/{VIDEO_ID}", yt_single(), id="youtu.be-mixed-case"),
+    pytest.param(
+        f"https://youtu.be/{VIDEO_ID}?si=abc123tracking", yt_single(), id="youtu.be-si"
+    ),
+    pytest.param(
+        f"https://youtu.be/{VIDEO_ID}?si=abc123", yt_single(), id="youtu.be-short-si"
+    ),
+    pytest.param(
+        f"https://youtu.be/{VIDEO_ID}?si=tracking", yt_single(), id="youtu.be-si-word"
+    ),
+    pytest.param(
+        f"https://youtu.be/{VIDEO_ID}?si=tracking123",
+        yt_single(),
+        id="youtu.be-si-word-digits",
+    ),
+    # Path forms that carry the id in the path.
+    pytest.param(
+        f"https://www.youtube.com/shorts/{VIDEO_ID}", yt_single(), id="shorts"
+    ),
+    pytest.param(f"https://www.youtube.com/live/{VIDEO_ID}", yt_single(), id="live"),
+    pytest.param(
+        f"https://www.youtube.com/live/{VIDEO_ID}?si=abc", yt_single(), id="live-si"
+    ),
+    pytest.param(
+        f"https://www.youtube.com/live/{VIDEO_ID}/", yt_single(), id="live-slash"
+    ),
+    pytest.param(f"https://www.youtube.com/embed/{VIDEO_ID}", yt_single(), id="embed"),
+    pytest.param(
+        f"https://www.youtube.com/embed/{VIDEO_ID}/", yt_single(), id="embed-slash"
+    ),
+    pytest.param(f"https://www.youtube.com/v/{VIDEO_ID}", yt_single(), id="old-v-path"),
+    pytest.param(
+        f"https://www.youtube-nocookie.com/embed/{VIDEO_ID}",
+        yt_single(),
+        id="nocookie",
+    ),
+    pytest.param(
+        f"https://youtube-nocookie.com/embed/{VIDEO_ID}",
+        yt_single(),
+        id="nocookie-bare-host",
+    ),
+    # start_radio is a radio trigger only when it is 1.
+    pytest.param(
+        f"https://www.youtube.com/embed/{VIDEO_ID}?start_radio=0",
+        yt_single(),
+        id="start-radio-0",
+    ),
+    pytest.param(_watch(f"v={VIDEO_ID}&start_radio=1"), yt_radio(), id="start-radio-1"),
+    # Radio mixes: list=RD*, list=RDMM*, with or without start_radio.
+    pytest.param(
+        _watch(f"v={VIDEO_ID}&list={RADIO_ID}&start_radio=1"),
+        yt_radio(),
+        id="radio-start-radio",
+    ),
+    pytest.param(
+        _watch(f"v={VIDEO_ID}&list={RADIO_MM_ID}"), yt_radio(), id="radio-rdmm"
+    ),
+    pytest.param(_watch(f"v={VIDEO_ID}&list={RADIO_ID}"), yt_radio(), id="radio-rd"),
+    pytest.param(
+        _watch(f"v={VIDEO_ID}&list={RADIO_ID}&start_radio=1&rv=XyZ"),
+        yt_radio(),
+        id="radio-rv",
+    ),
+    pytest.param(
+        _watch(f"v={OTHER_VIDEO_ID}&list=RD{OTHER_VIDEO_ID}&start_radio=1&rv=XyZ"),
+        yt_radio(OTHER_VIDEO_ID),
+        id="radio-realistic",
+    ),
+    # A whole playlist, and its embed.
+    pytest.param(
+        f"https://www.youtube.com/playlist?list={PLAYLIST_ID}",
+        yt_playlist(),
+        id="playlist",
+    ),
+    pytest.param(
+        f"https://www.youtube.com/embed/videoseries?list={PLAYLIST_ID}",
+        yt_playlist(),
+        id="embed-videoseries",
+    ),
+    pytest.param(
+        f"https://www.youtube-nocookie.com/embed/videoseries?list={PLAYLIST_ID}",
+        yt_playlist(),
+        id="nocookie-videoseries",
+    ),
+    # A video shared from inside a list is that video, not the whole list.
+    pytest.param(
+        _watch(f"v={VIDEO_ID}&list={PLAYLIST_ID}"), yt_single(), id="video-in-pl"
+    ),
+    pytest.param(
+        _watch(f"v={VIDEO_ID}&list=FLxxxxxxxxxxxxxxxxxxxxx"),
+        yt_single(),
+        id="video-in-liked",
+    ),
+    pytest.param(
+        _watch(f"v={VIDEO_ID}&list=UUxxxxxxxxxxxxxxxxxxxxx"),
+        yt_single(),
+        id="video-in-uploads",
+    ),
+    pytest.param(
+        f"https://www.youtube.com/embed/{VIDEO_ID}?list={PLAYLIST_ID}",
+        yt_single(),
+        id="embed-in-pl",
+    ),
+]
 
 
-class TestNoCookieHost:
-    """Privacy-frontend embeds: www.youtube-nocookie.com."""
-
-    def test_nocookie_embed_is_single(self):
-        result = parse_youtube_url(f"https://www.youtube-nocookie.com/embed/{VIDEO_ID}")
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-        assert result.video_id == VIDEO_ID
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_nocookie_bare_host_is_single(self):
-        result = parse_youtube_url(f"https://youtube-nocookie.com/embed/{VIDEO_ID}")
-        assert result is not None
-        assert result.video_id == VIDEO_ID
+@pytest.mark.parametrize(("raw", "expected"), YOUTUBE_FORMS)
+def test_youtube_url_form(raw: str, expected: ParsedURL) -> None:
+    assert parse_youtube_url(raw) == expected
 
 
-class TestCaseInsensitiveHost:
-    """Hostnames are case-insensitive (DNS), so uppercased hosts must work."""
-
-    def test_uppercase_youtube_host_accepted(self):
-        result = parse_youtube_url(f"https://WWW.YOUTUBE.COM/watch?v={VIDEO_ID}")
-        assert result is not None
-        assert result.video_id == VIDEO_ID
-
-    def test_mixed_case_youtu_be_accepted(self):
-        result = parse_youtube_url(f"https://YouTu.be/{VIDEO_ID}")
-        assert result is not None
-        assert result.video_id == VIDEO_ID
-
-    def test_uppercase_host_extracted_from_text(self):
-        results = extract_media_urls(
-            f"watch HTTPS://WWW.YOUTUBE.COM/watch?v={VIDEO_ID} now"
-        )
-        assert len(results) == 1
-        assert results[0].video_id == VIDEO_ID
-
-    def test_uppercase_soundcloud_host_accepted(self):
-        result = parse_soundcloud_url("https://SoundCloud.com/artist/track")
-        assert result is not None
-        assert result.platform == Platform.SOUNDCLOUD
-
-
-class TestEmbedPlaylistSentinel:
-    """/embed/videoseries?list=... is a playlist, not a video."""
-
-    def test_embed_videoseries_is_playlist(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/embed/videoseries?list={PLAYLIST_ID}"
-        )
-        assert result is not None
-        assert result.url_type == URLType.PLAYLIST
-        assert result.playlist_id == PLAYLIST_ID
-        assert result.video_id is None
-        assert result.canonical_url == canonical_playlist(PLAYLIST_ID)
-
-    def test_embed_videoseries_on_nocookie_is_playlist(self):
-        result = parse_youtube_url(
-            f"https://www.youtube-nocookie.com/embed/videoseries?list={PLAYLIST_ID}"
-        )
-        assert result is not None
-        assert result.url_type == URLType.PLAYLIST
-        assert result.playlist_id == PLAYLIST_ID
-
-    def test_embed_videoseries_without_list_is_none(self):
-        result = parse_youtube_url("https://www.youtube.com/embed/videoseries")
-        assert result is None
-
-    def test_embed_real_id_with_list_is_single(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/embed/{VIDEO_ID}?list={PLAYLIST_ID}"
-        )
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-        assert result.video_id == VIDEO_ID
+NOT_YOUTUBE = [
+    pytest.param("", id="empty"),
+    pytest.param("just some text", id="plain-text"),
+    pytest.param("just some text without a url", id="sentence"),
+    pytest.param("not_a_url_at_all", id="identifier"),
+    pytest.param("http://", id="scheme-only"),
+    pytest.param("https://", id="https-scheme-only"),
+    pytest.param("://broken", id="no-scheme"),
+    pytest.param("https://google.com", id="other-site"),
+    pytest.param("https://vimeo.com/123456789", id="vimeo"),
+    pytest.param("https://twitter.com/user/status/12345", id="twitter"),
+    pytest.param("https://www.youtube.com.evil.com/watch?v=abc", id="lookalike-host"),
+    pytest.param("https://youtube.com", id="no-path"),
+    pytest.param("https://www.youtube.com/watch", id="watch-without-v"),
+    pytest.param("https://www.youtube.com/watch?v=", id="empty-v"),
+    pytest.param("https://www.youtube.com/watch?list=PLabc", id="list-without-v"),
+    pytest.param("https://www.youtube.com/embed/videoseries", id="videoseries-no-list"),
+    # A mix needs a seed video to be downloaded as.
+    pytest.param(_watch("start_radio=1&list=RDsomething"), id="radio-without-v"),
+    # A list=RD* is a mix before it is a playlist, so the playlist path does
+    # not accept it either.
+    pytest.param(
+        f"https://www.youtube.com/playlist?list={RADIO_ID}", id="rd-on-playlist-path"
+    ),
+]
 
 
-class TestPathFormTrailingSlash:
-    """Trailing slash on path-based forms must still classify."""
-
-    def test_embed_trailing_slash_is_single(self):
-        result = parse_youtube_url(f"https://www.youtube.com/embed/{VIDEO_ID}/")
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-        assert result.video_id == VIDEO_ID
-
-    def test_live_trailing_slash_is_single(self):
-        result = parse_youtube_url(f"https://www.youtube.com/live/{VIDEO_ID}/")
-        assert result is not None
-        assert result.video_id == VIDEO_ID
+@pytest.mark.parametrize("raw", NOT_YOUTUBE)
+def test_not_a_youtube_url(raw: str) -> None:
+    assert parse_youtube_url(raw) is None
 
 
-class TestStartRadioValue:
-    """start_radio is only a radio trigger when its value is 1."""
-
-    def test_start_radio_zero_is_not_radio(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/embed/{VIDEO_ID}?start_radio=0"
-        )
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-        assert result.video_id == VIDEO_ID
-
-    def test_start_radio_one_is_radio(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&start_radio=1"
-        )
-        assert result is not None
-        assert result.url_type == URLType.RADIO_MIX
+def test_parsed_url_is_frozen() -> None:
+    result = parse_youtube_url(_watch(f"v={VIDEO_ID}"))
+    with pytest.raises((AttributeError, TypeError)):
+        result.video_id = "different_id"  # type: ignore[misc]
 
 
 # ===========================================================================
-# SINGLE — music.youtube.com (case 6)
+# parse_soundcloud_url — every accepted form
 # ===========================================================================
 
-
-class TestSingleMusicYouTube:
-    """Case 6: https://music.youtube.com/watch?v=ID"""
-
-    def test_music_youtube_url_type_is_single(self):
-        result = parse_youtube_url(f"https://music.youtube.com/watch?v={VIDEO_ID}")
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-
-    def test_music_youtube_video_id_extracted(self):
-        result = parse_youtube_url(f"https://music.youtube.com/watch?v={VIDEO_ID}")
-        assert result.video_id == VIDEO_ID
-
-    def test_music_youtube_canonical_normalized_to_www(self):
-        """Canonical URL always uses www.youtube.com, not music.youtube.com."""
-        result = parse_youtube_url(f"https://music.youtube.com/watch?v={VIDEO_ID}")
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-
-# ===========================================================================
-# SINGLE — mobile m.youtube.com (case 13)
-# ===========================================================================
-
-
-class TestSingleMobileYouTube:
-    """Case 13: https://m.youtube.com/watch?v=ID"""
-
-    def test_mobile_url_type_is_single(self):
-        result = parse_youtube_url(f"https://m.youtube.com/watch?v={VIDEO_ID}")
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-
-    def test_mobile_video_id_extracted(self):
-        result = parse_youtube_url(f"https://m.youtube.com/watch?v={VIDEO_ID}")
-        assert result.video_id == VIDEO_ID
-
-    def test_mobile_canonical_normalized_to_www(self):
-        result = parse_youtube_url(f"https://m.youtube.com/watch?v={VIDEO_ID}")
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-
-# ===========================================================================
-# RADIO_MIX — various forms
-# ===========================================================================
+SOUNDCLOUD_FORMS = [
+    pytest.param(SC_TRACK_URL, sc_single(SC_TRACK_URL, SC_TRACK_KEY), id="track"),
+    pytest.param(
+        f"https://www.soundcloud.com/{SC_ARTIST}/{SC_TRACK}",
+        sc_single(f"https://www.soundcloud.com/{SC_ARTIST}/{SC_TRACK}", SC_TRACK_KEY),
+        id="www-host",
+    ),
+    pytest.param(
+        f"https://soundcloud.com:443/{SC_ARTIST}/{SC_TRACK}",
+        sc_single(f"https://soundcloud.com:443/{SC_ARTIST}/{SC_TRACK}", SC_TRACK_KEY),
+        id="port-443",
+    ),
+    pytest.param(
+        "https://SoundCloud.com/artist/track",
+        sc_single("https://SoundCloud.com/artist/track", "sc_artist_track_50267b9aa7"),
+        id="mixed-case-host",
+    ),
+    pytest.param(
+        f"https://soundcloud.com/{'a' * 40}/{'b' * 40}",
+        sc_single(
+            f"https://soundcloud.com/{'a' * 40}/{'b' * 40}",
+            "sc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_bbbbbbbbb_c44b9dac98",
+        ),
+        id="long-slugs-truncated",
+    ),
+    pytest.param(
+        f"https://soundcloud.com/{SC_ARTIST}/sets/{SC_SET}",
+        sc_set(
+            f"https://soundcloud.com/{SC_ARTIST}/sets/{SC_SET}",
+            f"{SC_ARTIST}/sets/{SC_SET}",
+        ),
+        id="set",
+    ),
+    # A short link has no key until a download resolves it.
+    pytest.param(
+        "https://on.soundcloud.com/AbCdEf",
+        sc_single("https://on.soundcloud.com/AbCdEf", None),
+        id="short-link",
+    ),
+]
 
 
-class TestRadioMix:
-    """Cases 7–9: list=RD*, list=RDMM*, start_radio=1 → RADIO_MIX."""
-
-    def test_start_radio_param_is_radio_mix(self):
-        """Case 7: v= + list=RD... + start_radio=1 → RADIO_MIX."""
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={RADIO_ID}&start_radio=1"
-        )
-        assert result is not None
-        assert result.url_type == URLType.RADIO_MIX
-
-    def test_start_radio_video_id_extracted(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={RADIO_ID}&start_radio=1"
-        )
-        assert result.video_id == VIDEO_ID
-
-    def test_start_radio_playlist_id_is_none(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={RADIO_ID}&start_radio=1"
-        )
-        assert result.playlist_id is None
-
-    def test_start_radio_canonical_is_single_video(self):
-        """RADIO_MIX canonical URL must point to the individual video only."""
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={RADIO_ID}&start_radio=1"
-        )
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_rdmm_list_is_radio_mix(self):
-        """Case 8: list=RDMM... → RADIO_MIX."""
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={RADIO_MM_ID}"
-        )
-        assert result is not None
-        assert result.url_type == URLType.RADIO_MIX
-
-    def test_rdmm_video_id_extracted(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={RADIO_MM_ID}"
-        )
-        assert result.video_id == VIDEO_ID
-
-    def test_rd_list_is_radio_mix(self):
-        """Case 9: list=RD... (without start_radio) → RADIO_MIX."""
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={RADIO_ID}"
-        )
-        assert result is not None
-        assert result.url_type == URLType.RADIO_MIX
-
-    def test_rd_list_video_id_extracted(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={RADIO_ID}"
-        )
-        assert result.video_id == VIDEO_ID
-
-    def test_radio_mix_has_video_id_not_none(self):
-        """RADIO_MIX must always have video_id set."""
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={RADIO_ID}&start_radio=1&rv=XyZ"
-        )
-        assert result.video_id is not None
-
-    def test_realistic_radio_url(self):
-        """Full realistic radio URL with rv= param."""
-        url = "https://www.youtube.com/watch?v=AbCdEfG1234&list=RDAbCdEfG1234&start_radio=1&rv=XyZ"
-        result = parse_youtube_url(url)
-        assert result is not None
-        assert result.url_type == URLType.RADIO_MIX
-        assert result.video_id == "AbCdEfG1234"
-        assert result.canonical_url == "https://www.youtube.com/watch?v=AbCdEfG1234"
-
-    def test_start_radio_only_no_v_param_returns_none(self):
-        """start_radio=1 without v= cannot produce a canonical single URL → None."""
-        result = parse_youtube_url(
-            "https://www.youtube.com/watch?start_radio=1&list=RDsomething"
-        )
-        # Must not crash; can be None or treated as invalid
-        assert (
-            result is None
-            or result.video_id is None
-            or result.url_type == URLType.RADIO_MIX
-        )
+@pytest.mark.parametrize(("raw", "expected"), SOUNDCLOUD_FORMS)
+def test_soundcloud_url_form(raw: str, expected: ParsedURL) -> None:
+    assert parse_soundcloud_url(raw) == expected
 
 
-# ===========================================================================
-# PLAYLIST — full playlist (case 10)
-# ===========================================================================
+NOT_SOUNDCLOUD = [
+    pytest.param("", id="empty"),
+    pytest.param("   ", id="blank"),
+    pytest.param("not a url", id="plain-text"),
+    pytest.param("://broken", id="no-scheme"),
+    pytest.param("http://", id="scheme-only"),
+    pytest.param("https://youtube.com/watch?v=abc", id="other-site"),
+    pytest.param(f"https://soundcloud.com/{SC_ARTIST}", id="artist-page"),
+    # Profile pages under an artist, not tracks.
+    *(
+        pytest.param(f"https://soundcloud.com/{SC_ARTIST}/{page}", id=f"/{page}")
+        for page in ("likes", "reposts", "followers", "following", "tracks", "albums")
+    ),
+]
 
 
-class TestPlaylist:
-    """Case 10: https://www.youtube.com/playlist?list=PLxxxx → PLAYLIST."""
-
-    def test_playlist_url_type(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/playlist?list={PLAYLIST_ID}"
-        )
-        assert result is not None
-        assert result.url_type == URLType.PLAYLIST
-
-    def test_playlist_id_extracted(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/playlist?list={PLAYLIST_ID}"
-        )
-        assert result.playlist_id == PLAYLIST_ID
-
-    def test_playlist_video_id_is_none(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/playlist?list={PLAYLIST_ID}"
-        )
-        assert result.video_id is None
-
-    def test_playlist_canonical_url(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/playlist?list={PLAYLIST_ID}"
-        )
-        assert result.canonical_url == canonical_playlist(PLAYLIST_ID)
+@pytest.mark.parametrize("raw", NOT_SOUNDCLOUD)
+def test_not_a_soundcloud_url(raw: str) -> None:
+    assert parse_soundcloud_url(raw) is None
 
 
-# ===========================================================================
-# SINGLE — video within a playlist (cases 11–12)
-# ===========================================================================
+@pytest.mark.parametrize(
+    ("raw", "cache_key"),
+    [
+        pytest.param(_watch(f"v={VIDEO_ID}"), VIDEO_ID, id="youtube-video"),
+        pytest.param(
+            _watch(f"v={VIDEO_ID}&list={RADIO_ID}"), VIDEO_ID, id="youtube-mix"
+        ),
+        pytest.param(
+            f"https://www.youtube.com/playlist?list={PLAYLIST_ID}",
+            None,
+            id="youtube-playlist",
+        ),
+        pytest.param(SC_TRACK_URL, SC_TRACK_KEY, id="soundcloud-track"),
+        pytest.param(
+            f"https://soundcloud.com/{SC_ARTIST}/sets/{SC_SET}",
+            None,
+            id="soundcloud-set",
+        ),
+        pytest.param("https://on.soundcloud.com/AbCdEf", None, id="short-link"),
+    ],
+)
+def test_cache_key_names_the_track_or_nothing(raw: str, cache_key: str | None) -> None:
+    """One rule whatever the platform: a key when the URL names one track."""
+    [parsed] = extract_media_urls(raw)
+    assert parsed.cache_key == cache_key
 
 
-class TestVideoWithinPlaylist:
-    """
-    Cases 11–12: v= AND list=PL* (or FL*, UU*) → treat as SINGLE.
-    User explicitly shared a specific video; do not download the whole list.
-    """
-
-    def test_v_plus_pl_list_is_single(self):
-        """Case 11: v= + list=PL... → SINGLE."""
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={PLAYLIST_ID}"
-        )
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-
-    def test_v_plus_pl_video_id_extracted(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={PLAYLIST_ID}"
-        )
-        assert result.video_id == VIDEO_ID
-
-    def test_v_plus_pl_canonical_is_single_video(self):
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list={PLAYLIST_ID}"
-        )
-        assert result.canonical_url == canonical_single(VIDEO_ID)
-
-    def test_v_plus_fl_list_is_single(self):
-        """Case 12: v= + list=FL... (liked videos) → SINGLE."""
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list=FLxxxxxxxxxxxxxxxxxxxxx"
-        )
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-
-    def test_v_plus_uu_list_is_single(self):
-        """v= + list=UU... (uploads) → SINGLE."""
-        result = parse_youtube_url(
-            f"https://www.youtube.com/watch?v={VIDEO_ID}&list=UUxxxxxxxxxxxxxxxxxxxxx"
-        )
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
+@pytest.mark.parametrize(
+    ("platform", "raw", "expected"),
+    [
+        pytest.param(
+            Platform.YOUTUBE, _watch(f"v={VIDEO_ID}"), yt_single(), id="youtube"
+        ),
+        pytest.param(
+            Platform.SOUNDCLOUD,
+            SC_TRACK_URL,
+            sc_single(SC_TRACK_URL, SC_TRACK_KEY),
+            id="soundcloud",
+        ),
+        pytest.param(
+            Platform.SOUNDCLOUD, _watch(f"v={VIDEO_ID}"), None, id="wrong-platform"
+        ),
+    ],
+)
+def test_parse_platform_url_uses_that_platform_s_parser(
+    platform: Platform, raw: str, expected: ParsedURL | None
+) -> None:
+    assert parse_platform_url(platform, raw) == expected
 
 
-# ===========================================================================
-# Non-YouTube and invalid URLs
-# ===========================================================================
+def test_soundcloud_parser_never_raises_on_a_non_string() -> None:
+    assert parse_soundcloud_url(None) is None  # type: ignore[arg-type]
 
 
-class TestInvalidURLs:
-    """Cases 14–16: non-YouTube URLs return None."""
+class TestSoundCloudCacheKey:
+    """What every SoundCloud key must be, whatever the slugs."""
 
-    def test_google_com_returns_none(self):
-        """Case 15: https://google.com → None."""
-        assert parse_youtube_url("https://google.com") is None
+    KEYED = [
+        SC_TRACK_URL,
+        "https://SoundCloud.com/artist/track",
+        f"https://soundcloud.com/{'a' * 40}/{'b' * 40}",
+    ]
 
-    def test_plain_text_returns_none(self):
-        """Case 14: plain text → None."""
-        assert parse_youtube_url("just some text") is None
+    @pytest.mark.parametrize("url", KEYED)
+    def test_key_is_a_safe_sc_prefixed_cache_key(self, url: str) -> None:
+        key = parse_soundcloud_url(url).video_id
+        assert key is not None
+        assert key.startswith("sc_")
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key)
 
-    def test_empty_string_returns_none(self):
-        """Case 16: empty string → None."""
-        assert parse_youtube_url("") is None
+    def test_key_names_the_artist(self) -> None:
+        key = parse_soundcloud_url(SC_TRACK_URL).video_id
+        assert SC_ARTIST in key or SC_ARTIST.replace("-", "_") in key
 
-    def test_vimeo_url_returns_none(self):
-        assert parse_youtube_url("https://vimeo.com/123456789") is None
-
-    def test_twitter_url_returns_none(self):
-        assert parse_youtube_url("https://twitter.com/user/status/12345") is None
-
-    def test_none_like_youtube_domain_returns_none(self):
-        """Lookalike domain must be rejected."""
-        assert parse_youtube_url("https://www.youtube.com.evil.com/watch?v=abc") is None
-
-    def test_watch_url_without_v_param_returns_none(self):
-        assert parse_youtube_url("https://www.youtube.com/watch?list=PLabc") is None
-
-    def test_watch_url_empty_v_param_returns_none(self):
-        assert parse_youtube_url("https://www.youtube.com/watch?v=") is None
-
-
-# ===========================================================================
-# ParsedURL dataclass integrity
-# ===========================================================================
-
-
-class TestParsedURLDataclass:
-    """Verify ParsedURL is frozen (immutable) and has expected fields."""
-
-    def test_parsed_url_is_frozen(self):
-        result = parse_youtube_url(f"https://www.youtube.com/watch?v={VIDEO_ID}")
-        with pytest.raises((AttributeError, TypeError)):
-            result.video_id = "different_id"  # type: ignore[misc]
-
-    def test_parsed_url_has_original_url_field(self):
-        raw = f"https://youtu.be/{VIDEO_ID}?si=tracking"
-        result = parse_youtube_url(raw)
-        assert result.original_url == raw
-
-    def test_canonical_differs_from_original_when_tracking_params_present(self):
-        raw = f"https://youtu.be/{VIDEO_ID}?si=tracking123"
-        result = parse_youtube_url(raw)
-        assert result.canonical_url != result.original_url
-        assert result.canonical_url == canonical_single(VIDEO_ID)
+    def test_long_slugs_sharing_prefix_do_not_collide(self) -> None:
+        """Two slugs sharing the same 64-char prefix get distinct cache keys."""
+        artist = "a" * 60
+        r1 = parse_soundcloud_url(f"https://soundcloud.com/{artist}/track-one-xxxxx")
+        r2 = parse_soundcloud_url(f"https://soundcloud.com/{artist}/track-two-yyyyy")
+        assert r1.video_id != r2.video_id
+        assert len(r1.video_id) <= 64 and len(r2.video_id) <= 64
 
 
 # ===========================================================================
@@ -786,132 +582,6 @@ class TestPlatformEnum:
 
 
 # ===========================================================================
-# parse_soundcloud_url
-# ===========================================================================
-
-
-SC_ARTIST = "rick-astley"
-SC_TRACK = "never-gonna-give-you-up"
-SC_SET = "greatest-hits"
-
-
-class TestParseSoundCloudURL:
-    """parse_soundcloud_url returns ParsedURL | None."""
-
-    def test_returns_parsed_url_for_track(self):
-        url = f"https://soundcloud.com/{SC_ARTIST}/{SC_TRACK}"
-        result = parse_soundcloud_url(url)
-        assert isinstance(result, ParsedURL)
-
-    def test_returns_none_for_non_sc_url(self):
-        assert parse_soundcloud_url("https://youtube.com/watch?v=abc") is None
-
-    def test_returns_none_for_empty_string(self):
-        assert parse_soundcloud_url("") is None
-
-    def test_returns_none_for_artist_page_only(self):
-        assert parse_soundcloud_url(f"https://soundcloud.com/{SC_ARTIST}") is None
-
-    def test_never_raises_on_garbage(self):
-        for bad in ["not a url", "://broken", None, "   ", "http://"]:
-            assert parse_soundcloud_url(bad) is None  # type: ignore[arg-type]
-
-
-class TestParseSoundCloudSingle:
-    def test_url_type_is_single(self):
-        result = parse_soundcloud_url(f"https://soundcloud.com/{SC_ARTIST}/{SC_TRACK}")
-        assert result.url_type == URLType.SINGLE
-
-    def test_platform_is_soundcloud(self):
-        result = parse_soundcloud_url(f"https://soundcloud.com/{SC_ARTIST}/{SC_TRACK}")
-        assert result.platform == Platform.SOUNDCLOUD
-
-    def test_video_id_is_sc_prefixed_slug(self):
-        result = parse_soundcloud_url(f"https://soundcloud.com/{SC_ARTIST}/{SC_TRACK}")
-        assert result.video_id is not None
-        assert result.video_id.startswith("sc_")
-
-    def test_video_id_contains_artist_and_track(self):
-        result = parse_soundcloud_url(f"https://soundcloud.com/{SC_ARTIST}/{SC_TRACK}")
-        assert (
-            SC_ARTIST in result.video_id
-            or SC_ARTIST.replace("-", "_") in result.video_id
-        )
-
-    def test_video_id_max_64_chars(self):
-        long_artist = "a" * 40
-        long_track = "b" * 40
-        result = parse_soundcloud_url(
-            f"https://soundcloud.com/{long_artist}/{long_track}"
-        )
-        assert len(result.video_id) <= 64
-
-    def test_video_id_safe_chars_only(self):
-        import re
-
-        result = parse_soundcloud_url(f"https://soundcloud.com/{SC_ARTIST}/{SC_TRACK}")
-        assert re.fullmatch(r"[A-Za-z0-9_-]{1,64}", result.video_id)
-
-    def test_long_slugs_sharing_prefix_do_not_collide(self):
-        """Two slugs sharing the same 64-char prefix get distinct cache keys."""
-        artist = "a" * 60
-        r1 = parse_soundcloud_url(f"https://soundcloud.com/{artist}/track-one-xxxxx")
-        r2 = parse_soundcloud_url(f"https://soundcloud.com/{artist}/track-two-yyyyy")
-        assert r1.video_id != r2.video_id
-        assert len(r1.video_id) <= 64 and len(r2.video_id) <= 64
-
-    def test_canonical_url_is_original(self):
-        url = f"https://soundcloud.com/{SC_ARTIST}/{SC_TRACK}"
-        result = parse_soundcloud_url(url)
-        assert result.canonical_url == url
-
-    def test_www_prefix_accepted(self):
-        url = f"https://www.soundcloud.com/{SC_ARTIST}/{SC_TRACK}"
-        result = parse_soundcloud_url(url)
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-
-    def test_non_track_paths_rejected(self):
-        for path in ("likes", "reposts", "followers", "following", "tracks", "albums"):
-            url = f"https://soundcloud.com/{SC_ARTIST}/{path}"
-            assert parse_soundcloud_url(url) is None, f"expected None for /{path}"
-
-
-class TestParseSoundCloudPlaylist:
-    def test_sets_url_type_is_playlist(self):
-        url = f"https://soundcloud.com/{SC_ARTIST}/sets/{SC_SET}"
-        result = parse_soundcloud_url(url)
-        assert result.url_type == URLType.PLAYLIST
-
-    def test_sets_video_id_is_none(self):
-        url = f"https://soundcloud.com/{SC_ARTIST}/sets/{SC_SET}"
-        result = parse_soundcloud_url(url)
-        assert result.video_id is None
-
-    def test_sets_platform_is_soundcloud(self):
-        url = f"https://soundcloud.com/{SC_ARTIST}/sets/{SC_SET}"
-        result = parse_soundcloud_url(url)
-        assert result.platform == Platform.SOUNDCLOUD
-
-    def test_sets_playlist_id_contains_slug(self):
-        url = f"https://soundcloud.com/{SC_ARTIST}/sets/{SC_SET}"
-        result = parse_soundcloud_url(url)
-        assert result.playlist_id is not None
-
-
-class TestParseSoundCloudShortURL:
-    def test_on_soundcloud_returns_single(self):
-        result = parse_soundcloud_url("https://on.soundcloud.com/AbCdEf")
-        assert result is not None
-        assert result.url_type == URLType.SINGLE
-        assert result.platform == Platform.SOUNDCLOUD
-
-    def test_on_soundcloud_video_id_is_none(self):
-        result = parse_soundcloud_url("https://on.soundcloud.com/AbCdEf")
-        assert result.video_id is None
-
-
-# ===========================================================================
 # extract_media_urls — combined YouTube + SoundCloud
 # ===========================================================================
 
@@ -1010,26 +680,19 @@ class TestExtractMediaUrlsOrdering:
 
 
 # ===========================================================================
-# URL edge cases — port numbers and parentheses
+# extract_media_urls — case, ports and parentheses in free text
 # ===========================================================================
 
 
-class TestUrlEdgeCases:
-    """Verify URLs with explicit ports and markdown parentheses are handled."""
+class TestExtractEdgeCases:
+    """The finder regexes accept what the parsers accept."""
 
-    def test_youtube_url_with_port_443(self):
-        """YouTube URL with explicit :443 should be recognised."""
-        result = parse_youtube_url(f"https://www.youtube.com:443/watch?v={VIDEO_ID}")
-        assert result is not None
-        assert result.video_id == VIDEO_ID
-
-    def test_soundcloud_url_with_port_443(self):
-        """SoundCloud URL with explicit :443 should be recognised."""
-        result = parse_soundcloud_url(
-            f"https://soundcloud.com:443/{SC_ARTIST}/{SC_TRACK}"
+    def test_uppercase_host_extracted_from_text(self):
+        results = extract_media_urls(
+            f"watch HTTPS://WWW.YOUTUBE.COM/watch?v={VIDEO_ID} now"
         )
-        assert result is not None
-        assert result.platform == Platform.SOUNDCLOUD
+        assert len(results) == 1
+        assert results[0].video_id == VIDEO_ID
 
     def test_youtube_url_in_parentheses(self):
         """URL wrapped in parentheses (markdown) should be extracted."""

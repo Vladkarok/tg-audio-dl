@@ -6,6 +6,7 @@ All yt-dlp I/O is mocked; no real network calls are made.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -18,10 +19,11 @@ from src.downloader.client import (
     DownloadResult,
     FileTooLargeError,
     GeoBlockedError,
+    RetryPolicy,
     VideoUnavailableError,
     _js_runtimes,
 )
-from src.downloader.failures import FailureKind
+from src.downloader.failures import FailureKind, UpstreamCause
 from src.downloader.url_parser import ParsedURL, Platform, URLType
 
 # ---------------------------------------------------------------------------
@@ -100,7 +102,6 @@ def _make_parsed_single(video_id: str = VIDEO_ID) -> ParsedURL:
         video_id=video_id,
         playlist_id=None,
         canonical_url=f"https://www.youtube.com/watch?v={video_id}",
-        original_url=f"https://www.youtube.com/watch?v={video_id}",
     )
 
 
@@ -110,7 +111,6 @@ def _make_parsed_radio_mix(video_id: str = VIDEO_ID) -> ParsedURL:
         video_id=video_id,
         playlist_id=None,
         canonical_url=f"https://www.youtube.com/watch?v={video_id}",
-        original_url=f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}",
     )
 
 
@@ -120,7 +120,6 @@ def _make_parsed_playlist(playlist_id: str = PLAYLIST_ID) -> ParsedURL:
         video_id=None,
         playlist_id=playlist_id,
         canonical_url=f"https://www.youtube.com/playlist?list={playlist_id}",
-        original_url=f"https://www.youtube.com/playlist?list={playlist_id}",
     )
 
 
@@ -330,7 +329,6 @@ class TestDownloadSoundCloudPlaylistUsesTrackUrls:
             video_id=None,
             playlist_id="artist/sets/myset",
             canonical_url="https://soundcloud.com/artist/sets/myset",
-            original_url="https://soundcloud.com/artist/sets/myset",
             platform=Platform.SOUNDCLOUD,
         )
 
@@ -664,10 +662,12 @@ class TestDownloadErrorClassification:
         return fake_ydl_cls
 
     async def test_transient_error_is_generic_download_error(
-        self, tmp_path: Path
+        self, tmp_path: Path, no_real_retry_delays
     ) -> None:
         downloader = AudioDownloader(
-            download_dir=tmp_path, max_file_size_bytes=10 * 1024 * 1024
+            download_dir=tmp_path,
+            max_file_size_bytes=10 * 1024 * 1024,
+            retry_policy=no_real_retry_delays,
         )
         fake_cls = self._fake_ydl_cls_raising(
             "Unable to download webpage: HTTP Error 503: Service Unavailable"
@@ -692,11 +692,15 @@ class TestDownloadErrorClassification:
         ):
             await downloader.download(_make_parsed_single())
 
-    async def test_transient_error_still_cleans_partials(self, tmp_path: Path) -> None:
+    async def test_transient_error_still_cleans_partials(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
         partial = tmp_path / f"{VIDEO_ID}.m4a"
         partial.write_bytes(b"partial")
         downloader = AudioDownloader(
-            download_dir=tmp_path, max_file_size_bytes=10 * 1024 * 1024
+            download_dir=tmp_path,
+            max_file_size_bytes=10 * 1024 * 1024,
+            retry_policy=no_real_retry_delays,
         )
         fake_cls = self._fake_ydl_cls_raising("Connection reset by peer")
         with (
@@ -1554,10 +1558,10 @@ class TestDownloadIsolation:
                 asyncio.create_task(
                     downloader._download_one(
                         url=_make_parsed_single().canonical_url,
-                        yt_id=VIDEO_ID,
-                        cache_id=None,
+                        cache_key=VIDEO_ID,
                         progress_callback=None,
                         loop=loop,
+                        delays=(),
                     )
                 )
                 for _ in range(2)
@@ -1677,24 +1681,27 @@ class TestTransientRetry:
 
         return factory
 
-    async def test_403_is_retried_and_succeeds(self, tmp_path: Path) -> None:
+    async def test_403_is_retried_and_succeeds(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
         """The observed production failure: HTTP 403 on the media URL."""
         import yt_dlp
 
         captured_dirs: list[Path] = []
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        downloader = AudioDownloader(
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=no_real_retry_delays,
+        )
         errors = [
             yt_dlp.utils.DownloadError(
                 "ERROR: unable to download video data: HTTP Error 403: Forbidden"
             )
         ]
 
-        with (
-            patch("src.downloader.client._RETRY_DELAYS_SECONDS", (0.0, 0.0)),
-            patch(
-                "src.downloader.client.yt_dlp.YoutubeDL",
-                side_effect=self._failing_then_writing_cls(errors, captured_dirs),
-            ),
+        with patch(
+            "src.downloader.client.yt_dlp.YoutubeDL",
+            side_effect=self._failing_then_writing_cls(errors, captured_dirs),
         ):
             results = await downloader.download(_make_parsed_single())
 
@@ -1704,19 +1711,24 @@ class TestTransientRetry:
         assert results[0].file_path == tmp_path / f"{VIDEO_ID}.m4a"
         assert not any(p.name.startswith(".dl-") for p in tmp_path.iterdir())
 
-    async def test_retries_are_exhausted(self, tmp_path: Path) -> None:
+    async def test_retries_are_exhausted(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
         """After the attempt budget is spent the error reaches the caller."""
         import yt_dlp
 
         captured_dirs: list[Path] = []
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        downloader = AudioDownloader(
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=no_real_retry_delays,
+        )
         errors = [
             yt_dlp.utils.DownloadError("ERROR: HTTP Error 403: Forbidden")
             for _ in range(3)
         ]
 
         with (
-            patch("src.downloader.client._RETRY_DELAYS_SECONDS", (0.0, 0.0)),
             patch(
                 "src.downloader.client.yt_dlp.YoutubeDL",
                 side_effect=self._failing_then_writing_cls(errors, captured_dirs),
@@ -1728,7 +1740,9 @@ class TestTransientRetry:
         assert len(captured_dirs) == 3
         assert not any(p.name.startswith(".dl-") for p in tmp_path.iterdir())
 
-    async def test_retry_notifies_the_progress_callback(self, tmp_path: Path) -> None:
+    async def test_retry_notifies_the_progress_callback(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
         """Otherwise the wait looks like a hung download."""
         import yt_dlp
 
@@ -1737,7 +1751,11 @@ class TestTransientRetry:
         async def on_progress(dp: DownloadProgress) -> None:
             seen.append(dp)
 
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        downloader = AudioDownloader(
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=no_real_retry_delays,
+        )
         errors = [yt_dlp.utils.DownloadError("ERROR: HTTP Error 403: Forbidden")]
         captured: list[Path] = []
 
@@ -2143,11 +2161,12 @@ class TestRetryBackoffValues:
     making every other test wait for them (see conftest.no_real_retry_delays).
     """
 
-    def test_one_delay_per_retry(self):
-        """A short delays tuple would IndexError on the last retry."""
-        from src.downloader import client
+    def test_the_downloader_defaults_to_the_production_policy(self):
+        default = inspect.signature(AudioDownloader).parameters["retry_policy"]
+        assert default.default == RetryPolicy()
 
-        assert len(client._RETRY_DELAYS_SECONDS) == client._DOWNLOAD_ATTEMPTS - 1
+    def test_three_attempts(self):
+        assert RetryPolicy().attempts == 3
 
     def test_delays_outlast_a_brief_block(self):
         """Production hit three 403s inside 11s and recovered minutes later,
@@ -2155,9 +2174,60 @@ class TestRetryBackoffValues:
 
         Pinned exactly: a total of 30s split as (30, 0) would satisfy a sum
         check while making the first retry useless."""
-        from src.downloader import client
+        assert RetryPolicy().delays == (5.0, 30.0)
 
-        assert client._RETRY_DELAYS_SECONDS == (5.0, 30.0)
+    def test_two_spent_tracks_end_retrying_for_a_playlist(self):
+        assert RetryPolicy().playlist_giveup == 2
+
+    def test_production_waits_with_asyncio_sleep(self):
+        assert RetryPolicy().sleep is asyncio.sleep
+
+    def test_there_is_one_attempt_per_delay_plus_the_first(self):
+        """The count is derived, so a delays tuple cannot fall out of step."""
+        assert RetryPolicy(delays=()).attempts == 1
+        assert RetryPolicy(delays=(1.0, 2.0, 3.0)).attempts == 4
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"delays": (5.0, -1.0)}, {"playlist_giveup": 0}]
+    )
+    def test_a_nonsensical_policy_is_rejected(self, kwargs):
+        with pytest.raises(ValueError):
+            RetryPolicy(**kwargs)
+
+    async def test_the_downloader_waits_each_delay_in_order(
+        self, tmp_path: Path
+    ) -> None:
+        """The policy's delays and sleep are what the retry loop really uses."""
+        import yt_dlp
+
+        waited: list[float] = []
+
+        async def record(delay: float) -> None:
+            waited.append(delay)
+
+        downloader = AudioDownloader(
+            tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=RetryPolicy(delays=(7.0, 11.0, 13.0), sleep=record),
+        )
+        errors = [
+            yt_dlp.utils.DownloadError("ERROR: HTTP Error 403: Forbidden")
+            for _ in range(4)
+        ]
+        captured: list[Path] = []
+        with (
+            patch(
+                "src.downloader.client.yt_dlp.YoutubeDL",
+                side_effect=TestTransientRetry._failing_then_writing_cls(
+                    errors, captured
+                ),
+            ),
+            pytest.raises(DownloadError),
+        ):
+            await downloader.download(_make_parsed_single())
+
+        assert waited == [7.0, 11.0, 13.0]
+        assert len(captured) == 4
 
 
 class TestPlaylistRetryBudget:
@@ -2180,13 +2250,13 @@ class TestPlaylistRetryBudget:
 
         return factory
 
-    async def test_later_tracks_stop_retrying(self, tmp_path: Path) -> None:
-        from src.downloader.client import (
-            _DOWNLOAD_ATTEMPTS,
-            _PLAYLIST_RETRY_GIVEUP,
+    async def test_later_tracks_stop_retrying(
+        self, tmp_path: Path, no_real_retry_delays: RetryPolicy
+    ) -> None:
+        policy = no_real_retry_delays
+        downloader = AudioDownloader(
+            download_dir=tmp_path, max_file_size_bytes=10**9, retry_policy=policy
         )
-
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
         attempts: list[str] = []
         entries = [(f"vid{i:07d}", f"Track {i}") for i in range(6)]
 
@@ -2203,15 +2273,15 @@ class TestPlaylistRetryBudget:
             await downloader.download(_make_parsed_playlist())
 
         # The first tracks burn the full budget; the rest get one attempt each.
-        expected = _PLAYLIST_RETRY_GIVEUP * _DOWNLOAD_ATTEMPTS + (
-            len(entries) - _PLAYLIST_RETRY_GIVEUP
+        expected = policy.playlist_giveup * policy.attempts + (
+            len(entries) - policy.playlist_giveup
         )
         assert len(attempts) == expected
         # Without the budget every track would have retried.
-        assert len(attempts) < len(entries) * _DOWNLOAD_ATTEMPTS
+        assert len(attempts) < len(entries) * policy.attempts
 
     async def test_tracks_that_were_never_retried_do_not_spend_the_budget(
-        self, tmp_path: Path
+        self, tmp_path: Path, no_real_retry_delays: RetryPolicy
     ) -> None:
         """A private track fails on its first attempt and burns no retries.
 
@@ -2220,8 +2290,7 @@ class TestPlaylistRetryBudget:
         """
         import yt_dlp
 
-        from src.downloader.client import _DOWNLOAD_ATTEMPTS
-
+        policy = no_real_retry_delays
         attempts: list[str] = []
 
         def factory(opts):
@@ -2238,7 +2307,9 @@ class TestPlaylistRetryBudget:
             mock_ydl.extract_info.side_effect = extract_info
             return mock_ydl
 
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        downloader = AudioDownloader(
+            download_dir=tmp_path, max_file_size_bytes=10**9, retry_policy=policy
+        )
         entries = [
             ("privaaaaaaa", "Gone 1"),
             ("privbbbbbbb", "Gone 2"),
@@ -2254,7 +2325,7 @@ class TestPlaylistRetryBudget:
             await downloader.download(_make_parsed_playlist())
 
         live_attempts = [url for url in attempts if "okccccccccc" in url]
-        assert len(live_attempts) == _DOWNLOAD_ATTEMPTS
+        assert len(live_attempts) == policy.attempts
 
 
 # ---------------------------------------------------------------------------
@@ -2323,8 +2394,14 @@ class TestGeoBlockIsItsOwnKind:
         ):
             await downloader.download(_make_parsed_playlist())
 
-    async def test_transient_failure_is_marked_transient(self, tmp_path: Path) -> None:
-        downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+    async def test_transient_failure_is_marked_transient(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
+        downloader = AudioDownloader(
+            tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=no_real_retry_delays,
+        )
         with (
             patch(
                 "src.downloader.client.yt_dlp.YoutubeDL",
@@ -2415,3 +2492,343 @@ class TestEveryCallGetsTheSharedOptions:
         # The probe only lists entries; every track really downloads.
         assert download_flags[0] == (True, False)
         assert all(flags == (False, True) for flags in download_flags[1:])
+
+
+# ---------------------------------------------------------------------------
+# Proxy credentials never reach a log line or a traceback (issue #41)
+# ---------------------------------------------------------------------------
+
+
+def _chain(exc: BaseException) -> list[BaseException]:
+    """Every exception reachable from *exc*, whether a traceback prints it or not."""
+    found: list[BaseException] = []
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        link = pending.pop()
+        if link is None or any(link is seen for seen in found):
+            continue
+        found.append(link)
+        pending.extend((link.__cause__, link.__context__))
+    return found
+
+
+class TestProxyCredentialsAreRedacted:
+    """yt-dlp may quote the authenticated proxy URL; no log may carry it."""
+
+    # Assembled rather than written out: a credential-shaped literal, even a
+    # fake one, trips the repository's secret scanning.
+    PASSWORD = "-".join(("s3cr3t", "p@ss"))
+    PROXY = "http://alice:" + PASSWORD.replace("@", "%40") + "@proxy.example:8080"
+
+    def _downloader(self, tmp_path: Path, proxy: str | None = None) -> AudioDownloader:
+        return AudioDownloader(
+            tmp_path, max_file_size_bytes=10**9, proxy_url=proxy or self.PROXY
+        )
+
+    def _ydl_raising(self, outer: type[Exception], message: str):
+        """A YoutubeDL stand-in that fails with a chained, credential-laden error."""
+
+        def extract(url, download=True):  # noqa: FBT002
+            try:
+                raise ConnectionError(f"tunnel via {self.PROXY} as {self.PASSWORD}")
+            except ConnectionError as inner:
+                raise outer(message) from inner
+
+        def factory(opts):
+            mock_ydl = _make_ydl_mock({})
+            mock_ydl.extract_info.side_effect = extract
+            return mock_ydl
+
+        return factory
+
+    def _assert_clean(self, error: BaseException) -> str:
+        import traceback
+
+        printed = "".join(traceback.format_exception(error))
+        for text in [printed, *(str(link) for link in _chain(error))]:
+            assert "alice" not in text
+            assert self.PASSWORD not in text
+            assert self.PASSWORD.replace("@", "%40") not in text
+            assert "proxy.example" not in text
+        return printed
+
+    async def test_the_raised_chain_and_its_traceback_are_redacted(
+        self, tmp_path: Path
+    ) -> None:
+        import yt_dlp
+
+        factory = self._ydl_raising(
+            yt_dlp.utils.DownloadError,
+            f"ERROR: [youtube] abc: Unable to download webpage via {self.PROXY}",
+        )
+        with (
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await self._downloader(tmp_path).download(_make_parsed_single())
+
+        printed = self._assert_clean(excinfo.value)
+        # Still debuggable: the cause, its type and the inner error are there.
+        assert "<proxy>" in printed
+        assert "yt_dlp.utils.DownloadError" in printed
+        assert "ConnectionError: tunnel via <proxy> as <redacted>" in printed
+
+    async def test_an_exception_yt_dlp_did_not_raise_is_redacted_too(
+        self, tmp_path: Path
+    ) -> None:
+        factory = self._ydl_raising(RuntimeError, f"boom at {self.PROXY}")
+        with (
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await self._downloader(tmp_path).fetch_metadata(_make_parsed_single())
+
+        printed = self._assert_clean(excinfo.value)
+        assert "RuntimeError: boom at <proxy>" in printed
+
+    async def test_a_logged_download_error_carries_no_credentials(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """What the handler's logger.exception("Download error") would write."""
+        import logging
+
+        import yt_dlp
+
+        factory = self._ydl_raising(
+            yt_dlp.utils.DownloadError, f"ERROR: proxy {self.PROXY} refused"
+        )
+        caplog.set_level(logging.DEBUG)
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory):
+            try:
+                await self._downloader(tmp_path).download(_make_parsed_single())
+            except DownloadError:
+                logging.getLogger("test").exception("Download error")
+
+        assert "Download error" in caplog.text
+        assert "alice" not in caplog.text
+        assert self.PASSWORD not in caplog.text
+
+    def test_yt_dlp_error_lines_are_redacted_into_our_log(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Without a logger yt-dlp prints its ERROR line, unredacted, to stderr."""
+        import logging
+
+        from src.downloader.client import _Purpose, _ydl_options
+
+        opts = _ydl_options(
+            _Purpose.DOWNLOAD,
+            proxy_url=self.PROXY,
+            cookies_file=None,
+            socket_timeout=30,
+            output_dir=tmp_path,
+        )
+        caplog.set_level(logging.DEBUG)
+        opts["logger"].error(f"ERROR: Unable to connect to {self.PROXY}")
+        opts["logger"].warning(f"WARNING: {self.PROXY}")  # no_warnings drops it
+        opts["logger"].debug(f"[download] via {self.PROXY}")  # quiet drops it
+
+        assert "ERROR: Unable to connect to <proxy>" in caplog.text
+        assert "alice" not in caplog.text
+        assert "proxy.example" not in caplog.text
+
+    async def test_a_key_in_the_username_is_redacted_on_its_own(
+        self, tmp_path: Path
+    ) -> None:
+        """Many proxy services put the API key in the username, with no password."""
+        proxy = "http://sk_live_abc123:@proxy.example:8080"
+        factory = _raising_ydl_cls(
+            "ERROR: Proxy-Authorization for sk_live_abc123 failed"
+        )
+        with (
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await self._downloader(tmp_path, proxy=proxy).download(
+                _make_parsed_single()
+            )
+        assert "sk_live_abc123" not in str(excinfo.value)
+        assert "Proxy-Authorization for <redacted> failed" in str(excinfo.value)
+
+    async def test_redaction_does_not_change_how_a_failure_is_treated(
+        self, tmp_path: Path, no_real_retry_delays: RetryPolicy
+    ) -> None:
+        """A password of "403" must not hide the status that makes it transient."""
+        proxy = "http://alice:403@proxy.example:8080"
+        constructed: list[dict] = []
+        factory = _raising_ydl_cls("ERROR: HTTP Error 403: Forbidden", constructed)
+        downloader = AudioDownloader(
+            tmp_path,
+            max_file_size_bytes=10**9,
+            proxy_url=proxy,
+            retry_policy=no_real_retry_delays,
+        )
+        with (
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await downloader.download(_make_parsed_single())
+
+        assert excinfo.value.kind is FailureKind.TRANSIENT
+        assert len(constructed) == no_real_retry_delays.attempts
+        assert (
+            str(excinfo.value)
+            == "Download failed: ERROR: HTTP Error <redacted>: Forbidden"
+        )
+
+    def test_a_replacement_is_never_redacted_again(self, tmp_path: Path) -> None:
+        """A password that spells "proxy" leaves the <proxy> placeholder intact."""
+        import logging
+
+        from src.downloader.client import _Purpose, _ydl_options
+
+        proxy = "http://bob:proxy@proxy.example:8080"
+        opts = _ydl_options(
+            _Purpose.METADATA, proxy_url=proxy, cookies_file=None, socket_timeout=30
+        )
+        logger = logging.getLogger("src.downloader.client")
+        with patch.object(logger, "debug") as debug:
+            opts["logger"].error(f"ERROR: {proxy} said proxy")
+        [(_fmt, line)] = [call.args for call in debug.call_args_list]
+        assert line == "ERROR: <proxy> said <redacted>"
+
+    async def test_a_proxy_without_credentials_is_redacted(
+        self, tmp_path: Path
+    ) -> None:
+        import yt_dlp
+
+        proxy = "socks5://10.9.8.7:1080"
+        factory = _raising_ydl_cls(f"ERROR: could not reach {proxy}")
+        with (
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await self._downloader(tmp_path, proxy=proxy).download(
+                _make_parsed_single()
+            )
+        assert str(excinfo.value) == "Download failed: ERROR: could not reach <proxy>"
+        assert type(excinfo.value.__cause__) is UpstreamCause
+        assert yt_dlp.utils.DownloadError not in map(type, _chain(excinfo.value))
+
+
+# ---------------------------------------------------------------------------
+# One cache key rule for every platform (issue #35)
+# ---------------------------------------------------------------------------
+
+
+class TestCacheKey:
+    """A track is reported under the URL's cache key, or yt-dlp's id without one."""
+
+    SC_URL = "https://soundcloud.com/artist/t1"
+
+    @staticmethod
+    def _sc_info(numeric_id: str) -> dict:
+        return {"id": numeric_id, "title": "T1", "uploader": "artist", "ext": "m4a"}
+
+    async def test_a_soundcloud_track_is_reported_under_its_slug_key(
+        self, tmp_path: Path
+    ) -> None:
+        from src.downloader.url_parser import parse_soundcloud_url
+
+        _create_fake_m4a(tmp_path, "100000001")
+        parsed = parse_soundcloud_url(self.SC_URL)
+        with patch(
+            "src.downloader.client.yt_dlp.YoutubeDL",
+            return_value=_make_ydl_mock(self._sc_info("100000001")),
+        ):
+            downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+            [result] = await downloader.download(parsed)
+            metadata = await downloader.fetch_metadata(parsed)
+
+        assert result.video_id == parsed.cache_key
+        assert metadata.video_id == parsed.cache_key
+        # The file itself is still found by yt-dlp's own id.
+        assert result.file_path == tmp_path / "100000001.m4a"
+
+    async def test_a_short_link_falls_back_to_yt_dlp_s_id(self, tmp_path: Path) -> None:
+        from src.downloader.url_parser import parse_soundcloud_url
+
+        _create_fake_m4a(tmp_path, "100000001")
+        parsed = parse_soundcloud_url("https://on.soundcloud.com/AbCdEf")
+        assert parsed.cache_key is None
+        with patch(
+            "src.downloader.client.yt_dlp.YoutubeDL",
+            return_value=_make_ydl_mock(self._sc_info("100000001")),
+        ):
+            downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+            [result] = await downloader.download(parsed)
+
+        assert result.video_id == "100000001"
+
+    async def test_a_set_track_shares_the_key_of_the_same_track_sent_alone(
+        self, tmp_path: Path
+    ) -> None:
+        from src.downloader.url_parser import parse_soundcloud_url
+
+        flat = {
+            "id": "myset",
+            "_type": "playlist",
+            "entries": [{"id": "100000001", "title": "T1", "url": self.SC_URL}],
+        }
+        _create_fake_m4a(tmp_path, "100000001")
+
+        def factory(opts):
+            if opts.get("extract_flat"):
+                return _make_ydl_mock(flat)
+            return _make_ydl_mock(self._sc_info("100000001"))
+
+        playlist = parse_soundcloud_url("https://soundcloud.com/artist/sets/s")
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory):
+            downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+            [result] = await downloader.download(playlist)
+
+        assert result.video_id == parse_soundcloud_url(self.SC_URL).cache_key
+
+    async def test_a_youtube_playlist_track_is_keyed_by_its_video_id(
+        self, tmp_path: Path
+    ) -> None:
+        for entry in FAKE_PLAYLIST_ENTRIES:
+            _create_fake_m4a(tmp_path, entry["id"])
+        infos = iter(FAKE_PLAYLIST_ENTRIES)
+
+        def factory(opts):
+            if opts.get("extract_flat"):
+                return _make_ydl_mock(FAKE_FLAT_PLAYLIST_INFO)
+            return _make_ydl_mock(next(infos))
+
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory):
+            downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+            results = await downloader.download(_make_parsed_playlist(), max_tracks=10)
+
+        assert [r.video_id for r in results] == [e["id"] for e in FAKE_FLAT_ENTRIES]
+
+    async def test_requests_without_a_key_deduplicate_on_the_canonical_url(
+        self, tmp_path: Path
+    ) -> None:
+        """Two downloads of one short link must not run yt-dlp side by side."""
+        from src.downloader.url_parser import parse_soundcloud_url
+
+        _create_fake_m4a(tmp_path, "100000001")
+        call_order: list[str] = []
+
+        async def fake_run_blocking(func, /, *args, **kwargs):
+            call_order.append("enter")
+            await asyncio.sleep(0)
+            result = func(*args, **kwargs)
+            call_order.append("exit")
+            return result
+
+        parsed = parse_soundcloud_url("https://on.soundcloud.com/AbCdEf")
+        downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+        with (
+            patch(
+                "src.downloader.client.yt_dlp.YoutubeDL",
+                return_value=_make_ydl_mock(self._sc_info("100000001")),
+            ),
+            patch("src.downloader.client._run_blocking", new=fake_run_blocking),
+        ):
+            await asyncio.gather(
+                downloader.download(parsed), downloader.download(parsed)
+            )
+
+        assert call_order == ["enter", "exit", "enter", "exit"]

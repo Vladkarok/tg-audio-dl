@@ -9,9 +9,11 @@ from src.downloader.failures import (
     FailureKind,
     FileTooLargeError,
     GeoBlockedError,
+    UpstreamCause,
     VideoUnavailableError,
     classify,
     failure_from,
+    redacted_cause,
     unexpected_failure,
 )
 
@@ -49,6 +51,9 @@ class TestClassify:
             "HTTP Error 429: Too Many Requests",
             "Connection reset by peer",
             "Read timed out",
+            "ERROR: Got error: 1048576 bytes read, 2097152 more expected. "
+            "Giving up after 10 retries",
+            "IncompleteRead(1048576 bytes read, 2097152 more expected)",
         ],
     )
     def test_transient(self, message: str) -> None:
@@ -70,6 +75,80 @@ class TestClassify:
     def test_unavailable_wins_over_a_transient_status(self) -> None:
         # A gone video is never retried, even when an HTTP status rides along.
         assert classify("HTTP Error 403: Private video") is FailureKind.UNAVAILABLE
+
+
+_TRANSIENT_STATUSES = [
+    (403, "Forbidden"),
+    (429, "Too Many Requests"),
+    (500, "Internal Server Error"),
+    (502, "Bad Gateway"),
+    (503, "Service Unavailable"),
+]
+
+
+class TestHttpStatuses:
+    """A status counts only where yt-dlp reports it as one, never as bare digits.
+
+    Each phrasing is tested on its own, so dropping one from the classifier
+    fails here rather than silently turning a real transient error permanent.
+    """
+
+    @pytest.mark.parametrize(("status", "reason"), _TRANSIENT_STATUSES)
+    def test_http_error_text(self, status: int, reason: str) -> None:
+        # str() of yt-dlp's networking HTTPError, as YoutubeDL reports it.
+        message = f"ERROR: [youtube] abc: Unable to download webpage: HTTP Error {status}: {reason}"
+        assert classify(message) is FailureKind.TRANSIENT
+
+    @pytest.mark.parametrize(("status", "reason"), _TRANSIENT_STATUSES)
+    def test_http_error_repr_in_a_caused_by_note(
+        self, status: int, reason: str
+    ) -> None:
+        # ExtractorError appends the cause's repr() when its note omits the text.
+        message = (
+            "ERROR: [youtube] abc: Unable to download API page "
+            f"(caused by <HTTPError {status}: {reason}>)"
+        )
+        assert classify(message) is FailureKind.TRANSIENT
+
+    @pytest.mark.parametrize(("status", "reason"), _TRANSIENT_STATUSES)
+    def test_proxy_tunnel_refusal(self, status: int, reason: str) -> None:
+        # urllib3 / http.client when an HTTP proxy refuses the CONNECT.
+        message = (
+            "ERROR: [youtube] abc: Unable to download webpage: ('Unable to connect "
+            f"to proxy', OSError('Tunnel connection failed: {status} {reason}'))"
+        )
+        assert classify(message) is FailureKind.TRANSIENT
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            # The case from issue #40: a status-like number in a quoted URL.
+            "ERROR: Unsupported URL: https://soundcloud.com/artist/track-500",
+            "ERROR: Unsupported URL: https://soundcloud.com/artist/403",
+            # A proxy URL without credentials is not redacted, so its port shows.
+            "ERROR: Unable to download webpage: socks5://proxy.example:5030 refused",
+            "ERROR: [soundcloud] 1502500: Unable to extract track info",
+            "ERROR: Requested format is not available (itag 429)",
+        ],
+    )
+    def test_digits_that_are_not_a_status_are_permanent(self, message: str) -> None:
+        assert classify(message) is FailureKind.PERMANENT
+
+    def test_a_status_outside_the_list_is_permanent(self) -> None:
+        assert classify("ERROR: [youtube] abc: HTTP Error 404: Not Found") is (
+            FailureKind.PERMANENT
+        )
+
+    def test_an_unexpected_failure_reads_statuses_the_same_way(self) -> None:
+        quoted = unexpected_failure(
+            "unexpected error: bad path /track-503", context="Download failed"
+        )
+        real = unexpected_failure(
+            "unexpected error: HTTP Error 503: Service Unavailable",
+            context="Download failed",
+        )
+        assert quoted.kind is FailureKind.PERMANENT
+        assert real.kind is FailureKind.TRANSIENT
 
 
 class TestFailureFrom:
@@ -98,6 +177,37 @@ class TestFailureFrom:
         error = failure_from("Unsupported URL", context="Failed to fetch metadata")
         assert error.kind is FailureKind.PERMANENT
         assert str(error) == "Failed to fetch metadata: Unsupported URL"
+
+
+class TestRedactedStorage:
+    """The kind is read from yt-dlp's text; only the stored text is redacted."""
+
+    @staticmethod
+    def _hide_403(text: str) -> str:
+        return text.replace("403", "<redacted>")
+
+    def test_failure_from_classifies_before_redacting(self) -> None:
+        error = failure_from(
+            "HTTP Error 403: Forbidden",
+            context="Download failed",
+            redact=self._hide_403,
+        )
+        assert error.kind is FailureKind.TRANSIENT
+        assert str(error) == "Download failed: HTTP Error <redacted>: Forbidden"
+
+    def test_unavailable_keeps_the_redacted_message(self) -> None:
+        error = failure_from("Private video 403", context="x", redact=self._hide_403)
+        assert type(error) is VideoUnavailableError
+        assert str(error) == "Private video <redacted>"
+
+    def test_unexpected_failure_classifies_before_redacting(self) -> None:
+        error = unexpected_failure(
+            "unexpected error: HTTP Error 403: Forbidden",
+            context="x",
+            redact=self._hide_403,
+        )
+        assert error.kind is FailureKind.TRANSIENT
+        assert "403" not in str(error)
 
 
 class TestKindDefaults:
@@ -141,3 +251,53 @@ class TestUnexpectedFailure:
             "unexpected error: Connection reset by peer", context="Download failed"
         )
         assert error.kind is FailureKind.TRANSIENT
+
+
+class TestRedactedCause:
+    """The stand-in that replaces yt-dlp's exception as our error's cause."""
+
+    @staticmethod
+    def _redact(text: str) -> str:
+        return text.replace("secret", "<redacted>")
+
+    def test_every_link_a_traceback_prints_is_kept_and_redacted(self) -> None:
+        try:
+            try:
+                raise OSError("inner secret")
+            except OSError as inner:
+                raise ValueError("outer secret") from inner
+        except ValueError as exc:
+            cause = redacted_cause(exc, self._redact)
+            frames = exc.__traceback__
+
+        assert type(cause) is UpstreamCause
+        outer, inner_link = str(cause).split("\n  from ")
+        assert outer == "ValueError: outer <redacted>"
+        assert inner_link.startswith("OSError: inner <redacted>\n")
+        # The frames survive, so a traceback still shows where it failed: the
+        # outer's as the cause's own, the inner's in its text.
+        assert cause.__traceback__ is frames
+        # Source lines are code, not runtime text: this one names "secret"
+        # only because the test's own source does.
+        assert 'raise OSError("inner secret")' in inner_link
+
+    def test_a_suppressed_context_is_left_out_as_a_traceback_would(self) -> None:
+        try:
+            try:
+                raise OSError("hidden")
+            except OSError:
+                raise ValueError("shown") from None
+        except ValueError as exc:
+            cause = redacted_cause(exc, self._redact)
+        assert str(cause) == "ValueError: shown"
+
+    def test_a_cyclic_chain_terminates(self) -> None:
+        first, second = ValueError("a"), ValueError("b")
+        first.__cause__, second.__cause__ = second, first
+        assert str(redacted_cause(first, self._redact)) == (
+            "ValueError: a\n  from ValueError: b"
+        )
+
+    def test_it_is_not_a_download_error(self) -> None:
+        # A caller catching DownloadError must never catch the cause by mistake.
+        assert not issubclass(UpstreamCause, DownloadError)

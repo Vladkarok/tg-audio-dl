@@ -40,25 +40,25 @@ def clear_env_vars(monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
-@pytest.fixture(autouse=True)
-def no_real_retry_delays(monkeypatch, request):
-    """Collapse the download retry backoff so no test sleeps for it.
+@pytest.fixture
+def no_real_retry_delays():
+    """A retry policy shaped like production's that never waits.
 
-    The production delays are deliberately long (see _RETRY_DELAYS_SECONDS):
-    a transient YouTube block outlives a few seconds, so the retries have to.
-    Tests assert the retry *behaviour*; the values themselves are pinned by
+    The production delays are deliberately long (see RetryPolicy): a
+    transient YouTube block outlives a few seconds, so the retries have to.
+    A test that reaches a retry passes this as ``retry_policy`` and asserts
+    the retry *behaviour*; the values themselves are pinned by
     TestRetryBackoffValues rather than by making the suite wait for them.
     """
-    if "TestRetryBackoffValues" in request.node.nodeid:
-        return  # that class asserts the real values
+    from dataclasses import replace
 
-    from src.downloader import client as downloader_module
+    from src.downloader.client import RetryPolicy
 
-    monkeypatch.setattr(
-        downloader_module,
-        "_RETRY_DELAYS_SECONDS",
-        (0.0,) * len(downloader_module._RETRY_DELAYS_SECONDS),
-    )
+    async def no_wait(_delay: float) -> None:
+        return None
+
+    production = RetryPolicy()
+    return replace(production, delays=(0.0,) * len(production.delays), sleep=no_wait)
 
 
 @pytest.fixture(autouse=True)

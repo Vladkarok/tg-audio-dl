@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TypeGuard
@@ -44,11 +45,23 @@ class Platform(Enum):
 @dataclass(frozen=True)
 class ParsedURL:
     url_type: URLType
+    # The cache key, under a name that predates SoundCloud: read cache_key.
     video_id: str | None
     playlist_id: str | None
     canonical_url: str
-    original_url: str
     platform: Platform = field(default=Platform.YOUTUBE)
+
+    @property
+    def cache_key(self) -> str | None:
+        """The id this track is stored under, or None when the URL cannot say.
+
+        A YouTube video id, or ``sc_<slug>`` for SoundCloud, whose own numeric
+        id yt-dlp only reveals after a download. None for a playlist, which is
+        many tracks, and for an ``on.soundcloud.com`` short link, whose slug is
+        unknown until it is resolved. One rule for every platform, so no
+        caller has to know which of them names a track how.
+        """
+        return self.video_id
 
 
 # ---------------------------------------------------------------------------
@@ -116,20 +129,24 @@ _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_-]")
 
 
 # ---------------------------------------------------------------------------
-# Private helpers — YouTube
+# Private helpers — both platforms
 # ---------------------------------------------------------------------------
 
 
-def _is_youtube_host(host: str) -> bool:
-    """Return True only for legitimate YouTube hostnames.
+def _bare_host(netloc: str) -> str:
+    """Return *netloc* without its port, lowercased, for matching an allowlist.
 
-    Strips an explicit port (e.g. ``youtube.com:443``) before comparing so
-    that URLs copied from browser dev-tools or proxies are still recognised.
+    urlparse leaves an explicit port in netloc (``youtube.com:443``), which
+    URLs copied from browser dev-tools or proxies carry. Hostnames are
+    case-insensitive, and the allowlists are lowercase.
     """
-    # urlparse puts host:port in netloc — strip port if present. Hostnames are
-    # case-insensitive, so normalise before matching the (lowercase) allowlist.
-    bare_host = host.rsplit(":", 1)[0] if ":" in host else host
-    return bare_host.lower() in _YOUTUBE_HOSTS
+    host = netloc.rsplit(":", 1)[0] if ":" in netloc else netloc
+    return host.lower()
+
+
+# ---------------------------------------------------------------------------
+# Private helpers — YouTube
+# ---------------------------------------------------------------------------
 
 
 def _first_param(params: dict[str, list[str]], key: str) -> str | None:
@@ -174,10 +191,14 @@ def _is_valid_video_id(vid: str | None) -> TypeGuard[str]:
 
 
 def _is_valid_playlist_id(pid: str | None) -> TypeGuard[str]:
-    """Validate YouTube playlist IDs against known prefixes."""
+    """Validate YouTube playlist IDs against known prefixes.
+
+    No ``RD`` prefix: a ``list=RD...`` is classified as a radio mix before
+    playlists are considered, so it never reaches this check.
+    """
     if not pid:
         return False
-    return bool(re.fullmatch(r"(?:PL|FL|UU|OLAK5|RD)[A-Za-z0-9_-]{10,80}", pid))
+    return bool(re.fullmatch(r"(?:PL|FL|UU|OLAK5)[A-Za-z0-9_-]{10,80}", pid))
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +239,7 @@ def parse_youtube_url(raw_url: str) -> ParsedURL | None:
     except Exception:  # noqa: BLE001
         return None
 
-    if not _is_youtube_host(parsed.netloc):
+    if _bare_host(parsed.netloc) not in _YOUTUBE_HOSTS:
         return None
 
     try:
@@ -247,7 +268,6 @@ def parse_youtube_url(raw_url: str) -> ParsedURL | None:
             video_id=video_id,
             playlist_id=None,
             canonical_url=_make_canonical_single(video_id),
-            original_url=raw_url,
             platform=Platform.YOUTUBE,
         )
 
@@ -262,7 +282,6 @@ def parse_youtube_url(raw_url: str) -> ParsedURL | None:
             video_id=None,
             playlist_id=list_id,
             canonical_url=_make_canonical_playlist(list_id),
-            original_url=raw_url,
             platform=Platform.YOUTUBE,
         )
 
@@ -273,7 +292,6 @@ def parse_youtube_url(raw_url: str) -> ParsedURL | None:
             video_id=video_id,
             playlist_id=None,
             canonical_url=_make_canonical_single(video_id),
-            original_url=raw_url,
             platform=Platform.YOUTUBE,
         )
 
@@ -299,10 +317,7 @@ def parse_soundcloud_url(raw_url: str) -> ParsedURL | None:
     except Exception:  # noqa: BLE001
         return None
 
-    # Strip explicit port (e.g. soundcloud.com:443) from netloc and lowercase —
-    # hostnames are case-insensitive.
-    raw_host = parsed.netloc
-    host = (raw_host.rsplit(":", 1)[0] if ":" in raw_host else raw_host).lower()
+    host = _bare_host(parsed.netloc)
 
     # on.soundcloud.com short URLs — can't derive slug, no video_id
     if host == "on.soundcloud.com":
@@ -314,7 +329,6 @@ def parse_soundcloud_url(raw_url: str) -> ParsedURL | None:
             video_id=None,
             playlist_id=None,
             canonical_url=raw_url,
-            original_url=raw_url,
             platform=Platform.SOUNDCLOUD,
         )
 
@@ -339,7 +353,6 @@ def parse_soundcloud_url(raw_url: str) -> ParsedURL | None:
             video_id=None,
             playlist_id=f"{artist}/sets/{set_name}",
             canonical_url=raw_url,
-            original_url=raw_url,
             platform=Platform.SOUNDCLOUD,
         )
 
@@ -354,7 +367,6 @@ def parse_soundcloud_url(raw_url: str) -> ParsedURL | None:
         video_id=video_id,
         playlist_id=None,
         canonical_url=raw_url,
-        original_url=raw_url,
         platform=Platform.SOUNDCLOUD,
     )
 
@@ -362,6 +374,25 @@ def parse_soundcloud_url(raw_url: str) -> ParsedURL | None:
 # ---------------------------------------------------------------------------
 # Public API — combined extractor
 # ---------------------------------------------------------------------------
+
+# Per platform: the regex that finds its URLs in free text, and the parser for
+# one of them. A new platform is one row here.
+_PLATFORMS: dict[
+    Platform, tuple[re.Pattern[str], Callable[[str], ParsedURL | None]]
+] = {
+    Platform.YOUTUBE: (_YT_URL_RE, parse_youtube_url),
+    Platform.SOUNDCLOUD: (_SC_URL_RE, parse_soundcloud_url),
+}
+
+
+def parse_platform_url(platform: Platform, raw_url: str) -> ParsedURL | None:
+    """Parse *raw_url* as a URL of *platform*, or return None.
+
+    For a URL whose platform is already known, such as a playlist entry: it is
+    keyed exactly like the same URL sent on its own.
+    """
+    _finder, parse = _PLATFORMS[platform]
+    return parse(raw_url)
 
 
 def extract_media_urls(text: str) -> list[ParsedURL]:
@@ -373,25 +404,14 @@ def extract_media_urls(text: str) -> list[ParsedURL]:
     if not text:
         return []
 
-    # Collect (position, raw_url, platform) for every match across both regexes
-    candidates: list[tuple[int, str, str]] = []
-    for match in _YT_URL_RE.finditer(text):
-        url = match.group(0).removesuffix(")")  # strip one trailing paren (markdown)
-        candidates.append((match.start(), url, "youtube"))
-    for match in _SC_URL_RE.finditer(text):
-        url = match.group(0).removesuffix(")")
-        candidates.append((match.start(), url, "soundcloud"))
+    found: list[tuple[int, ParsedURL]] = []
+    for finder, parse in _PLATFORMS.values():
+        for match in finder.finditer(text):
+            # Strip one trailing paren, from a markdown link.
+            parsed = parse(match.group(0).removesuffix(")"))
+            if parsed is not None:
+                found.append((match.start(), parsed))
 
-    # Sort by position to preserve order of appearance in the source text
-    candidates.sort(key=lambda c: c[0])
-
-    results: list[ParsedURL] = []
-    for _pos, raw_url, platform in candidates:
-        if platform == "youtube":
-            parsed = parse_youtube_url(raw_url)
-        else:
-            parsed = parse_soundcloud_url(raw_url)
-        if parsed is not None:
-            results.append(parsed)
-
-    return results
+    # Order of appearance in the text, whichever platform each URL is on.
+    found.sort(key=lambda item: item[0])
+    return [parsed for _position, parsed in found]

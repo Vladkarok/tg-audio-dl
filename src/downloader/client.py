@@ -32,11 +32,12 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 from urllib.parse import urlparse as _urlparse
 
 import yt_dlp
@@ -46,12 +47,16 @@ from src.downloader.failures import FailureKind as FailureKind
 from src.downloader.failures import FileTooLargeError as FileTooLargeError
 from src.downloader.failures import GeoBlockedError as GeoBlockedError
 from src.downloader.failures import VideoUnavailableError as VideoUnavailableError
-from src.downloader.failures import failure_from, unexpected_failure
+from src.downloader.failures import (
+    failure_from,
+    redacted_cause,
+    unexpected_failure,
+)
 from src.downloader.url_parser import (
     ParsedURL,
     Platform,
     URLType,
-    parse_soundcloud_url,
+    parse_platform_url,
 )
 from src.utils.keyed_lock import KeyedLock
 
@@ -166,6 +171,85 @@ def _js_runtimes() -> dict[str, dict[str, str]]:
     return {"deno": {}}
 
 
+class _ProxyRedactor:
+    """Removes a proxy URL and its credentials from text bound for a log.
+
+    Built from the proxy one yt-dlp call actually used, so the text of that
+    call's errors is redacted for exactly that route. The whole URL becomes
+    ``<proxy>`` (credentials or not: a log has no use for it), a userinfo
+    left elsewhere in the text is dropped, and the username and password on
+    their own, raw or percent-decoded, become ``<redacted>``: many proxy
+    services put the API key in the username.
+
+    One pass, longest secret first, so a replacement is never rescanned: a
+    password that happens to be "proxy" cannot rewrite ``<proxy>``.
+    """
+
+    def __init__(self, proxy_url: str | None) -> None:
+        self._table: dict[str, str] = {}
+        if proxy_url:
+            self._table[proxy_url] = "<proxy>"
+            self._add_credentials(proxy_url)
+        secrets = sorted(self._table, key=len, reverse=True)
+        self._pattern = (
+            re.compile("|".join(map(re.escape, secrets))) if secrets else None
+        )
+
+    def _add_credentials(self, proxy_url: str) -> None:
+        try:
+            netloc = _urlparse(proxy_url).netloc
+        except ValueError:
+            return
+        userinfo, at, _host = netloc.rpartition("@")
+        if not at:
+            return
+        username, _colon, password = userinfo.partition(":")
+        for form in (userinfo, unquote(userinfo)):
+            self._table.setdefault(f"{form}@", "")
+        for secret in (username, unquote(username), password, unquote(password)):
+            if secret:
+                self._table.setdefault(secret, "<redacted>")
+
+    def __call__(self, text: str) -> str:
+        if self._pattern is None:
+            return text
+        return self._pattern.sub(lambda match: self._table[match.group(0)], text)
+
+
+class _YtdlpLog:
+    """yt-dlp's ``logger`` option: its error lines, redacted, at debug level.
+
+    Without a logger, yt-dlp prints each ERROR line straight to stderr, which
+    is the container log, before raising. That line can quote the proxy URL,
+    so it has to pass the same redaction as our error. Once a logger is set
+    yt-dlp stops honouring ``quiet`` and ``no_warnings`` and hands it
+    everything; this drops what those options dropped, warnings included
+    unless *show_warnings* asks for them (the smoke test does: they explain a
+    degraded extraction).
+    """
+
+    def __init__(self, redact: _ProxyRedactor, *, show_warnings: bool = False) -> None:
+        self._redact = redact
+        self._show_warnings = show_warnings
+
+    def debug(self, msg: str) -> None:
+        """Progress and status lines, which ``quiet`` silenced."""
+
+    def info(self, msg: str) -> None:
+        """Not called by yt-dlp today; silenced like ``debug`` if it ever is."""
+
+    def warning(self, msg: str) -> None:
+        """Warnings, which ``no_warnings`` silenced, unless they were asked for."""
+        if self._show_warnings:
+            logger.warning("yt-dlp: %s", self._redact(msg))
+
+    def error(self, msg: str) -> None:
+        # The same text arrives in the error yt-dlp raises right after, which
+        # the retry loop, the playlist and the handler each log, so this line
+        # is only for a debugging session.
+        logger.debug("yt-dlp: %s", self._redact(msg))
+
+
 class _Purpose(Enum):
     """What a yt-dlp call is for. Decides the purpose-specific options."""
 
@@ -183,6 +267,7 @@ def _ydl_options(
     output_dir: Path | None = None,
     progress_hook: Callable[[dict[str, Any]], None] | None = None,
     playlistend: int | None = None,
+    show_warnings: bool = False,
 ) -> dict[str, Any]:
     """Build the options dict for one yt-dlp call.
 
@@ -191,15 +276,17 @@ def _ydl_options(
     unblock, and ``js_runtimes`` answers YouTube's signature challenge, which
     even metadata-only calls can hit. *proxy_url* is the network route for this
     one call, passed in rather than read from the downloader, so an attempt can
-    choose its route.
+    choose its route. yt-dlp's own error lines go through ``logger``, redacted
+    for that route, and so are its warnings when *show_warnings* is set.
 
     A fresh dict per call: YoutubeDL edits the one it is given.
     """
     opts: dict[str, Any] = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": not show_warnings,
         "socket_timeout": socket_timeout,
         "js_runtimes": _js_runtimes(),
+        "logger": _YtdlpLog(_ProxyRedactor(proxy_url), show_warnings=show_warnings),
     }
     if proxy_url is not None:
         opts["proxy"] = proxy_url
@@ -236,24 +323,105 @@ def _ydl_options(
     return opts
 
 
-# Total attempts per download, and the wait before each retry.
-#
-# The first values here were 2s and 5s, tuned for the stale-signature theory
-# where re-extracting immediately gets a freshly signed URL. Production said
-# otherwise: three attempts inside eleven seconds all returned 403, and the
-# same video downloaded fine minutes later. Whatever the block is, it outlives
-# an eleven-second window, so the retries have to as well. The caller is shown
-# a "retrying" state so the gap does not read as a hang.
-_DOWNLOAD_ATTEMPTS = 3
-_RETRY_DELAYS_SECONDS = (5.0, 30.0)
+Sleep = Callable[[float], Awaitable[None]]
 
-# Playlists multiply the backoff by the track count: 50 tracks that all fail
-# would sleep 50 x 35s = 29 minutes while holding one of the concurrency
-# permits, queueing everyone else behind a playlist that is already doomed. A
-# transient failure that survives its retries is almost never track-specific —
-# the block is on us, not on that video — so once this many tracks have burned
-# their full budget, the rest of the playlist fails fast.
-_PLAYLIST_RETRY_GIVEUP = 2
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """How a download retries a failure classified as transient.
+
+    The defaults are production's. Tests pass a policy that does not wait,
+    rather than patching these values, and pin the defaults separately.
+    """
+
+    # The wait before each retry, so a download makes ``len(delays) + 1``
+    # attempts. The count is derived rather than stated, so the two cannot
+    # disagree.
+    #
+    # The first values here were 2s and 5s, tuned for the stale-signature
+    # theory where re-extracting immediately gets a freshly signed URL.
+    # Production said otherwise: three attempts inside eleven seconds all
+    # returned 403, and the same video downloaded fine minutes later. Whatever
+    # the block is, it outlives an eleven-second window, so the retries have to
+    # as well. The caller is shown a "retrying" state so the gap does not read
+    # as a hang.
+    delays: tuple[float, ...] = (5.0, 30.0)
+
+    # Playlists multiply the backoff by the track count: 50 tracks that all
+    # fail would sleep 50 x 35s = 29 minutes while holding one of the
+    # concurrency permits, queueing everyone else behind a playlist that is
+    # already doomed. A transient failure that survives its retries is almost
+    # never track-specific (the block is on us, not on that video), so once
+    # this many tracks have spent every retry, the rest of the playlist gets
+    # one attempt each.
+    playlist_giveup: int = 2
+
+    # How the wait is spent. asyncio.sleep in production.
+    sleep: Sleep = asyncio.sleep
+
+    def __post_init__(self) -> None:
+        if any(delay < 0 for delay in self.delays):
+            raise ValueError(f"retry delays cannot be negative: {self.delays}")
+        if self.playlist_giveup < 1:
+            raise ValueError(
+                f"playlist_giveup must be at least 1: {self.playlist_giveup}"
+            )
+
+    @property
+    def attempts(self) -> int:
+        """Total attempts per download, the first one included."""
+        return len(self.delays) + 1
+
+
+_PRODUCTION_RETRY = RetryPolicy()
+
+
+class _PlaylistRetries:
+    """The retry budget one playlist download shares across its tracks.
+
+    Each track asks for its delays before it starts and the retry loop reports
+    a track that spent them all, so the playlist never works out from the
+    attempt count whether a failure was retried. See
+    :attr:`RetryPolicy.playlist_giveup`.
+    """
+
+    def __init__(self, policy: RetryPolicy) -> None:
+        self._policy = policy
+        self._spent = 0
+
+    def delays(self) -> tuple[float, ...]:
+        """The waits the next track gets: the policy's, or none once spent."""
+        if self._spent >= self._policy.playlist_giveup:
+            return ()
+        return self._policy.delays
+
+    def track_spent_its_retries(self) -> None:
+        self._spent += 1
+        if self._spent == self._policy.playlist_giveup:
+            logger.warning(
+                "%d playlist tracks exhausted their retries; "
+                "remaining tracks will fail fast",
+                self._spent,
+            )
+
+
+def _track_key(cache_key: str | None, ydl_id: str) -> str:
+    """The id a fetched track is stored and reported under.
+
+    The URL's cache key when it names one, so a track is stored under the
+    key the bot looks it up by; otherwise yt-dlp's own id. For YouTube the
+    two are the same id.
+    """
+    return cache_key or ydl_id
+
+
+def _inflight_key(parsed_url: ParsedURL) -> str:
+    """What two requests for the same thing share while one is in flight.
+
+    The cache key, or the canonical URL for what has none (a playlist, a
+    short link), so those still deduplicate on the exact URL.
+    """
+    return parsed_url.cache_key or parsed_url.canonical_url
 
 
 def _parse_chapters(info: dict[str, Any]) -> tuple[Chapter, ...] | None:
@@ -293,6 +461,7 @@ class AudioDownloader:
         cookies_file: str | None = None,
         max_concurrent_downloads: int = 3,
         download_timeout: int = 1800,
+        retry_policy: RetryPolicy = _PRODUCTION_RETRY,
     ) -> None:
         self._download_dir = download_dir
         self._max_file_size_bytes = max_file_size_bytes
@@ -300,6 +469,7 @@ class AudioDownloader:
         self._cookies_file = cookies_file
         self._semaphore = asyncio.Semaphore(max_concurrent_downloads)
         self._download_timeout = download_timeout
+        self._retry = retry_policy
         # One in-flight request per media key, so two callers asking for the
         # same track share one yt-dlp run instead of racing each other.
         self._inflight = KeyedLock()
@@ -323,8 +493,7 @@ class AudioDownloader:
 
         Raises DownloadError (or subclass) on failure.
         """
-        media_key = parsed_url.video_id or parsed_url.canonical_url
-        async with self._inflight.hold(media_key), self._semaphore:
+        async with self._inflight.hold(_inflight_key(parsed_url)), self._semaphore:
             return await self._download_inner(
                 parsed_url,
                 progress_callback,
@@ -355,8 +524,7 @@ class AudioDownloader:
             socket_timeout=self._download_timeout,
         )
 
-        media_key = parsed_url.video_id or parsed_url.canonical_url
-        async with self._inflight.hold(media_key), self._semaphore:
+        async with self._inflight.hold(_inflight_key(parsed_url)), self._semaphore:
             try:
                 info = await asyncio.wait_for(
                     _run_blocking(
@@ -377,8 +545,7 @@ class AudioDownloader:
         if not _TRACK_ID_RE.fullmatch(ydl_id):
             raise DownloadError(f"yt-dlp returned unexpected video id: {ydl_id!r}")
 
-        # Preserve caller's cache-key semantics (SoundCloud uses sc_slug).
-        result_id = parsed_url.video_id or ydl_id
+        result_id = _track_key(parsed_url.cache_key, ydl_id)
         title = info.get("title") or result_id
 
         raw_duration = info.get("duration")
@@ -414,24 +581,12 @@ class AudioDownloader:
             )
 
         # SINGLE or RADIO_MIX
-        # For YouTube: video_id is the 11-char yt ID — used for both file
-        #   lookup and as the cache key.
-        # For SoundCloud: video_id is our sc_slug cache key; yt-dlp uses its
-        #   own numeric ID for the file — so we pass yt_id=None (unknown) and
-        #   cache_id=sc_slug so _build_result uses the slug as the result key.
-        if parsed_url.platform == Platform.SOUNDCLOUD:
-            yt_id = None  # yt-dlp will use the numeric SC track ID for the file
-            cache_id = parsed_url.video_id  # sc_slug or None for short URLs
-        else:
-            yt_id = parsed_url.video_id  # YouTube 11-char ID
-            cache_id = None  # use yt-dlp's ID (same thing)
-
         result = await self._download_one(
             url=parsed_url.canonical_url,
-            yt_id=yt_id,
-            cache_id=cache_id,
+            cache_key=parsed_url.cache_key,
             progress_callback=progress_callback,
             loop=loop,
+            delays=self._retry.delays,
         )
         return [result]
 
@@ -468,32 +623,33 @@ class AudioDownloader:
     async def _download_one(
         self,
         url: str,
-        yt_id: str | None,
-        cache_id: str | None,
+        cache_key: str | None,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
-        max_attempts: int = _DOWNLOAD_ATTEMPTS,
+        *,
+        delays: tuple[float, ...],
+        on_retries_spent: Callable[[], None] | None = None,
     ) -> DownloadResult:
         """Run yt-dlp for a single URL and return a DownloadResult.
 
-        yt_id    — yt-dlp's expected track ID (used for cleanup on error).
-                   None for SoundCloud where the numeric ID is unknown pre-download.
-        cache_id — override for the result's video_id (our cache key).
-                   None means use whatever yt-dlp returns as info['id'].
+        cache_key — the URL's cache key, which the result is reported under
+                    (see :func:`_track_key`). None means yt-dlp's own id.
+        delays, on_retries_spent — see :meth:`_extract_with_retry`.
 
         Writes into a private per-download directory so a lingering timed-out
         yt-dlp thread can never clobber a concurrent request for the same id.
         """
         info, dl_dir = await self._extract_with_retry(
             url=url,
-            yt_id=yt_id,
+            cache_key=cache_key,
             progress_callback=progress_callback,
             loop=loop,
-            max_attempts=max_attempts,
+            delays=delays,
+            on_retries_spent=on_retries_spent,
         )
 
         try:
-            return self._build_result(info, dl_dir, cache_id=cache_id)
+            return self._build_result(info, dl_dir, cache_key=cache_key)
         finally:
             # The kept audio file has been moved to the canonical location by
             # _build_result; whatever remains here (sidecars, or an oversized
@@ -503,10 +659,12 @@ class AudioDownloader:
     async def _extract_with_retry(
         self,
         url: str,
-        yt_id: str | None,
+        cache_key: str | None,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
-        max_attempts: int = _DOWNLOAD_ATTEMPTS,
+        *,
+        delays: tuple[float, ...],
+        on_retries_spent: Callable[[], None] | None = None,
     ) -> tuple[dict[str, Any], Path]:
         """Run yt-dlp until it succeeds or a non-transient failure occurs.
 
@@ -516,10 +674,21 @@ class AudioDownloader:
         audio, and a fresh extraction so YouTube re-signs the media URL —
         that signature is what a transient 403 usually means has gone stale.
 
+        *delays* is the wait before each retry, so there are
+        ``len(delays) + 1`` attempts. *on_retries_spent* is called when a
+        transient failure outlasted at least one retry, which is what the
+        playlist budget counts.
+
+        *cache_key* names the flat-path partials to sweep on failure. Only a
+        YouTube key is also yt-dlp's file name; a SoundCloud key matches no
+        file, as yt-dlp names those by a numeric id it reveals only later.
+
         Timeouts are not retried: the caller already waited the full
         ``download_timeout``, and a second wait would double that budget.
         """
-        for attempt in range(1, max_attempts + 1):
+        # The wait after each attempt: one per retry, then None for the last.
+        waits: tuple[float | None, ...] = (*delays, None)
+        for attempt, delay in enumerate(waits, start=1):
             # Isolate this attempt in its own subdir, keyed by a uuid token, so
             # the flat ``{id}.{ext}`` output path is never shared with another
             # (possibly lingering) download of the same video id.
@@ -545,7 +714,7 @@ class AudioDownloader:
                 # later recreates files in its own orphaned copy is reaped by
                 # the periodic stale-tmp job. Flat-path cleanup is
                 # defence-in-depth.
-                self._cleanup_partials(yt_id)
+                self._cleanup_partials(cache_key)
                 self._cleanup_download_dir(dl_dir)
                 raise DownloadError(
                     f"Download timed out after {self._download_timeout}s"
@@ -553,20 +722,23 @@ class AudioDownloader:
             except DownloadError as exc:
                 # Covers VideoUnavailableError too — partials must not linger
                 # regardless of how the failure was classified.
-                self._cleanup_partials(yt_id)
+                self._cleanup_partials(cache_key)
                 self._cleanup_download_dir(dl_dir)
-                if attempt == max_attempts or exc.kind is not FailureKind.TRANSIENT:
+                if exc.kind is not FailureKind.TRANSIENT:
                     raise
-                delay = _RETRY_DELAYS_SECONDS[attempt - 1]
+                if delay is None:
+                    if attempt > 1 and on_retries_spent is not None:
+                        on_retries_spent()
+                    raise
                 logger.warning(
                     "Transient download failure (attempt %d/%d), retrying in %.0fs: %s",
                     attempt,
-                    max_attempts,
+                    len(waits),
                     delay,
                     exc,
                 )
                 await self._notify_retry(progress_callback, attempt, delay)
-                await asyncio.sleep(delay)
+                await self._retry.sleep(delay)
             else:
                 return info, dl_dir
 
@@ -653,9 +825,7 @@ class AudioDownloader:
 
         total = len(entries)
         results: list[DownloadResult] = []
-        # Tracks that used their whole retry budget and still failed. See
-        # _PLAYLIST_RETRY_GIVEUP: past that point retrying is just sleeping.
-        exhausted = 0
+        retries = _PlaylistRetries(self._retry)
 
         for idx, (track_ref, title) in enumerate(entries, start=1):
             if track_start_callback is not None:
@@ -666,46 +836,30 @@ class AudioDownloader:
                         "track_start_callback raised for track %d/%d", idx, total
                     )
 
-            # Determine the URL (and cache key) to pass to yt-dlp.
             if track_ref.startswith(("http://", "https://")):
                 track_url = track_ref
-                yt_id = None
-                # Derive the stable SoundCloud cache key so a track fetched via
-                # a set shares its cache entry with the same track requested as
-                # a standalone URL. None falls back to yt-dlp's numeric id.
-                parsed_track = parse_soundcloud_url(track_url)
-                cache_id = parsed_track.video_id if parsed_track else None
             else:
                 track_url = f"https://www.youtube.com/watch?v={track_ref}"
-                yt_id = track_ref
-                cache_id = None
+            # Keyed exactly like the same track sent on its own, so the two
+            # share one cache entry. A URL the parser rejects has no key, and
+            # its result falls back to yt-dlp's id.
+            track = parse_platform_url(platform, track_url)
 
-            attempts = 1 if exhausted >= _PLAYLIST_RETRY_GIVEUP else _DOWNLOAD_ATTEMPTS
             try:
                 result = await self._download_one(
                     url=track_url,
-                    yt_id=yt_id,
-                    cache_id=cache_id,
+                    cache_key=track.cache_key if track is not None else None,
                     progress_callback=progress_callback,
                     loop=loop,
-                    max_attempts=attempts,
+                    delays=retries.delays(),
+                    on_retries_spent=retries.track_spent_its_retries,
                 )
             except FileTooLargeError as exc:
                 logger.warning("Skipping playlist track %s: %s", track_ref, exc)
                 continue
             except DownloadError as exc:
-                # A transient failure only escapes the retry loop once every
-                # attempt is spent. Anything else (a private or removed track)
-                # failed on its first attempt and says nothing about a block.
-                if attempts > 1 and exc.kind is FailureKind.TRANSIENT:
-                    exhausted += 1
-                    if exhausted == _PLAYLIST_RETRY_GIVEUP:
-                        logger.warning(
-                            "%d playlist tracks exhausted their retries; "
-                            "remaining tracks will fail fast",
-                            exhausted,
-                        )
-                logger.warning("Skipping failed playlist track %s", track_ref)
+                # yt-dlp's own error line is debug-only now, so say why here.
+                logger.warning("Skipping failed playlist track %s: %s", track_ref, exc)
                 continue
 
             results.append(result)
@@ -740,11 +894,12 @@ class AudioDownloader:
 
         Every yt-dlp call (download, metadata, playlist probe) goes through
         here, so every failure is classified the same way: see
-        :mod:`src.downloader.failures`. Our error's message is redacted before
-        it is classified or stored. The original yt-dlp exception stays chained
-        as ``__cause__`` and keeps its own text, so a traceback can still show
-        it.
+        :mod:`src.downloader.failures`. Our error's message is redacted when
+        it is stored, after it is classified, and so is everything chained to
+        it: the cause is a redacted copy of yt-dlp's exception and its chain,
+        never the exception itself (see :func:`redacted_cause`).
         """
+        redact = _ProxyRedactor(ydl_opts.get("proxy"))
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info: dict[str, Any] = ydl.extract_info(url, download=download)
@@ -756,11 +911,16 @@ class AudioDownloader:
             yt_dlp.utils.ExtractorError,
             yt_dlp.utils.UnsupportedError,
         ) as exc:
-            raise failure_from(self._sanitize_error(str(exc)), context=context) from exc
+            failure = failure_from(str(exc), context=context, redact=redact)
+            upstream: BaseException = exc
         except Exception as exc:
-            raise unexpected_failure(
-                self._sanitize_error(f"unexpected error: {exc}"), context=context
-            ) from exc
+            failure = unexpected_failure(
+                f"unexpected error: {exc}", context=context, redact=redact
+            )
+            upstream = exc
+        # Raised here rather than inside the handler, where Python would attach
+        # the unredacted exception as __context__ despite the explicit cause.
+        raise failure from redacted_cause(upstream, redact)
 
     # ------------------------------------------------------------------
     # DownloadResult construction
@@ -770,7 +930,7 @@ class AudioDownloader:
         self,
         info: dict[str, Any],
         dl_dir: Path,
-        cache_id: str | None = None,
+        cache_key: str | None = None,
     ) -> DownloadResult:
         """Build a DownloadResult from a yt-dlp info_dict.
 
@@ -778,8 +938,9 @@ class AudioDownloader:
                    into. The kept file is moved out to the canonical
                    ``{download_dir}/{id}.{ext}`` path so the cache layer and the
                    handler see the same flat location as before.
-        cache_id — if provided, used as result.video_id (our cache key).
-                   The yt-dlp info['id'] is still used to locate the file on disk.
+        cache_key — the URL's cache key, reported as result.video_id (see
+                    :func:`_track_key`). yt-dlp's info['id'] still locates the
+                    file on disk.
         """
         ydl_id = info.get("id", "")
         # Validate yt-dlp's ID first — it is used for filesystem operations
@@ -806,8 +967,7 @@ class AudioDownloader:
             self._cleanup_partials(ydl_id)
             raise FileTooLargeError(file_size, self._max_file_size_bytes)
 
-        # The result's video_id is the cache key: caller override or yt-dlp ID
-        result_id = cache_id if cache_id is not None else ydl_id
+        result_id = _track_key(cache_key, ydl_id)
 
         artist = info.get("uploader") or info.get("channel") or None
 
@@ -917,26 +1077,11 @@ class AudioDownloader:
     # Cleanup helpers
     # ------------------------------------------------------------------
 
-    def _sanitize_error(self, msg: str) -> str:
-        """Strip proxy credentials from error messages."""
-        if self._proxy_url and "@" in self._proxy_url:
-            msg = msg.replace(self._proxy_url, "<proxy>")
-            # Also strip just the userinfo part
-            with contextlib.suppress(Exception):
-                p = _urlparse(self._proxy_url)
-                if p.username:
-                    if p.password:
-                        cred = f"{p.username}:{p.password}@"
-                    else:
-                        cred = f"{p.username}@"
-                    msg = msg.replace(cred, "")
-        return msg
-
-    def _cleanup_partials(self, yt_id: str | None) -> None:
-        """Remove any partial files for *yt_id* from the flat download_dir."""
-        if not yt_id:
+    def _cleanup_partials(self, track_id: str | None) -> None:
+        """Remove any partial files for *track_id* from the flat download_dir."""
+        if not track_id:
             return
-        for path in self._download_dir.glob(f"{yt_id}.*"):
+        for path in self._download_dir.glob(f"{track_id}.*"):
             with contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
 
