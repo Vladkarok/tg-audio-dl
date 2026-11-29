@@ -99,7 +99,7 @@ class TestFileIdOrUpload:
         uploaded = bot.send_audio.await_args_list[1].kwargs
         assert uploaded["title"] == "Song"
         assert uploaded["performer"] == "Tag Artist"  # read from the file's tags
-        assert uploaded["filename"] == "Song.m4a"
+        assert Path(uploaded["audio"]).name == "Song.m4a"
         assert await cache.get_file_id(VID) == "FRESH_FILE_ID"
 
     async def test_a_fresh_download_never_reuses_a_stored_file_id(
@@ -181,7 +181,8 @@ class TestWhichFileIsUploaded:
         )
 
         assert sent is upload_result
-        assert bot.send_audio.await_args_list[1].kwargs["filename"] == "Song.m4a"
+        sent = bot.send_audio.await_args_list[1].kwargs["audio"]
+        assert Path(sent).name == "Song.m4a"
 
     async def test_an_evicted_file_with_nothing_cached_returns_none(
         self, tmp_path: Path
@@ -321,3 +322,108 @@ class TestFinish:
         await finish(progress)
         progress.set_step.assert_awaited_once_with(Step.UPLOADING, StepStatus.DONE)
         progress.delete.assert_awaited_once()
+
+
+class TestTheUploadDoesNotReadTheFileIntoMemory:
+    """python-telegram-bot reads an open handle fully into memory.
+
+    MAX_FILE_SIZE_MB defaults to 2000 and the container is capped at 512 MB,
+    so a long track was an OOM kill. Sending a path lets the local Bot API
+    server read the file itself.
+    """
+
+    async def test_a_path_is_sent_not_an_open_handle(self, tmp_path: Path) -> None:
+        bot = _bot()
+        await send_track(
+            bot,
+            InMemoryCache(),
+            chat_id=1,
+            track=Track(VID, title="Song", path=_audio(tmp_path)),
+            message=AudioMessage(caption="Song"),
+            progress=None,
+        )
+        sent = bot.send_audio.await_args.kwargs["audio"]
+        assert isinstance(sent, Path), f"sent {type(sent).__name__}, not a path"
+        assert not hasattr(sent, "read")
+
+    async def test_the_sent_path_carries_the_download_filename(
+        self, tmp_path: Path
+    ) -> None:
+        # The name the user gets when saving is the basename of what we send.
+        bot = _bot()
+        seen: list[tuple[str, bytes]] = []
+
+        async def capture(**kw):
+            path = Path(kw["audio"])
+            # Read during the send: the link is removed once it returns.
+            seen.append((path.name, path.read_bytes()))
+            return MagicMock(message_id=1, audio=MagicMock(file_id="F"))
+
+        bot.send_audio = AsyncMock(side_effect=capture)
+        await send_track(
+            bot,
+            InMemoryCache(),
+            chat_id=1,
+            track=Track(
+                VID,
+                title="Rick Astley - Never Gonna Give You Up",
+                path=_audio(tmp_path),
+            ),
+            message=AudioMessage(caption="x"),
+            progress=None,
+        )
+        # Same bytes as the cached file, reached under the track's name.
+        assert seen == [("Rick Astley - Never Gonna Give You Up.m4a", b"fake audio")]
+
+    async def test_the_link_is_removed_after_the_send(self, tmp_path: Path) -> None:
+        bot = _bot()
+        sent_path: list[Path] = []
+        bot.send_audio = AsyncMock(
+            side_effect=lambda **kw: (
+                sent_path.append(Path(kw["audio"]))
+                or MagicMock(message_id=1, audio=MagicMock(file_id="F"))
+            )
+        )
+        await send_track(
+            bot,
+            InMemoryCache(),
+            chat_id=1,
+            track=Track(VID, title="Song", path=_audio(tmp_path)),
+            message=AudioMessage(caption="Song"),
+            progress=None,
+        )
+        assert sent_path and not sent_path[0].exists()
+        assert not list(tmp_path.glob(".uploads/*/*"))
+
+    async def test_the_link_is_removed_even_when_the_send_fails(
+        self, tmp_path: Path
+    ) -> None:
+        bot = _bot()
+        bot.send_audio = AsyncMock(side_effect=NetworkError("boom"))
+        with pytest.raises(NetworkError):
+            await send_track(
+                bot,
+                InMemoryCache(),
+                chat_id=1,
+                track=Track(VID, title="Song", path=_audio(tmp_path)),
+                message=AudioMessage(caption="Song"),
+                progress=None,
+            )
+        assert not list(tmp_path.glob(".uploads/*/*"))
+
+    async def test_a_track_still_goes_out_when_linking_fails(
+        self, tmp_path: Path
+    ) -> None:
+        bot = _bot()
+        audio = _audio(tmp_path)
+        with patch.object(Path, "hardlink_to", side_effect=OSError("cross-device")):
+            await send_track(
+                bot,
+                InMemoryCache(),
+                chat_id=1,
+                track=Track(VID, title="Song", path=audio),
+                message=AudioMessage(caption="Song"),
+                progress=None,
+            )
+        # Falls back to the cached file's own name rather than failing.
+        assert Path(bot.send_audio.await_args.kwargs["audio"]) == audio

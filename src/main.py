@@ -283,7 +283,13 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
     # Schedule periodic cleanup of stale tmp files.
     # Always include s3_tmp so leftovers are removed even if S3 is later
     # disabled — cleanup_stale_tmp is a no-op when the directory is absent.
-    tmp_dirs = [settings.CACHE_DIR / "tmp", settings.CACHE_DIR / "s3_tmp"]
+    tmp_dirs = [
+        settings.CACHE_DIR / "tmp",
+        settings.CACHE_DIR / "s3_tmp",
+        # Upload hardlinks. delivery removes each one after the send; this
+        # only reaps what a crash mid-upload left behind.
+        settings.CACHE_DIR / ".uploads",
+    ]
     max_age = settings.TMP_MAX_AGE_SECONDS
     interval = settings.TMP_CLEANUP_INTERVAL_SECONDS
 

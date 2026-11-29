@@ -113,6 +113,24 @@ The workflow will:
 
 ---
 
+## How a track is uploaded
+
+The bot never uploads the bytes itself. It hands the local Bot API server a
+`file://` path and that server reads the file and sends it to Telegram. This
+is what makes 2 GB uploads possible without the bot holding a track in memory:
+python-telegram-bot reads an open file handle fully into RAM, and the bot
+container is capped at 512 MB.
+
+For that to work, **both containers mount the cache at the same path**
+(`/app/cache`), the Bot API server read-only. If you change the mount point in
+one service, change it in the other, or every upload fails with the server
+unable to find the file it was given.
+
+The filename the user gets when saving comes from the path, not from an
+upload parameter, so the bot hardlinks the track under its title in
+`cache/.uploads/` for the duration of the send. The links are removed
+afterwards, and the startup sweep reaps any a crash left behind.
+
 ## Subsequent deploys
 
 Pushing a `v*` tag triggers a full deploy. Regular pushes to `master` (and
@@ -123,6 +141,10 @@ only when `master` has nothing else unreleased.
 ```bash
 git tag v1.2.3 && git push origin v1.2.3
 ```
+
+Upgrading past the release that added the shared cache mount recreates the
+`telegram-bot-api` container once, so it picks the mount up. Nothing is lost:
+its own state lives in the `telegram-api-data` volume.
 
 The image is pushed to GHCR with two tags:
 - `ghcr.io/<owner>/youtube-download-bot:v1.2.3` — pinned version used for the deploy

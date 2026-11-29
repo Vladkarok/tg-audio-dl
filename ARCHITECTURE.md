@@ -95,6 +95,11 @@ downstream reads `.kind` rather than matching the text again.
 calls exhausted the HTTPX connection pool once and took the bot down. Every
 edit, error messages included, goes through the same guarded path.
 
+**The bot does not upload bytes.** It gives the local Bot API server a
+`file://` path and that server reads the file. python-telegram-bot reads an
+open handle fully into memory, which a long track does not fit into. Both
+containers therefore mount the cache at the same path.
+
 **Merging to `master` does not deploy.** Deployment is a `v*` tag. The yt-dlp
 updater tags on its own only when `master` holds nothing else unreleased.
 

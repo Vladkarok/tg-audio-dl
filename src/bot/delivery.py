@@ -17,7 +17,11 @@ same way everywhere.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import shutil
+import uuid
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +42,11 @@ _SEND_TIMEOUTS: dict[str, Any] = {"read_timeout": 300, "write_timeout": 300}
 
 # How long a finished progress message stays before it is deleted.
 FINISH_DELAY_SECONDS = 2.0
+
+# Where the hardlink that carries the download filename is made. A directory,
+# so the cache's own `*.m4a` glob (not recursive) cannot mistake a link for a
+# cached track and count it towards the LRU budget.
+_UPLOAD_LINK_DIR = ".uploads"
 
 
 @dataclass(frozen=True)
@@ -172,6 +181,42 @@ async def _send_by_file_id(
         return None
 
 
+@contextlib.asynccontextmanager
+async def _named_for_download(path: Path, filename: str) -> AsyncIterator[Path]:
+    """Yield a path to the same bytes whose basename is *filename*.
+
+    The upload sends a path, not the file's contents, so the name the user
+    gets when they save the track is the basename of whatever we send. The
+    cached file is named after its id, so link it under the track's title.
+
+    A hardlink, so no bytes are copied and the link is on the same filesystem
+    the Bot API server reads from. If linking fails for any reason the
+    original path is used: a track named after its id still beats no track.
+    """
+    if path.name == filename:
+        yield path
+        return
+
+    link_dir = path.parent / _UPLOAD_LINK_DIR / uuid.uuid4().hex
+    link = link_dir / filename
+    try:
+        link_dir.mkdir(parents=True, exist_ok=True)
+        link.hardlink_to(path)
+    except OSError as exc:
+        logger.warning("Could not name %s for download: %s", path.name, exc)
+        with contextlib.suppress(OSError):
+            shutil.rmtree(link_dir, ignore_errors=True)
+        yield path
+        return
+
+    try:
+        yield link
+    finally:
+        # The link holds one directory entry, not a copy, but a stale one
+        # would still be sent by a later request that reuses the name.
+        shutil.rmtree(link_dir, ignore_errors=True)
+
+
 async def _upload(
     bot: Bot,
     chat_id: int,
@@ -191,16 +236,19 @@ async def _upload(
     if progress is not None:
         await progress.set_step(Step.PROCESSING, StepStatus.DONE)
         await progress.start_upload_animation()
-    with path.open("rb") as audio_file:
+    # Send the path, never an open handle: python-telegram-bot reads a handle
+    # fully into memory, and a long track is bigger than the container's
+    # memory limit. Against the local Bot API server the path is passed as a
+    # file:// URI and the server reads the file itself, so nothing is copied.
+    async with _named_for_download(path, f"{safe_filename}{path.suffix}") as to_send:
         return await bot.send_audio(
             chat_id=chat_id,
-            audio=audio_file,
+            audio=to_send,
             thumbnail=thumbnail,
             title=track.title,
             performer=artist,
             duration=track.duration_seconds,
             caption=message.caption,
             reply_markup=message.reply_markup,
-            filename=f"{safe_filename}{path.suffix}",
             **_SEND_TIMEOUTS,
         )

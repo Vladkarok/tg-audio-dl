@@ -735,3 +735,35 @@ class TestFindByFileId:
         await cache.store_file_id("BBBBBBBBBBB", "SHARED")
 
         assert await cache.find_by_file_id("SHARED") is None
+
+
+class TestUploadLinksAreInvisibleToTheCache:
+    """delivery hardlinks a track under its title to give the download a name.
+
+    Those links live in a .uploads/ subdirectory. If the cache counted them
+    they would double every cached track's size and trigger LRU eviction of
+    real entries.
+    """
+
+    async def test_a_link_does_not_count_towards_the_cache_size(self, tmp_path):
+        cache = DiskCache(cache_dir=tmp_path, max_size_bytes=10**9)
+        src = tmp_path / "incoming.m4a"
+        src.write_bytes(b"x" * 1000)
+        await cache.put("dQw4w9WgXcQ", src)
+        size_before = await cache.total_size_bytes()
+
+        link_dir = tmp_path / ".uploads" / "token"
+        link_dir.mkdir(parents=True)
+        (link_dir / "Pretty Name.m4a").hardlink_to(tmp_path / "dQw4w9WgXcQ.m4a")
+
+        assert await cache.total_size_bytes() == size_before
+
+    async def test_a_link_is_not_mistaken_for_a_cached_track(self, tmp_path):
+        """Even when the title happens to look like a cache key."""
+        cache = DiskCache(cache_dir=tmp_path, max_size_bytes=10**9)
+        link_dir = tmp_path / ".uploads" / "token"
+        link_dir.mkdir(parents=True)
+        (link_dir / "LooksLikeAnId.m4a").write_bytes(b"x")
+
+        assert await cache.exists("LooksLikeAnId") is False
+        assert await cache.get("LooksLikeAnId") is None
