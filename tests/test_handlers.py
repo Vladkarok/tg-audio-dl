@@ -1,6 +1,7 @@
 """Tests for src/bot/handlers.py — written first (TDD RED phase)."""
 
 import asyncio
+import contextlib
 import sys
 import time
 from pathlib import Path
@@ -2513,3 +2514,81 @@ class TestTimestampsStaleCacheFallsBackToDownload:
 
         cache.store_manual_chapters.assert_awaited_once()
         downloader.download.assert_not_called()
+
+
+class TestPlaylistReportsTracksThatFailedToSend:
+    """A playlist used to report success for a track the user never got.
+
+    Each track was marked handled before its upload ran, the real downloader
+    swallows an exception from that callback so one bad track does not stop
+    the rest, and the final loop skipped the handled id.
+    """
+
+    @staticmethod
+    def _downloader_like_the_real_one(results):
+        async def download(
+            parsed_url,
+            *,
+            progress_callback=None,
+            max_tracks=50,
+            track_start_callback=None,
+            track_ready_callback=None,
+        ):
+            for i, result in enumerate(results, start=1):
+                if track_start_callback is not None:
+                    await track_start_callback(i, len(results), result.title)
+                if track_ready_callback is not None:
+                    # AudioDownloader logs a callback's exception and carries on.
+                    with contextlib.suppress(Exception):
+                        await track_ready_callback(result)
+            return results
+
+        downloader = MagicMock()
+        downloader.download = AsyncMock(side_effect=download)
+        return downloader
+
+    async def test_a_failed_track_is_reported_and_the_rest_still_go(self):
+        from telegram.error import NetworkError
+
+        results = [
+            make_download_result(video_id=f"vid{i:09d}", title=f"Track {i}")
+            for i in range(3)
+        ]
+        context = make_context(downloader=self._downloader_like_the_real_one(results))
+        sent = MagicMock(message_id=9)
+        sent.audio.file_id = "FID"
+        context.bot.send_audio = AsyncMock(side_effect=[sent, NetworkError("x"), sent])
+        update = make_update(
+            text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
+        )
+
+        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+            await handle_url(update, context)
+
+        # Every track was attempted, the failure did not stop the playlist...
+        assert context.bot.send_audio.await_count == 3
+        # ...the user is told, and the message stays up instead of vanishing.
+        last = context.bot.edit_message_text.await_args.kwargs["text"]
+        assert "1 of 3 tracks could not be sent" in last
+        context.bot.delete_message.assert_not_called()
+
+    async def test_a_playlist_that_fully_succeeds_still_finishes_cleanly(self):
+        results = [
+            make_download_result(video_id=f"vid{i:09d}", title=f"Track {i}")
+            for i in range(2)
+        ]
+        context = make_context(downloader=self._downloader_like_the_real_one(results))
+        sent = MagicMock(message_id=9)
+        sent.audio.file_id = "FID"
+        context.bot.send_audio = AsyncMock(return_value=sent)
+        update = make_update(
+            text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
+        )
+
+        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+            await handle_url(update, context)
+
+        # Streamed once each; the final loop must not send them a second time.
+        assert context.bot.send_audio.await_count == 2
+        context.bot.delete_message.assert_awaited_once()
+

@@ -938,7 +938,32 @@ async def _process_url_inner(
                 return
             await progress.set_downloading_progress(dp.percentage)
 
-        handled_ids: set[str] = set()
+        # A track counts as sent only once its upload succeeded. A playlist
+        # streams each track as it finishes downloading, and the downloader
+        # swallows an exception from that callback so one bad track does not
+        # stop the rest; counting a track before its upload ran would report
+        # success for a track the user never got.
+        sent_ids: set[str] = set()
+        failed_ids: list[str] = []
+
+        async def upload(result: DownloadResult) -> None:
+            if result.video_id in sent_ids or result.video_id in failed_ids:
+                return  # streamed already; the final loop must not retry it
+            try:
+                await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
+                await _cache_and_upload_one(
+                    bot=context.bot,
+                    chat_id=chat_id,
+                    result=result,
+                    progress=progress,
+                    cache=cache,
+                    paginate=paginate,
+                )
+            except Exception:
+                logger.exception("Could not send %s", result.video_id)
+                failed_ids.append(result.video_id)
+            else:
+                sent_ids.add(result.video_id)
 
         async def on_track_start(idx: int, total: int, title: str) -> None:
             await progress.set_playlist_context(
@@ -946,24 +971,12 @@ async def _process_url_inner(
             )
             await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE)
 
-        async def on_track_ready(result: DownloadResult) -> None:
-            handled_ids.add(result.video_id)
-            await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
-            await _cache_and_upload_one(
-                bot=context.bot,
-                chat_id=chat_id,
-                result=result,
-                progress=progress,
-                cache=cache,
-                paginate=paginate,
-            )
-
         results = await downloader.download(
             parsed_url,
             progress_callback=on_progress,
             max_tracks=settings.PLAYLIST_MAX_TRACKS,
             track_start_callback=on_track_start if is_playlist else None,
-            track_ready_callback=on_track_ready if is_playlist else None,
+            track_ready_callback=upload if is_playlist else None,
         )
     except FileTooLargeError as exc:
         logger.exception("File too large for user download")
@@ -987,20 +1000,21 @@ async def _process_url_inner(
     # --- Cache store + Upload -------------------------------------------
     await progress.set_step(Step.DOWNLOADING, StepStatus.DONE)
 
-    # Upload any results not already streamed via on_track_ready
+    # Upload whatever was not already streamed (a single track, or a playlist
+    # track whose callback never ran).
     for result in results:
-        if result.video_id in handled_ids:
-            continue
-        await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
-        await _cache_and_upload_one(
-            bot=context.bot,
-            chat_id=chat_id,
-            result=result,
-            progress=progress,
-            cache=cache,
-            paginate=paginate,
-        )
+        await upload(result)
 
+    if failed_ids:
+        attempted = len(sent_ids) + len(failed_ids)
+        await progress.set_step(
+            Step.UPLOADING,
+            StepStatus.ERROR,
+            f"{len(failed_ids)} of {attempted} tracks could not be sent"
+            if attempted > 1
+            else "The track could not be sent",
+        )
+        return  # leave the message up so the user sees it; guard stops the rest
     await finish(progress)
 
 
