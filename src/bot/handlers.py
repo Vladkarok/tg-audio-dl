@@ -1,9 +1,6 @@
 """Main Telegram bot handlers.
 
-Bot data keys expected in context.bot_data:
-    "settings"   — Settings instance
-    "downloader" — AudioDownloader instance
-    "cache"      — CacheBackend instance
+Dependencies (settings, cache, downloader) come from :func:`src.bot.deps.deps`.
 """
 
 from __future__ import annotations
@@ -37,13 +34,13 @@ from src.bot.captions import (
 from src.bot.captions import (
     _format_timestamp as _format_timestamp,  # re-exported for tests
 )
+from src.bot.deps import deps
 from src.bot.media import _extract_audio_metadata, _extract_thumbnail
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.bot.timestamps import TimestampParseError, parse_timestamps
 from src.cache.base import CacheBackend
 from src.config import Settings
 from src.downloader.client import (
-    AudioDownloader,
     DownloadError,
     DownloadProgress,
     DownloadResult,
@@ -224,7 +221,7 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Reply with welcome message explaining bot usage."""
     if update.message is None or update.effective_user is None:
         return
-    settings: Settings = context.bot_data["settings"]
+    settings = deps(context).settings
     if not _is_user_allowed(update.effective_user.id, settings):
         logger.warning("Rejected /start from user %d", update.effective_user.id)
         return
@@ -235,7 +232,7 @@ async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     """Reply with help text."""
     if update.message is None or update.effective_user is None:
         return
-    settings: Settings = context.bot_data["settings"]
+    settings = deps(context).settings
     if not _is_user_allowed(update.effective_user.id, settings):
         logger.warning("Rejected /help from user %d", update.effective_user.id)
         return
@@ -255,7 +252,7 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if update.effective_user is None or update.message is None:
         return
 
-    settings: Settings = context.bot_data["settings"]
+    settings = deps(context).settings
 
     user_id: int = update.effective_user.id
     text: str = update.message.text or ""
@@ -317,7 +314,7 @@ async def handle_redownload(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if update.effective_user is None or update.message is None:
         return
 
-    settings: Settings = context.bot_data["settings"]
+    settings = deps(context).settings
     user_id: int = update.effective_user.id
     text: str = update.message.text or ""
 
@@ -338,7 +335,7 @@ async def handle_redownload(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
         return
 
-    cache: CacheBackend = context.bot_data["cache"]
+    cache = deps(context).cache
 
     progress = ProgressManager(
         context.bot,
@@ -412,7 +409,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if update.effective_user is None or update.message is None:
         return
 
-    settings: Settings = context.bot_data["settings"]
+    settings = deps(context).settings
     user_id: int = update.effective_user.id
     text: str = update.message.text or ""
 
@@ -428,8 +425,8 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     first_line, _, body = text.partition("\n")
-    cache: CacheBackend = context.bot_data["cache"]
-    downloader: AudioDownloader = context.bot_data["downloader"]
+    cache = deps(context).cache
+    downloader = deps(context).downloader
 
     # Two ways in: name the track by URL, or reply to an audio message the bot
     # already sent. The reply form is the one you reach for when the track is
@@ -737,8 +734,8 @@ async def _resend_cached_audio(
     if update.message is None:
         return
 
-    settings: Settings = context.bot_data["settings"]
-    cache: CacheBackend = context.bot_data["cache"]
+    settings = deps(context).settings
+    cache = deps(context).cache
     paginate = settings.CHAPTER_PAGES_ENABLED
     audio_message = _build_audio_message(
         display_title, chapters, video_id, paginate=paginate
@@ -857,7 +854,7 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if update.effective_user is None or update.message is None:
         return
 
-    settings: Settings = context.bot_data["settings"]
+    settings = deps(context).settings
     user_id: int = update.effective_user.id
     text: str = update.message.text or ""
 
@@ -886,8 +883,8 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
         return
 
-    cache: CacheBackend = context.bot_data["cache"]
-    downloader: AudioDownloader = context.bot_data["downloader"]
+    cache = deps(context).cache
+    downloader = deps(context).downloader
     video_id = parsed_url.video_id
 
     progress = ProgressManager(
@@ -985,7 +982,7 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if update.effective_user is None or update.message is None:
         return
 
-    settings: Settings = context.bot_data["settings"]
+    settings = deps(context).settings
     if not settings.CHAPTER_PAGES_ENABLED:
         await update.message.reply_text("Chapter pages are disabled.")
         return
@@ -1011,8 +1008,8 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    cache: CacheBackend = context.bot_data["cache"]
-    downloader: AudioDownloader = context.bot_data["downloader"]
+    cache = deps(context).cache
+    downloader = deps(context).downloader
     video_id = parsed_url.video_id
 
     if not await cache.exists(video_id):
@@ -1134,7 +1131,7 @@ async def handle_chapter_page_callback(
     if query is None:
         return
 
-    settings: Settings = context.bot_data["settings"]
+    settings = deps(context).settings
     if not settings.CHAPTER_PAGES_ENABLED:
         await query.answer("Chapter pages are disabled.", show_alert=True)
         return
@@ -1163,7 +1160,7 @@ async def handle_chapter_page_callback(
     try:
         await query.answer()
 
-        cache: CacheBackend = context.bot_data["cache"]
+        cache = deps(context).cache
         chapters = await _effective_chapters(cache, video_id)
         title = (
             _extract_chapter_page_title(getattr(query.message, "caption", None))
@@ -1253,9 +1250,9 @@ async def _process_url_locked(
     if update.message is None:
         return
 
-    settings: Settings = context.bot_data["settings"]
-    downloader: AudioDownloader = context.bot_data["downloader"]
-    cache: CacheBackend = context.bot_data["cache"]
+    settings = deps(context).settings
+    downloader = deps(context).downloader
+    cache = deps(context).cache
     video_id = parsed_url.video_id  # None for playlists
     paginate = settings.CHAPTER_PAGES_ENABLED
 

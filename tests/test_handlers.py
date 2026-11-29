@@ -34,6 +34,7 @@ from src.downloader.client import (
     TrackMetadata,
     VideoUnavailableError,
 )
+from tests.fakes import spy_cache
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -88,17 +89,7 @@ def make_context(
         downloader.download = AsyncMock(return_value=[make_download_result()])
 
     if cache is None:
-        cache = MagicMock()
-        cache.exists = AsyncMock(return_value=False)
-        cache.get = AsyncMock(return_value=None)
-        cache.put = AsyncMock(return_value=Path("/tmp/dQw4w9WgXcQ.m4a"))
-        cache.get_file_id = AsyncMock(return_value=None)
-        cache.store_file_id = AsyncMock()
-        cache.get_chapters = AsyncMock(return_value=None)
-        cache.store_chapters = AsyncMock()
-        cache.get_manual_chapters = AsyncMock(return_value=None)
-        cache.store_manual_chapters = AsyncMock()
-        cache.delete_manual_chapters = AsyncMock(return_value=False)
+        cache = spy_cache()
 
     context = MagicMock()
     context.bot = MagicMock()
@@ -173,7 +164,7 @@ class TestHandleUrlCacheHit:
         cached_file.write_bytes(b"fake audio data")
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=cached_file)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -198,7 +189,7 @@ class TestHandleUrlFileIdCaching:
     async def test_cache_hit_with_file_id_sends_by_file_id(self, tmp_path):
         """Cache hit with stored file_id: bot.send_audio called with audio=file_id string."""
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_file_id = AsyncMock(return_value="AgACAgIA_cached_file_id")
         cache.get = AsyncMock(return_value=tmp_path / "dQw4w9WgXcQ.m4a")
@@ -231,7 +222,7 @@ class TestHandleUrlFileIdCaching:
         overflowing_chapters = tuple((i * 60, long_name) for i in range(15))
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_file_id = AsyncMock(return_value="AgACAgIA_cached_file_id")
         cache.get = AsyncMock(return_value=tmp_path / "dQw4w9WgXcQ.m4a")
@@ -256,7 +247,7 @@ class TestHandleUrlFileIdCaching:
     async def test_cache_hit_with_file_id_no_chapter_index_when_fits(self, tmp_path):
         """File_id resend path: send_message NOT called when chapters fit in caption."""
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_file_id = AsyncMock(return_value="AgACAgIA_cached_file_id")
         cache.get = AsyncMock(return_value=tmp_path / "dQw4w9WgXcQ.m4a")
@@ -290,7 +281,7 @@ class TestHandleUrlFileIdCaching:
         overflowing_chapters = tuple((i * 60, long_name) for i in range(15))
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_file_id = AsyncMock(return_value="AgACAgIA_cached_file_id")
         cache.get = AsyncMock(return_value=tmp_path / "dQw4w9WgXcQ.m4a")
@@ -325,7 +316,7 @@ class TestHandleUrlFileIdCaching:
         cached_file.write_bytes(b"fake audio data")
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=cached_file)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -362,7 +353,7 @@ class TestHandleUrlFileIdCaching:
         )
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=False)
         cache.put = AsyncMock(return_value=audio_file)
         cache.store_file_id = AsyncMock()
@@ -393,7 +384,7 @@ class TestHandleUrlCacheHitUX:
         cached_file.write_bytes(b"fake audio data")
 
         update = make_update()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=cached_file)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -476,7 +467,7 @@ class TestHandleUrlCacheMiss:
         cached_file.write_bytes(b"audio")
 
         stored: set[str] = set()
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(side_effect=lambda vid: vid in stored)
         cache.get = AsyncMock(return_value=cached_file)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -1002,7 +993,7 @@ class TestHandleRedownload:
         audio_file.write_bytes(b"audio")
 
         update = make_update(text="/redownload https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.evict = AsyncMock()
         cache.exists = AsyncMock(return_value=False)
         cache.put = AsyncMock(return_value=audio_file)
@@ -1073,7 +1064,7 @@ class TestHandleRedownload:
         update = make_update(
             user_id=user_id, text="/redownload https://youtu.be/dQw4w9WgXcQ"
         )
-        cache = MagicMock()
+        cache = spy_cache()
         cache.evict = AsyncMock()
         context = make_context(cache=cache, rate_limit=5)
 
@@ -1091,7 +1082,7 @@ class TestHandleRedownload:
                 "https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
             )
         )
-        cache = MagicMock()
+        cache = spy_cache()
         cache.evict = AsyncMock()
         cache.exists = AsyncMock(return_value=False)
         cache.put = AsyncMock(return_value=Path("/tmp/x.m4a"))
@@ -1116,7 +1107,7 @@ class TestHandleRedownload:
         audio_file.write_bytes(b"audio")
 
         update = make_update(text="/redownload https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.evict = AsyncMock(side_effect=RuntimeError("s3 down"))
         cache.exists = AsyncMock(return_value=False)
         cache.put = AsyncMock(return_value=audio_file)
@@ -1157,7 +1148,7 @@ class TestHandleRedownload:
         cached.write_bytes(b"audio")
 
         stored = {"dQw4w9WgXcQ"}
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(side_effect=lambda vid: vid in stored)
         cache.get = AsyncMock(return_value=cached)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -1207,7 +1198,7 @@ class TestHandleRefresh:
         audio_file.write_bytes(b"audio")
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=False)
         cache.evict = AsyncMock()
         cache.put = AsyncMock(return_value=audio_file)
@@ -1255,7 +1246,7 @@ class TestHandleRefresh:
         old_chapters = ((0, "Intro"), (60, "Chorus"))
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=audio_file)
         cache.get_file_id = AsyncMock(return_value="AgACAg_cached_fid")
@@ -1294,7 +1285,7 @@ class TestHandleRefresh:
         audio_file.write_bytes(b"audio")
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=audio_file)
         cache.get_file_id = AsyncMock(return_value="AgACAg_cached_fid")
@@ -1371,7 +1362,7 @@ class TestHandleRefresh:
         )
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=audio_file)
         cache.get_file_id = AsyncMock(return_value="AgACAg_cached_fid")
@@ -1411,7 +1402,7 @@ class TestHandleRefresh:
         old_chapters = ((0, "Old Intro"), (60, "Old Chorus"))
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=audio_file)
         cache.get_file_id = AsyncMock(return_value="AgACAg_cached_fid")
@@ -1447,7 +1438,7 @@ class TestHandleRefresh:
         audio_file.write_bytes(b"audio")
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_chapters = AsyncMock(return_value=None)
         cache.get_file_id = AsyncMock(return_value=None)
@@ -1484,7 +1475,7 @@ class TestHandleRefresh:
                 "https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
             )
         )
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock()
         downloader = MagicMock()
         downloader.fetch_metadata = AsyncMock()
@@ -1535,7 +1526,7 @@ class TestHandleRefresh:
         new_chapters = ((0, "New"), (30, "Fresh"))
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=audio_file)
         cache.get_file_id = AsyncMock(return_value="AgACAg_stale_fid")
@@ -1580,7 +1571,7 @@ class TestHandleRefresh:
         audio_file.write_bytes(b"fresh audio")
 
         update = make_update(text="/refresh https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         # Stale-cache state: metadata says hit, but file retrieval fails.
         cache.exists = AsyncMock(return_value=True)
         cache.get = AsyncMock(return_value=None)
@@ -1685,7 +1676,7 @@ class TestHandleChapters:
 
     async def test_chapters_cache_miss_does_not_download(self):
         update = make_update(text="/chapters https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=False)
         downloader = MagicMock()
         downloader.fetch_metadata = AsyncMock()
@@ -1704,7 +1695,7 @@ class TestHandleChapters:
         chapters = tuple((i * 60, f"Chapter {i}") for i in range(80))
 
         update = make_update(text="/chapters https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_chapters = AsyncMock(return_value=chapters)
         cache.get = AsyncMock(return_value=Path("/tmp/dQw4w9WgXcQ.m4a"))
@@ -1743,7 +1734,7 @@ class TestHandleChapters:
         chapters = tuple((i * 60, f"Chapter {i}") for i in range(80))
 
         update = make_update(text="/chapters https://youtu.be/dQw4w9WgXcQ")
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_chapters = AsyncMock(return_value=chapters)
         cache.get = AsyncMock(return_value=Path("/tmp/dQw4w9WgXcQ.m4a"))
@@ -1784,7 +1775,7 @@ class TestHandleChapters:
         status.delete = AsyncMock()
         update.message.reply_text = AsyncMock(return_value=status)
 
-        cache = MagicMock()
+        cache = spy_cache()
         cache.exists = AsyncMock(return_value=True)
         cache.get_chapters = AsyncMock(return_value=None)
         cache.store_chapters = AsyncMock()
@@ -1829,7 +1820,7 @@ class TestHandleChapterPageCallback:
         )
         update.callback_query = query
 
-        cache = MagicMock()
+        cache = spy_cache()
         cache.get_chapters = AsyncMock(return_value=chapters)
         context = make_context(cache=cache)
         context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
@@ -1862,7 +1853,7 @@ class TestHandleChapterPageCallback:
         query.edit_message_caption = AsyncMock(side_effect=edit_caption)
         update.callback_query = query
 
-        cache = MagicMock()
+        cache = spy_cache()
         cache.get_chapters = AsyncMock(return_value=chapters)
         context = make_context(cache=cache)
         context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
@@ -1887,7 +1878,7 @@ class TestHandleChapterPageCallback:
         await lock.acquire()
         handlers_module._chapter_page_edit_locks[(999, 42)] = lock
 
-        cache = MagicMock()
+        cache = spy_cache()
         cache.get_chapters = AsyncMock()
         context = make_context(cache=cache)
         context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
@@ -1917,7 +1908,7 @@ class TestHandleChapterPageCallback:
         )
         update.callback_query = query
 
-        cache = MagicMock()
+        cache = spy_cache()
         cache.get_chapters = AsyncMock(return_value=chapters)
         context = make_context(cache=cache)
         context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
