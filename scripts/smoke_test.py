@@ -17,6 +17,7 @@ file and the socket timeout included. Only the test URL is its own.
 from __future__ import annotations
 
 import importlib.metadata
+import logging
 import re
 import shutil
 import socket
@@ -305,6 +306,9 @@ def _summary(failures: int) -> int:
 
 def main() -> int:
     print("\n=== tg-audio-dl smoke test ===\n")
+    # yt-dlp's warnings arrive through the bot's logger (see
+    # metadata_options); this is where they are printed.
+    logging.basicConfig(level=logging.WARNING, format=f"  {WARN} %(message)s")
     failures = 0
 
     # --- 1. ffmpeg available ---

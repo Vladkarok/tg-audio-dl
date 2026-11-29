@@ -215,8 +215,11 @@ class TestSmokeCheckAsksWhatTheBotAsks:
 
         assert smoke.check_extraction(configured) == 0
         (seen,) = _RecordingYDL.seen
-        assert seen.keys() == smoke.metadata_options(configured).keys()
-        assert seen["proxy"] == configured.PROXY_URL
+        expected = smoke.metadata_options(configured)
+        # The logger is a fresh object per call; everything else must match.
+        assert {k: v for k, v in seen.items() if k != "logger"} == {
+            k: v for k, v in expected.items() if k != "logger"
+        }
 
     def test_a_failed_extraction_counts(
         self,
