@@ -177,15 +177,25 @@ class _ProxyRedactor:
     Built from the proxy one yt-dlp call actually used, so the text of that
     call's errors is redacted for exactly that route. The whole URL becomes
     ``<proxy>`` (credentials or not: a log has no use for it), a userinfo
-    left elsewhere in the text is dropped, and the password on its own, raw or
-    percent-decoded, becomes ``<redacted>``.
+    left elsewhere in the text is dropped, and the username and password on
+    their own, raw or percent-decoded, become ``<redacted>``: many proxy
+    services put the API key in the username.
+
+    One pass, longest secret first, so a replacement is never rescanned: a
+    password that happens to be "proxy" cannot rewrite ``<proxy>``.
     """
 
     def __init__(self, proxy_url: str | None) -> None:
-        self._replacements: list[tuple[str, str]] = []
-        if not proxy_url:
-            return
-        self._replacements.append((proxy_url, "<proxy>"))
+        self._table: dict[str, str] = {}
+        if proxy_url:
+            self._table[proxy_url] = "<proxy>"
+            self._add_credentials(proxy_url)
+        secrets = sorted(self._table, key=len, reverse=True)
+        self._pattern = (
+            re.compile("|".join(map(re.escape, secrets))) if secrets else None
+        )
+
+    def _add_credentials(self, proxy_url: str) -> None:
         try:
             netloc = _urlparse(proxy_url).netloc
         except ValueError:
@@ -193,21 +203,21 @@ class _ProxyRedactor:
         userinfo, at, _host = netloc.rpartition("@")
         if not at:
             return
-        password = userinfo.partition(":")[2]
-        for form in dict.fromkeys((userinfo, unquote(userinfo))):
-            self._replacements.append((f"{form}@", ""))
-        for form in dict.fromkeys((password, unquote(password))):
-            if form:
-                self._replacements.append((form, "<redacted>"))
+        username, _colon, password = userinfo.partition(":")
+        for form in (userinfo, unquote(userinfo)):
+            self._table.setdefault(f"{form}@", "")
+        for secret in (username, unquote(username), password, unquote(password)):
+            if secret:
+                self._table.setdefault(secret, "<redacted>")
 
     def __call__(self, text: str) -> str:
-        for secret, replacement in self._replacements:
-            text = text.replace(secret, replacement)
-        return text
+        if self._pattern is None:
+            return text
+        return self._pattern.sub(lambda match: self._table[match.group(0)], text)
 
 
 class _YtdlpLog:
-    """yt-dlp's ``logger`` option: its error lines, redacted, into our log.
+    """yt-dlp's ``logger`` option: its error lines, redacted, at debug level.
 
     Without a logger, yt-dlp prints each ERROR line straight to stderr, which
     is the container log, before raising. That line can quote the proxy URL,
@@ -229,10 +239,10 @@ class _YtdlpLog:
         """Warnings, which ``no_warnings`` silenced."""
 
     def error(self, msg: str) -> None:
-        # Our caller raises right after and the handler logs that error, so
-        # this is a warning; it is the only record of why a skipped playlist
-        # track failed.
-        logger.warning("yt-dlp: %s", self._redact(msg))
+        # The same text arrives in the error yt-dlp raises right after, which
+        # the retry loop, the playlist and the handler each log, so this line
+        # is only for a debugging session.
+        logger.debug("yt-dlp: %s", self._redact(msg))
 
 
 class _Purpose(Enum):
@@ -841,8 +851,9 @@ class AudioDownloader:
             except FileTooLargeError as exc:
                 logger.warning("Skipping playlist track %s: %s", track_ref, exc)
                 continue
-            except DownloadError:
-                logger.warning("Skipping failed playlist track %s", track_ref)
+            except DownloadError as exc:
+                # yt-dlp's own error line is debug-only now, so say why here.
+                logger.warning("Skipping failed playlist track %s: %s", track_ref, exc)
                 continue
 
             results.append(result)
@@ -877,10 +888,10 @@ class AudioDownloader:
 
         Every yt-dlp call (download, metadata, playlist probe) goes through
         here, so every failure is classified the same way: see
-        :mod:`src.downloader.failures`. Our error's message is redacted before
-        it is classified or stored, and so is everything chained to it: the
-        cause is a redacted copy of yt-dlp's exception and its chain, never
-        the exception itself (see :func:`redacted_cause`).
+        :mod:`src.downloader.failures`. Our error's message is redacted when
+        it is stored, after it is classified, and so is everything chained to
+        it: the cause is a redacted copy of yt-dlp's exception and its chain,
+        never the exception itself (see :func:`redacted_cause`).
         """
         redact = _ProxyRedactor(ydl_opts.get("proxy"))
         try:
@@ -894,11 +905,11 @@ class AudioDownloader:
             yt_dlp.utils.ExtractorError,
             yt_dlp.utils.UnsupportedError,
         ) as exc:
-            failure = failure_from(redact(str(exc)), context=context)
+            failure = failure_from(str(exc), context=context, redact=redact)
             upstream: BaseException = exc
         except Exception as exc:
             failure = unexpected_failure(
-                redact(f"unexpected error: {exc}"), context=context
+                f"unexpected error: {exc}", context=context, redact=redact
             )
             upstream = exc
         # Raised here rather than inside the handler, where Python would attach

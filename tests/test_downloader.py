@@ -2632,6 +2632,66 @@ class TestProxyCredentialsAreRedacted:
         assert "alice" not in caplog.text
         assert "proxy.example" not in caplog.text
 
+    async def test_a_key_in_the_username_is_redacted_on_its_own(
+        self, tmp_path: Path
+    ) -> None:
+        """Many proxy services put the API key in the username, with no password."""
+        proxy = "http://sk_live_abc123:@proxy.example:8080"
+        factory = _raising_ydl_cls(
+            "ERROR: Proxy-Authorization for sk_live_abc123 failed"
+        )
+        with (
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await self._downloader(tmp_path, proxy=proxy).download(
+                _make_parsed_single()
+            )
+        assert "sk_live_abc123" not in str(excinfo.value)
+        assert "Proxy-Authorization for <redacted> failed" in str(excinfo.value)
+
+    async def test_redaction_does_not_change_how_a_failure_is_treated(
+        self, tmp_path: Path, no_real_retry_delays: RetryPolicy
+    ) -> None:
+        """A password of "403" must not hide the status that makes it transient."""
+        proxy = "http://alice:403@proxy.example:8080"
+        constructed: list[dict] = []
+        factory = _raising_ydl_cls("ERROR: HTTP Error 403: Forbidden", constructed)
+        downloader = AudioDownloader(
+            tmp_path,
+            max_file_size_bytes=10**9,
+            proxy_url=proxy,
+            retry_policy=no_real_retry_delays,
+        )
+        with (
+            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await downloader.download(_make_parsed_single())
+
+        assert excinfo.value.kind is FailureKind.TRANSIENT
+        assert len(constructed) == no_real_retry_delays.attempts
+        assert (
+            str(excinfo.value)
+            == "Download failed: ERROR: HTTP Error <redacted>: Forbidden"
+        )
+
+    def test_a_replacement_is_never_redacted_again(self, tmp_path: Path) -> None:
+        """A password that spells "proxy" leaves the <proxy> placeholder intact."""
+        import logging
+
+        from src.downloader.client import _Purpose, _ydl_options
+
+        proxy = "http://bob:proxy@proxy.example:8080"
+        opts = _ydl_options(
+            _Purpose.METADATA, proxy_url=proxy, cookies_file=None, socket_timeout=30
+        )
+        logger = logging.getLogger("src.downloader.client")
+        with patch.object(logger, "debug") as debug:
+            opts["logger"].error(f"ERROR: {proxy} said proxy")
+        [(_fmt, line)] = [call.args for call in debug.call_args_list]
+        assert line == "ERROR: <proxy> said <redacted>"
+
     async def test_a_proxy_without_credentials_is_redacted(
         self, tmp_path: Path
     ) -> None:

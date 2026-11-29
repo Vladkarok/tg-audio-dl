@@ -163,32 +163,52 @@ class FileTooLargeError(DownloadError):
         )
 
 
-def failure_from(message: str, *, context: str) -> DownloadError:
-    """Build the error for a failed yt-dlp call from its (redacted) message.
+def _unchanged(text: str) -> str:
+    return text
+
+
+def failure_from(
+    message: str,
+    *,
+    context: str,
+    redact: Callable[[str], str] = _unchanged,
+) -> DownloadError:
+    """Build the error for a failed yt-dlp call from its message.
 
     *context* names the operation ("Download failed", ...) and prefixes the
     message for the generic kinds. Unavailable and geo-blocked errors keep the
     bare yt-dlp message, which already says what happened.
+
+    The kind is read from *message* as yt-dlp wrote it; only the stored text
+    goes through *redact*. Redaction can replace a short secret wherever it
+    appears, a "403" included, and must not change how a failure is treated.
     """
     kind = classify(message)
+    text = redact(message)
     if kind is FailureKind.GEO_BLOCKED:
-        return GeoBlockedError(message)
+        return GeoBlockedError(text)
     if kind is FailureKind.UNAVAILABLE:
-        return VideoUnavailableError(message)
-    return DownloadError(f"{context}: {message}", kind=kind)
+        return VideoUnavailableError(text)
+    return DownloadError(f"{context}: {text}", kind=kind)
 
 
-def unexpected_failure(message: str, *, context: str) -> DownloadError:
+def unexpected_failure(
+    message: str,
+    *,
+    context: str,
+    redact: Callable[[str], str] = _unchanged,
+) -> DownloadError:
     """Build the error for an exception yt-dlp did not raise itself.
 
     Its text is not a yt-dlp report, so it is never read as "unavailable" or
     "geo-blocked": a geo phrase quoted in some unrelated error must not send
     the download through a fallback route. It can still be transient (a raw
     connection reset that escaped yt-dlp's own handling is worth a retry).
+    *redact* applies to the stored text only, as in :func:`failure_from`.
     """
     transient = _names_transient_cause(message.lower())
     kind = FailureKind.TRANSIENT if transient else FailureKind.PERMANENT
-    return DownloadError(f"{context}: {message}", kind=kind)
+    return DownloadError(f"{context}: {redact(message)}", kind=kind)
 
 
 # ---------------------------------------------------------------------------

@@ -176,6 +176,37 @@ class TestFailureFrom:
         assert str(error) == "Failed to fetch metadata: Unsupported URL"
 
 
+class TestRedactedStorage:
+    """The kind is read from yt-dlp's text; only the stored text is redacted."""
+
+    @staticmethod
+    def _hide_403(text: str) -> str:
+        return text.replace("403", "<redacted>")
+
+    def test_failure_from_classifies_before_redacting(self) -> None:
+        error = failure_from(
+            "HTTP Error 403: Forbidden",
+            context="Download failed",
+            redact=self._hide_403,
+        )
+        assert error.kind is FailureKind.TRANSIENT
+        assert str(error) == "Download failed: HTTP Error <redacted>: Forbidden"
+
+    def test_unavailable_keeps_the_redacted_message(self) -> None:
+        error = failure_from("Private video 403", context="x", redact=self._hide_403)
+        assert type(error) is VideoUnavailableError
+        assert str(error) == "Private video <redacted>"
+
+    def test_unexpected_failure_classifies_before_redacting(self) -> None:
+        error = unexpected_failure(
+            "unexpected error: HTTP Error 403: Forbidden",
+            context="x",
+            redact=self._hide_403,
+        )
+        assert error.kind is FailureKind.TRANSIENT
+        assert "403" not in str(error)
+
+
 class TestKindDefaults:
     def test_a_bare_download_error_is_permanent(self) -> None:
         assert DownloadError("boom").kind is FailureKind.PERMANENT
