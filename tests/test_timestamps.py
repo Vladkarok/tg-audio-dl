@@ -87,7 +87,9 @@ class TestRejections:
 
     def test_non_increasing_is_rejected_not_sorted(self):
         """Silently sorting would hide a typo or two pasted tracklists."""
-        with pytest.raises(TimestampParseError, match="is not after"):
+        with pytest.raises(
+            TimestampParseError, match=r"line 2: 1:00 is not after 5:00"
+        ):
             parse_timestamps("5:00 Later\n1:00 Earlier")
 
     def test_duplicate_start_rejected(self):
@@ -99,8 +101,15 @@ class TestRejections:
             parse_timestamps("1:00 sampled at 2:00")
 
     def test_past_duration(self):
-        with pytest.raises(TimestampParseError, match="past the end"):
+        with pytest.raises(
+            TimestampParseError,
+            match=r"line 2: 20:00 is past the end of the track \(10:00\)",
+        ):
             parse_timestamps("0:00 A\n20:00 B", duration_seconds=600)
+
+    def test_errors_write_hours_the_way_captions_do(self):
+        with pytest.raises(TimestampParseError, match=r"1:00:05 is not after 1:00:05"):
+            parse_timestamps("1:00:05 A\n1:00:05 B")
 
     def test_duration_boundary_is_inclusive(self):
         assert parse_timestamps("10:00 End", duration_seconds=600) == ((600, "End"),)

@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from src.bot.captions import format_timestamp
 from src.chapter_types import Chapter, Chapters
 
 # Limits. Total volume is bounded by MAX_INPUT_CHARS and MAX_CHAPTERS; the
@@ -56,8 +57,12 @@ class TimestampParseError(ValueError):
     """Raised with a user-facing, line-numbered message."""
 
 
-def _clean_title(raw: str) -> str:
-    """Strip decoration and invisible characters from a chapter title.
+def _scrub_title(raw: str) -> str:
+    """Strip decoration and invisible characters from a pasted chapter title.
+
+    Not :func:`src.utils.sanitize.clean_title`, which removes YouTube noise
+    tags such as "[Official Video]" from a track title; a curator's chapter
+    title is kept as typed apart from what cannot be seen.
 
     Unicode category C covers zero-width joiners, bidi overrides, and other
     format controls that survive .strip() and can reorder or hide text once the
@@ -98,7 +103,7 @@ def _parse_line(line: str) -> Chapter:
     if match is None:
         raise TimestampParseError("no timestamp found")
 
-    title = _clean_title(match.group("title"))
+    title = _scrub_title(match.group("title"))
     if not title:
         raise TimestampParseError("timestamp has no title")
     if len(title) > MAX_TITLE_CHARS:
@@ -139,14 +144,14 @@ def parse_timestamps(text: str, duration_seconds: int | None = None) -> Chapters
 
         if chapters and start <= chapters[-1][0]:
             errors.append(
-                f"line {lineno}: {_format_hms(start)} is not after "
-                f"{_format_hms(chapters[-1][0])}"
+                f"line {lineno}: {format_timestamp(start)} is not after "
+                f"{format_timestamp(chapters[-1][0])}"
             )
             continue
         if duration_seconds is not None and start > duration_seconds:
             errors.append(
-                f"line {lineno}: {_format_hms(start)} is past the end of the track "
-                f"({_format_hms(duration_seconds)})"
+                f"line {lineno}: {format_timestamp(start)} is past the end of the "
+                f"track ({format_timestamp(duration_seconds)})"
             )
             continue
 
@@ -166,12 +171,3 @@ def parse_timestamps(text: str, duration_seconds: int | None = None) -> Chapters
         )
 
     return tuple(chapters)
-
-
-def _format_hms(seconds: int) -> str:
-    """Format seconds as M:SS or H:MM:SS (error messages only)."""
-    hours, rem = divmod(seconds, 3600)
-    minutes, secs = divmod(rem, 60)
-    if hours:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    return f"{minutes}:{secs:02d}"
