@@ -86,6 +86,10 @@ class ProgressManager:
         self._playlist_total: int | None = None
         self._playlist_track_title: str | None = None
         self._animation_tasks: dict[Step, asyncio.Task[None]] = {}
+        # Set by edit_text: a final message (usually an error) that replaces
+        # the rendered steps from then on, so a flush already in flight cannot
+        # put stale progress back over it.
+        self._final_text: str | None = None
         # Task that flushes a pending edit after the debounce window expires.
         # Ensures the last state update is always sent even if it arrives while
         # the debounce window is active.
@@ -189,40 +193,58 @@ class ProgressManager:
         await self._maybe_edit()
 
     async def edit_text(self, text: str) -> None:
-        """Replace the progress message content with arbitrary *text*.
+        """Replace the progress message with *text* and keep it there.
 
-        Cancels any pending deferred flush so it cannot overwrite this
-        explicit text (e.g. an error message set via _edit_error).
+        Used for error summaries. The text sticks: any flush that was already
+        in flight, or lands later, renders *text* rather than the step list,
+        so the user is not shown stale progress over the reason it failed.
+
+        Goes through the same one-edit-at-a-time path as every other update.
+        Calling the Bot API directly here would put a second concurrent edit
+        on the same message, which is what exhausted the HTTPX pool once.
         """
-        if self._deferred_flush_task is not None:
-            self._deferred_flush_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._deferred_flush_task
-            self._deferred_flush_task = None
-        if self._message_id is not None:
-            await self._bot.edit_message_text(
-                chat_id=self._chat_id,
-                message_id=self._message_id,
-                text=text,
-            )
+        await self._cancel_deferred_flush()
+        self._final_text = text
+        while self._edit_in_flight:
+            await asyncio.sleep(_DEBOUNCE_SECONDS)
+        # The in-flight edit may have just rendered _final_text itself; send
+        # it anyway rather than reason about whether it did.
+        self._last_edit_time = 0.0
+        await self._flush_edit()
 
-    async def delete(self) -> None:
-        """Stop all animations and delete the status message."""
-        # Cancel any pending deferred flush — no point flushing a message
-        # that is about to be deleted.
-        if self._deferred_flush_task is not None:
-            self._deferred_flush_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._deferred_flush_task
-            self._deferred_flush_task = None
+    async def _cancel_deferred_flush(self) -> None:
+        """Stop the pending trailing flush, if there is one."""
+        task = self._deferred_flush_task
+        if task is None:
+            return
+        self._deferred_flush_task = None
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def close(self) -> None:
+        """Stop every background task this manager owns, leaving the message.
+
+        Called when a request ends badly: the error text stays on screen, but
+        nothing keeps editing it. Without this, an animation started just
+        before the failure goes on editing the message once a second for the
+        life of the process, each tick competing for the HTTPX pool.
+        """
+        await self._cancel_deferred_flush()
         for step in list(self._animation_tasks):
             await self._stop_animation(step)
-        if self._message_id is not None:
+
+    async def delete(self) -> None:
+        """Stop all background tasks and delete the status message."""
+        await self.close()
+        message_id, self._message_id = self._message_id, None
+        # Cleared first: a flush that slips through now renders nothing
+        # rather than editing a message that is about to stop existing.
+        if message_id is not None:
             with contextlib.suppress(Exception):
                 await self._bot.delete_message(
-                    chat_id=self._chat_id, message_id=self._message_id
+                    chat_id=self._chat_id, message_id=message_id
                 )
-            self._message_id = None
 
     def render(self) -> str:
         """Render current state to a message text string. Pure function, no I/O."""
@@ -284,10 +306,14 @@ class ProgressManager:
             await asyncio.sleep(delay)
             while self._edit_in_flight:
                 await asyncio.sleep(_DEBOUNCE_SECONDS)
-            self._deferred_flush_task = None
             await self._flush_edit()
         except asyncio.CancelledError:
             pass
+        finally:
+            # Only now, so that until this returns the task is still
+            # cancellable and _schedule_deferred_flush sees one pending.
+            if self._deferred_flush_task is asyncio.current_task():
+                self._deferred_flush_task = None
 
     async def _flush_edit(self) -> None:
         """Perform the actual edit_message_text call — one at a time."""
@@ -301,7 +327,7 @@ class ProgressManager:
             await self._bot.edit_message_text(
                 chat_id=self._chat_id,
                 message_id=self._message_id,
-                text=self.render(),
+                text=self._final_text or self.render(),
             )
         except BadRequest as exc:
             if "message is not modified" not in str(exc).lower():

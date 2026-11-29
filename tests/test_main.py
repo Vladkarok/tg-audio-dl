@@ -524,3 +524,135 @@ async def test_post_init_registers_the_menu(tmp_path):
         await post_init(mock_app)
 
     mock_app.bot.set_my_commands.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# The scheduled stale-tmp sweep
+# ---------------------------------------------------------------------------
+
+
+def test_a_built_application_really_has_a_job_queue():
+    """Without python-telegram-bot[job-queue], job_queue is None.
+
+    The sweep is the only thing that reaps the .dl-* dirs a timed-out yt-dlp
+    thread leaves behind, so losing the extra fills the cache volume instead
+    of raising anything.
+    """
+    from telegram.ext import ApplicationBuilder
+
+    app = ApplicationBuilder().token("1:AAA").build()
+
+    assert app.job_queue is not None
+
+
+async def test_post_init_schedules_the_sweep_and_runs_one_at_startup(tmp_path):
+    cache_dir = tmp_path / "cache"
+    settings = make_settings(cache_dir=cache_dir)
+
+    mock_app = MagicMock()
+    mock_app.bot_data = {"settings": settings}
+    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app.job_queue.run_repeating = MagicMock()
+
+    with (
+        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.AudioDownloader", return_value=MagicMock()),
+        patch("src.main._start_heartbeat"),
+        patch("src.main.cleanup_stale_tmp", return_value=0) as sweep,
+    ):
+        await post_init(mock_app)
+
+    # Scheduled for later...
+    scheduled = mock_app.job_queue.run_repeating.call_args
+    assert scheduled.kwargs["name"] == "cleanup_stale_tmp"
+    assert scheduled.kwargs["interval"] == settings.TMP_CLEANUP_INTERVAL_SECONDS
+    # ...and run once now, because nothing cleaned up after the last process.
+    assert sweep.await_count >= 1
+
+
+async def test_post_init_refuses_to_start_without_a_job_queue(tmp_path):
+    settings = make_settings(cache_dir=tmp_path / "cache")
+
+    mock_app = MagicMock()
+    mock_app.bot_data = {"settings": settings}
+    mock_app.bot.set_my_commands = AsyncMock()
+    mock_app.job_queue = None
+
+    with (
+        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.AudioDownloader", return_value=MagicMock()),
+        patch("src.main._start_heartbeat"),
+        patch("src.main.cleanup_stale_tmp", return_value=0),
+        pytest.raises(RuntimeError, match="job-queue"),
+    ):
+        await post_init(mock_app)
+
+
+class TestHeartbeatSurvivesAFailedWrite:
+    """A dead refresher means a restart loop with nothing in the log."""
+
+    def test_a_failed_write_is_reported_not_raised(self, tmp_path, monkeypatch, caplog):
+        import logging as _logging
+
+        from src import main as main_module
+
+        unwritable = tmp_path / "missing" / "heartbeat"
+        monkeypatch.setattr(main_module, "HEARTBEAT_PATH", unwritable)
+
+        with caplog.at_level(_logging.ERROR):
+            assert main_module._record_heartbeat() is False
+
+        assert "heartbeat" in caplog.text.lower()
+
+    async def test_the_loop_keeps_going_after_a_failed_write(
+        self, tmp_path, monkeypatch
+    ):
+        from src import main as main_module
+
+        monkeypatch.setattr(main_module, "HEARTBEAT_PATH", tmp_path / "no" / "beat")
+        monkeypatch.setattr(
+            main_module, "_heartbeat_probe", AsyncMock(return_value=True)
+        )
+
+        task = asyncio.create_task(main_module._heartbeat_loop(MagicMock(), 0.01, 1.0))
+        await asyncio.sleep(0.05)
+        still_running = not task.done()
+        task.cancel()
+
+        assert still_running
+
+    async def test_a_dying_refresher_is_logged(self, caplog):
+        import logging as _logging
+
+        from src import main as main_module
+
+        async def boom() -> None:
+            raise RuntimeError("heartbeat exploded")
+
+        task = asyncio.create_task(boom())
+        task.add_done_callback(main_module._log_heartbeat_exit)
+        with caplog.at_level(_logging.CRITICAL):
+            with contextlib.suppress(RuntimeError):
+                await task
+            await asyncio.sleep(0)
+
+        assert "Heartbeat refresher died" in caplog.text
+
+
+async def test_a_failing_startup_sweep_does_not_stop_the_bot(tmp_path):
+    """A cache dir we cannot tidy is no reason to refuse to start."""
+    settings = make_settings(cache_dir=tmp_path / "cache")
+
+    mock_app = MagicMock()
+    mock_app.bot_data = {"settings": settings}
+    mock_app.bot.set_my_commands = AsyncMock()
+
+    with (
+        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.AudioDownloader", return_value=MagicMock()),
+        patch("src.main._start_heartbeat"),
+        patch("src.main.cleanup_stale_tmp", side_effect=PermissionError("nope")),
+    ):
+        await post_init(mock_app)  # must not raise
+
+    assert mock_app.bot_data["cache"] is not None

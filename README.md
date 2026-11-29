@@ -60,6 +60,19 @@ Details in [DEPLOY.md](DEPLOY.md#automated-yt-dlp-releases).
 | `AWS_SECRET_ACCESS_KEY` | — | AWS credentials for S3 |
 | `AWS_REGION` | `us-east-1` | AWS region for S3 |
 
+## Development
+
+```bash
+uv sync                      # Python 3.15, pinned by uv.lock
+uv run pytest                # 776 tests, coverage gate at 80%
+uv run ruff check src/ tests/
+uv run mypy src/             # strict
+```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how a message becomes an audio file
+and which module owns which rule. [GLOSSARY.md](GLOSSARY.md) defines the terms
+the code uses.
+
 ## Tech stack
 
 Python 3.15 · python-telegram-bot · yt-dlp · pydantic-settings · boto3 · mutagen · Docker

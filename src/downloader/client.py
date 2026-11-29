@@ -53,6 +53,7 @@ from src.downloader.url_parser import (
     URLType,
     parse_soundcloud_url,
 )
+from src.utils.keyed_lock import KeyedLock
 
 logger = logging.getLogger(__name__)
 
@@ -299,13 +300,9 @@ class AudioDownloader:
         self._cookies_file = cookies_file
         self._semaphore = asyncio.Semaphore(max_concurrent_downloads)
         self._download_timeout = download_timeout
-        # Per-media lock + refcount to prevent concurrent downloads of the
-        # same ID.  The refcount tracks how many callers are using (or waiting
-        # on) a given lock so we only clean up once the last one leaves.
-        # No guard lock needed — all dict mutations are synchronous (no await
-        # between check and write), so asyncio's cooperative model keeps them
-        # race-free without an additional lock.
-        self._inflight: dict[str, tuple[asyncio.Lock, int]] = {}
+        # One in-flight request per media key, so two callers asking for the
+        # same track share one yt-dlp run instead of racing each other.
+        self._inflight = KeyedLock()
 
     # ------------------------------------------------------------------
     # Public API
@@ -327,34 +324,14 @@ class AudioDownloader:
         Raises DownloadError (or subclass) on failure.
         """
         media_key = parsed_url.video_id or parsed_url.canonical_url
-        # Register interest (bump refcount) before acquiring the per-media
-        # lock.  Dict mutations are synchronous so no guard lock is needed.
-        if media_key in self._inflight:
-            lock, count = self._inflight[media_key]
-            self._inflight[media_key] = (lock, count + 1)
-        else:
-            lock = asyncio.Lock()
-            self._inflight[media_key] = (lock, 1)
-
-        try:
-            async with lock, self._semaphore:
-                return await self._download_inner(
-                    parsed_url,
-                    progress_callback,
-                    max_tracks,
-                    track_start_callback,
-                    track_ready_callback,
-                )
-        finally:
-            # Decrement refcount; remove entry only when no one else is using
-            # or waiting on this lock.
-            entry = self._inflight.get(media_key)
-            if entry is not None:
-                _, count = entry
-                if count <= 1:
-                    self._inflight.pop(media_key, None)
-                else:
-                    self._inflight[media_key] = (lock, count - 1)
+        async with self._inflight.hold(media_key), self._semaphore:
+            return await self._download_inner(
+                parsed_url,
+                progress_callback,
+                max_tracks,
+                track_start_callback,
+                track_ready_callback,
+            )
 
     async def fetch_metadata(self, parsed_url: ParsedURL) -> TrackMetadata:
         """Fetch title + chapters for *parsed_url* without downloading audio.
@@ -379,38 +356,22 @@ class AudioDownloader:
         )
 
         media_key = parsed_url.video_id or parsed_url.canonical_url
-        if media_key in self._inflight:
-            lock, count = self._inflight[media_key]
-            self._inflight[media_key] = (lock, count + 1)
-        else:
-            lock = asyncio.Lock()
-            self._inflight[media_key] = (lock, 1)
-
-        try:
-            async with lock, self._semaphore:
-                try:
-                    info = await asyncio.wait_for(
-                        _run_blocking(
-                            self._run_ydl,
-                            opts,
-                            parsed_url.canonical_url,
-                            download=False,
-                            context="Failed to fetch metadata",
-                        ),
-                        timeout=self._download_timeout,
-                    )
-                except TimeoutError as exc:
-                    raise DownloadError(
-                        f"Metadata fetch timed out after {self._download_timeout}s"
-                    ) from exc
-        finally:
-            entry = self._inflight.get(media_key)
-            if entry is not None:
-                _, count = entry
-                if count <= 1:
-                    self._inflight.pop(media_key, None)
-                else:
-                    self._inflight[media_key] = (lock, count - 1)
+        async with self._inflight.hold(media_key), self._semaphore:
+            try:
+                info = await asyncio.wait_for(
+                    _run_blocking(
+                        self._run_ydl,
+                        opts,
+                        parsed_url.canonical_url,
+                        download=False,
+                        context="Failed to fetch metadata",
+                    ),
+                    timeout=self._download_timeout,
+                )
+            except TimeoutError as exc:
+                raise DownloadError(
+                    f"Metadata fetch timed out after {self._download_timeout}s"
+                ) from exc
 
         ydl_id = info.get("id", "")
         if not _TRACK_ID_RE.fullmatch(ydl_id):

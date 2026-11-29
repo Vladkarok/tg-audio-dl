@@ -136,11 +136,11 @@ def clear_rate_limit_state():
     """Reset the in-memory rate-limit dict before every test."""
     _user_request_times.clear()
     handlers_module._chapter_page_edit_locks.clear()
-    handlers_module._media_download_locks.clear()
+    handlers_module._media_locks.clear()
     yield
     _user_request_times.clear()
     handlers_module._chapter_page_edit_locks.clear()
-    handlers_module._media_download_locks.clear()
+    handlers_module._media_locks.clear()
 
 
 class TestStartHandler:
@@ -2458,3 +2458,58 @@ class TestCacheHitReadFailure:
 
         context.bot.send_audio.assert_awaited_once()
         assert context.bot.send_audio.await_args.kwargs["audio"] == "GOOD_FILE_ID"
+
+
+class TestTimestampsStaleCacheFallsBackToDownload:
+    """The per-media lock is reentrant, so the download fallback is reachable.
+
+    While it was not, /timestamps held the lock and had to pass
+    allow_download_fallback=False, so a stale cache entry ended in an error
+    telling the user to send the link again.
+    """
+
+    async def test_a_stale_cache_entry_is_redownloaded(self):
+        cache = spy_cache()
+        # exists() says yes, but there is no audio and no file_id behind it.
+        cache.exists = AsyncMock(return_value=True)
+        context = make_timestamps_context()
+        context.bot_data["cache"] = cache
+        cache.find_by_file_id = AsyncMock(return_value=None)
+        downloader = context.bot_data["downloader"]
+        downloader.download = AsyncMock(return_value=[make_download_result()])
+        update = make_update(
+            user_id=_EDITOR_ID, text=f"/timestamps {_TS_URL}\n{_TS_BODY}"
+        )
+
+        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+            await handle_timestamps(update, context)
+
+        # The timestamps were saved, and the track was fetched rather than refused.
+        cache.store_manual_chapters.assert_awaited_once_with(
+            "dQw4w9WgXcQ", _TS_CHAPTERS
+        )
+        downloader.download.assert_awaited_once()
+        context.bot.send_audio.assert_awaited()
+
+    async def test_the_reply_form_still_cannot_download(self):
+        """A reply to an audio message carries no URL, so there is nothing to fetch."""
+        cache = spy_cache()
+        cache.exists = AsyncMock(return_value=True)
+        cache.find_by_file_id = AsyncMock(return_value="dQw4w9WgXcQ")
+        context = make_timestamps_context()
+        context.bot_data["cache"] = cache
+        downloader = context.bot_data["downloader"]
+        downloader.download = AsyncMock()
+
+        update = make_update(user_id=_EDITOR_ID, text=f"/timestamps\n{_TS_BODY}")
+        replied = MagicMock()
+        replied.audio.file_id = "FILEID"
+        replied.audio.title = "Long Mix"
+        replied.audio.duration = 7200
+        replied.caption = "🎵 Long Mix"
+        update.message.reply_to_message = replied
+
+        await handle_timestamps(update, context)
+
+        cache.store_manual_chapters.assert_awaited_once()
+        downloader.download.assert_not_called()

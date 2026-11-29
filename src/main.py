@@ -47,9 +47,20 @@ async def _error_handler(_update: object, context: CallbackContext) -> None:  # 
     )
 
 
-def _record_heartbeat() -> None:
-    """Refresh the heartbeat file with the current time."""
-    HEARTBEAT_PATH.write_text(str(time.time()))
+def _record_heartbeat() -> bool:
+    """Refresh the heartbeat file. Returns False when the write failed.
+
+    A failure here must not escape: it would kill the refresher task, the
+    heartbeat would go stale, and the watchdog would restart the process every
+    cycle with nothing in the log naming the cause. /tmp is a small tmpfs, so
+    a full filesystem is the realistic way this happens.
+    """
+    try:
+        HEARTBEAT_PATH.write_text(str(time.time()))
+    except OSError as exc:
+        logging.getLogger(__name__).error("Could not write the heartbeat: %s", exc)
+        return False
+    return True
 
 
 def _heartbeat_age(now: float | None = None) -> float | None:
@@ -86,6 +97,22 @@ async def _heartbeat_loop(bot: Bot, interval: float, probe_timeout: float) -> No
         await asyncio.sleep(interval)
 
 
+def _log_heartbeat_exit(task: asyncio.Task[None]) -> None:
+    """Say so if the refresher ever stops; it is supposed to run forever.
+
+    bot_data keeps a strong reference to the task, so without this an
+    exception in it is never retrieved and asyncio stays silent too.
+    """
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logging.getLogger(__name__).critical(
+            "Heartbeat refresher died; the watchdog will restart the bot",
+            exc_info=exc,
+        )
+
+
 def _watchdog_thread(  # pragma: no cover - loops until it kills the process
     max_stale: float, check_interval: float
 ) -> None:
@@ -111,13 +138,15 @@ def _start_heartbeat(
     """Record an initial heartbeat, launch the async refresher, and start the
     off-loop watchdog thread that terminates the process if it goes stale."""
     _record_heartbeat()
-    application.bot_data["_heartbeat_task"] = asyncio.create_task(
+    task = asyncio.create_task(
         _heartbeat_loop(
             application.bot,
             settings.HEARTBEAT_INTERVAL_SECONDS,
             settings.HEARTBEAT_PROBE_TIMEOUT_SECONDS,
         )
     )
+    task.add_done_callback(_log_heartbeat_exit)
+    application.bot_data["_heartbeat_task"] = task
     # Tolerate up to max_failures missed cycles plus one slow-but-successful
     # probe (≤ probe_timeout) before declaring the heartbeat stale, so a small
     # interval relative to the probe timeout cannot kill a healthy instance.
@@ -267,14 +296,30 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
                 "Scheduled cleanup removed %d stale tmp file(s)", total
             )
 
+    # Sweep once at startup: nothing cleaned up after the previous process,
+    # and a crash during a download is exactly what leaves a .dl-* dir behind.
+    # Best-effort: a cache directory we cannot tidy is no reason to refuse to
+    # start, and the scheduled run will try again.
+    try:
+        await _cleanup_tmp_job(None)  # type: ignore[arg-type]
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Startup tmp sweep failed: %s", exc)
+
     job_queue = application.job_queue
-    if job_queue is not None:
-        job_queue.run_repeating(
-            _cleanup_tmp_job,
-            interval=interval,
-            first=interval,
-            name="cleanup_stale_tmp",
+    if job_queue is None:
+        # Only possible without the [job-queue] extra. Loud, because the sweep
+        # is the only thing that reaps orphaned downloads: without it the cache
+        # volume fills up over weeks and downloads start failing on ENOSPC.
+        raise RuntimeError(
+            "No JobQueue: install python-telegram-bot[job-queue]. "
+            "Without it nothing cleans stale tmp files and the disk fills up."
         )
+    job_queue.run_repeating(
+        _cleanup_tmp_job,
+        interval=interval,
+        first=interval,
+        name="cleanup_stale_tmp",
+    )
 
     # Liveness watchdog — restarts the bot if it can no longer reach Telegram.
     _start_heartbeat(application, settings)

@@ -347,3 +347,95 @@ class TestEditConcurrencyGuard:
 
         assert pm._edit_in_flight is False
         bot.edit_message_text.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# One edit at a time, including the error path
+# ---------------------------------------------------------------------------
+
+
+class TestErrorTextGoesThroughTheSamePath:
+    """edit_text used to call the Bot API directly, past both guards."""
+
+    async def test_it_waits_for_an_in_flight_edit(self):
+        bot = MagicMock()
+        concurrent = 0
+        peak = 0
+
+        async def slow_edit(**_kwargs):
+            nonlocal concurrent, peak
+            concurrent += 1
+            peak = max(peak, concurrent)
+            await asyncio.sleep(0.02)
+            concurrent -= 1
+
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+        bot.edit_message_text = AsyncMock(side_effect=slow_edit)
+
+        progress = await ProgressManager(bot, chat_id=1, reply_to_message_id=1).create()
+        flush = asyncio.create_task(progress._flush_edit())
+        await asyncio.sleep(0)  # let the first edit start
+        await progress.edit_text("❌ it broke")
+        await flush
+
+        assert peak == 1, "two concurrent edits on one message"
+
+    async def test_the_error_text_is_not_overwritten_by_a_later_flush(self):
+        bot = MagicMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+        bot.edit_message_text = AsyncMock()
+
+        progress = await ProgressManager(bot, chat_id=1, reply_to_message_id=1).create()
+        await progress.edit_text("❌ it broke")
+        # Anything that renders afterwards still shows the error.
+        await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE, "60%")
+        await progress._flush_edit()
+
+        texts = [c.kwargs["text"] for c in bot.edit_message_text.await_args_list]
+        assert texts, "no edit was sent"
+        assert all(t == "❌ it broke" for t in texts), texts
+
+    async def test_a_failing_error_edit_does_not_raise(self):
+        from telegram.error import TimedOut
+
+        bot = MagicMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+        bot.edit_message_text = AsyncMock(side_effect=TimedOut())
+
+        progress = await ProgressManager(bot, chat_id=1, reply_to_message_id=1).create()
+        await progress.edit_text("❌ it broke")  # must not propagate
+
+
+class TestCloseStopsBackgroundWork:
+    async def test_close_cancels_a_running_animation(self):
+        bot = MagicMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+        bot.edit_message_text = AsyncMock()
+
+        progress = await ProgressManager(bot, chat_id=1, reply_to_message_id=1).create()
+        await progress.start_animation(Step.PROCESSING)
+        assert progress._animation_tasks
+
+        await progress.close()
+
+        assert not progress._animation_tasks
+        edits_after_close = bot.edit_message_text.await_count
+        await asyncio.sleep(0.05)
+        assert bot.edit_message_text.await_count == edits_after_close
+
+    async def test_delete_clears_the_message_id_before_deleting(self):
+        bot = MagicMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+        bot.edit_message_text = AsyncMock()
+        seen: list[int | None] = []
+
+        async def record_delete(**_kwargs):
+            seen.append(progress._message_id)
+
+        bot.delete_message = AsyncMock(side_effect=record_delete)
+
+        progress = await ProgressManager(bot, chat_id=1, reply_to_message_id=1).create()
+        await progress.delete()
+
+        # A flush that slips in during the delete renders nothing.
+        assert seen == [None]
