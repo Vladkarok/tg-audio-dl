@@ -287,6 +287,11 @@ _CHAPTER_PAGE_CALLBACK_PREFIX = "cp"
 # What main.py routes to the page callback; built from the prefix above.
 CHAPTER_PAGE_CALLBACK_PATTERN = rf"^{_CHAPTER_PAGE_CALLBACK_PREFIX}:"
 _CHAPTER_PAGE_BODY_MAX = 970
+# One button per page, and Telegram refuses an inline keyboard of more than
+# 100 buttons. Cutting long names means a page can hold as little as one
+# chapter, so without this a long list of long names would get a message
+# Telegram rejects instead of falling back to the index.
+_MAX_PAGES = 100
 
 
 @dataclass(frozen=True)
@@ -303,10 +308,12 @@ class _PackedPage:
 
 
 def build_chapter_pages(title: str, chapters: Chapters) -> tuple[ChapterPage, ...]:
-    """Build compact, lossless chapter caption pages for inline navigation.
+    """Build compact chapter caption pages for inline navigation.
 
-    Returns () when there is nothing to page or the pages cannot be built,
-    for example when the title leaves no room for a page body.
+    Every chapter and its timestamp is on exactly one page; only a name too
+    long for a page by itself is cut. Returns () when there is nothing to
+    page or the pages cannot be built: the title leaves no room for a body,
+    or there would be more pages than a message can carry buttons for.
     """
     return _pages(_display_title(title), normalize_chapters(chapters))
 
@@ -339,6 +346,8 @@ def _pages(title: str, chapters: Chapters) -> tuple[ChapterPage, ...]:
         if available < 1:
             return ()
         if available == body_max:
+            if total > _MAX_PAGES:
+                return ()
             return tuple(
                 ChapterPage(
                     caption=header + "\n" + "\n".join(page.lines), label=page.label

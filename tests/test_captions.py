@@ -406,6 +406,22 @@ class TestOverLongEntries:
         for page in pages:
             assert len(page.caption) <= CAPTION_MAX
 
+    def test_more_pages_than_buttons_falls_back_to_the_index(self) -> None:
+        """Telegram allows 100 buttons; a page apiece for 150 long names
+        would be a message it rejects."""
+        chapters = tuple((i * 60, "N" * 900) for i in range(150))
+        assert build_chapter_pages("Mix", chapters) == ()
+        message = build_audio_message("Mix", chapters, VID, paginate=True)
+        assert message.reply_markup is None
+        assert message.index_messages
+        _assert_within_limits(message)
+
+    def test_a_hundred_pages_still_get_buttons(self) -> None:
+        chapters = tuple((i * 60, "N" * 900) for i in range(100))
+        pages = build_chapter_pages("Mix", chapters)
+        assert len(pages) == 100
+        assert build_chapter_pages_markup(VID, pages) is not None
+
     def test_an_over_long_title_is_cut_once_for_every_layout(self) -> None:
         title = "T" * 5000
         for chapters in (None, tuple((i * 60, "Ch") for i in range(130))):
