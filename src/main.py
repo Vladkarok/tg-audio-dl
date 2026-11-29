@@ -283,13 +283,13 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
     # Schedule periodic cleanup of stale tmp files.
     # Always include s3_tmp so leftovers are removed even if S3 is later
     # disabled — cleanup_stale_tmp is a no-op when the directory is absent.
-    tmp_dirs = [
-        settings.CACHE_DIR / "tmp",
-        settings.CACHE_DIR / "s3_tmp",
-        # Upload hardlinks. delivery removes each one after the send; this
-        # only reaps what a crash mid-upload left behind.
-        settings.CACHE_DIR / ".uploads",
-    ]
+    tmp_dirs = [settings.CACHE_DIR / "tmp", settings.CACHE_DIR / "s3_tmp"]
+    # Upload hardlinks. Swept only at startup, where nothing can be sending:
+    # a send that outlives TMP_MAX_AGE_SECONDS, which a multi-gigabyte track
+    # can, would otherwise have its link deleted out from under the Bot API
+    # server. delivery removes each link itself when the send ends, so the
+    # periodic sweep has nothing to do here anyway.
+    upload_links = settings.CACHE_DIR / ".uploads"
     max_age = settings.TMP_MAX_AGE_SECONDS
     interval = settings.TMP_CLEANUP_INTERVAL_SECONDS
 
@@ -304,10 +304,12 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
 
     # Sweep once at startup: nothing cleaned up after the previous process,
     # and a crash during a download is exactly what leaves a .dl-* dir behind.
-    # Best-effort: a cache directory we cannot tidy is no reason to refuse to
-    # start, and the scheduled run will try again.
+    # Links from a crashed send are orphaned by definition here, so they go
+    # regardless of age. Best-effort: a cache directory we cannot tidy is no
+    # reason to refuse to start, and the scheduled run will try again.
     try:
         await _cleanup_tmp_job(None)  # type: ignore[arg-type]
+        await cleanup_stale_tmp(upload_links, max_age_seconds=-1)
     except OSError as exc:
         logging.getLogger(__name__).warning("Startup tmp sweep failed: %s", exc)
 

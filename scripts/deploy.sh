@@ -43,12 +43,14 @@ sed -i "s|^GHCR_IMAGE=.*|GHCR_IMAGE=${GHCR_IMAGE}|" .env
 grep -q '^GHCR_IMAGE=' .env || echo "GHCR_IMAGE=${GHCR_IMAGE}" >> .env
 
 docker compose pull bot
-# Apply docker-compose.yml to every service, not just the bot: the bot hands
-# the Bot API server a path into the shared cache mount, and a sidecar still
-# running with an older mount set cannot open the file it is given, so every
-# upload fails. Compose only recreates a service whose config actually
-# changed, so this is a no-op on a deploy that touches nothing else.
-docker compose up -d --remove-orphans
+# Apply docker-compose.yml to the sidecar before the bot starts against it:
+# the bot hands the Bot API server a path into the shared cache mount, and a
+# sidecar still running with an older mount set cannot open the file it is
+# given, so every upload fails. Compose only recreates a service whose config
+# actually changed, so this is a no-op on a deploy that touches nothing else.
+# Named explicitly, so the bot is started exactly once, by the line below:
+# each start drops pending updates, and two starts drop twice as many.
+docker compose up -d --remove-orphans telegram-bot-api
 docker compose up -d --force-recreate bot
 docker image prune -af
 

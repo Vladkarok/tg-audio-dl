@@ -656,3 +656,54 @@ async def test_a_failing_startup_sweep_does_not_stop_the_bot(tmp_path):
         await post_init(mock_app)  # must not raise
 
     assert mock_app.bot_data["cache"] is not None
+
+
+class TestUploadLinksAreSweptOnlyAtStartup:
+    """A send can outlive TMP_MAX_AGE_SECONDS; the sweep must not race it."""
+
+    async def _run_post_init(self, tmp_path):
+        settings = make_settings(cache_dir=tmp_path / "cache")
+        mock_app = MagicMock()
+        mock_app.bot_data = {"settings": settings}
+        mock_app.bot.set_my_commands = AsyncMock()
+        swept: list[tuple[str, float]] = []
+
+        async def record(directory, max_age_seconds):
+            swept.append((directory.name, max_age_seconds))
+            return 0
+
+        with (
+            patch("src.main.create_cache", return_value=MagicMock()),
+            patch("src.main.AudioDownloader", return_value=MagicMock()),
+            patch("src.main._start_heartbeat"),
+            patch("src.main.cleanup_stale_tmp", side_effect=record),
+        ):
+            await post_init(mock_app)
+        return mock_app, swept, settings
+
+    async def test_startup_sweeps_the_links_regardless_of_age(self, tmp_path):
+        _, swept, _ = await self._run_post_init(tmp_path)
+
+        uploads = [age for name, age in swept if name == ".uploads"]
+        assert uploads, "the startup sweep skipped the upload links"
+        assert all(age < 0 for age in uploads), (
+            "links left by a crash are orphaned, so age must not spare them"
+        )
+
+    async def test_the_periodic_job_leaves_the_links_alone(self, tmp_path):
+        mock_app, swept, settings = await self._run_post_init(tmp_path)
+        swept.clear()
+
+        job = mock_app.job_queue.run_repeating.call_args.args[0]
+        with patch("src.main.cleanup_stale_tmp", side_effect=_recorder(swept)):
+            await job(None)
+
+        assert [name for name, _ in swept] == ["tmp", "s3_tmp"], swept
+
+
+def _recorder(into):
+    async def record(directory, max_age_seconds):
+        into.append((directory.name, max_age_seconds))
+        return 0
+
+    return record
