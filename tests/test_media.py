@@ -80,6 +80,16 @@ class TestReadTags:
     def test_an_untagged_file_has_no_tags(self, tmp_path: Path, ext: str) -> None:
         assert read_tags(_copy(tmp_path, ext)) == AudioTags()
 
+    def test_a_damaged_opus_cover_costs_only_the_cover(self, tmp_path: Path) -> None:
+        path = _copy(tmp_path, "opus")
+        audio = OggOpus(path)
+        audio["title"] = ["Song Title"]
+        audio["artist"] = ["Some Artist"]
+        audio["metadata_block_picture"] = ["not base64 at all!"]
+        audio.save()
+
+        assert read_tags(path) == AudioTags("Song Title", "Some Artist")
+
     def test_a_file_that_is_not_audio_has_no_tags(self, tmp_path: Path) -> None:
         path = tmp_path / "track.m4a"
         path.write_bytes(b"fake audio")
@@ -119,3 +129,12 @@ class TestThumbnail:
         assert img.format == "JPEG"
         assert max(img.size) <= 320
         assert max(img.size) == min(320, max(size))
+
+    def test_transparency_is_flattened_onto_white(self) -> None:
+        clear = io.BytesIO()
+        Image.new("RGBA", (400, 400), (0, 0, 0, 0)).save(clear, format="PNG")
+        thumbnail = AudioTags(cover=clear.getvalue()).thumbnail_jpeg()
+        assert thumbnail is not None
+        pixel = Image.open(io.BytesIO(thumbnail)).convert("RGB").getpixel((10, 10))
+        assert isinstance(pixel, tuple)
+        assert min(pixel) > 240, pixel

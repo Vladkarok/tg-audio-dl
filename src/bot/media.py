@@ -20,10 +20,11 @@ from pathlib import Path
 from typing import Any
 
 import mutagen
-from mutagen._vorbis import VCommentDict
 from mutagen.flac import Picture
 from mutagen.id3 import ID3Tags
 from mutagen.mp4 import MP4Tags
+from mutagen.oggopus import OggOpusVComment
+from mutagen.oggvorbis import OggVCommentDict
 from PIL import Image
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,7 @@ def read_tags(path: Path) -> AudioTags:
         tags: Any = None if audio is None else audio.tags
         if isinstance(tags, MP4Tags):
             return _mp4_tags(tags)
-        if isinstance(tags, VCommentDict):
+        if isinstance(tags, OggOpusVComment | OggVCommentDict):
             return _vorbis_tags(tags)
         if isinstance(tags, ID3Tags):
             return _id3_tags(tags)
@@ -93,16 +94,25 @@ def _mp4_tags(tags: Any) -> AudioTags:
 
 def _vorbis_tags(tags: Any) -> AudioTags:
     """Opus and Vorbis comments; the cover is a base64 FLAC picture block."""
-    cover: bytes | None = None
-    pictures = tags.get("metadata_block_picture")
-    if pictures:
-        picture = Picture(base64.b64decode(pictures[0]))  # type: ignore[no-untyped-call]
-        cover = picture.data
     return AudioTags(
         title=_first(tags.get("title")),
         artist=_first(tags.get("artist")),
-        cover=cover,
+        cover=_vorbis_cover(tags.get("metadata_block_picture")),
     )
+
+
+def _vorbis_cover(pictures: list[str] | None) -> bytes | None:
+    # Decoded on its own so a damaged picture costs only the cover, not the
+    # title and artist next to it.
+    if not pictures:
+        return None
+    try:
+        picture = Picture(base64.b64decode(pictures[0]))  # type: ignore[no-untyped-call]
+    except Exception:
+        logger.debug("Could not decode the embedded picture", exc_info=True)
+        return None
+    data: bytes = picture.data
+    return data
 
 
 def _id3_tags(tags: Any) -> AudioTags:
@@ -127,9 +137,12 @@ def _to_thumbnail(raw: bytes) -> bytes:
     if fits and img.format == "JPEG":
         return raw
     img.thumbnail((_THUMB_MAX_SIZE, _THUMB_MAX_SIZE), Image.Resampling.LANCZOS)
-    # JPEG has no alpha or palette: a PNG cover has to be flattened first.
+    # JPEG has no alpha or palette, so the cover is flattened first, onto
+    # white: a plain RGB conversion would turn transparent pixels black.
     if img.mode != "RGB":
-        img = img.convert("RGB")
+        rgba = img.convert("RGBA")
+        img = Image.new("RGB", rgba.size, "white")
+        img.paste(rgba, mask=rgba.getchannel("A"))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=_THUMB_QUALITY)
     return buf.getvalue()
