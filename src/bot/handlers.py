@@ -23,6 +23,7 @@ from src.bot.captions import (
     parse_chapter_page_callback_data,
 )
 from src.bot.chapters import TrackChapters
+from src.bot.commands import help_lines
 from src.bot.delivery import Track, finish, send_chapter_index, send_track
 from src.bot.deps import deps
 from src.bot.guard import admit, is_allowed
@@ -108,7 +109,7 @@ _WELCOME_TEXT = (
     "the audio and send it back to you as an audio file."
 )
 
-_HELP_TEXT = (
+_HELP_INTRO = (
     "Send a YouTube or SoundCloud link and I'll download the audio.\n\n"
     "YouTube:\n"
     "• https://www.youtube.com/watch?v=...\n"
@@ -120,22 +121,6 @@ _HELP_TEXT = (
     "• https://soundcloud.com/artist/sets/playlist\n"
     "• https://on.soundcloud.com/...\n\n"
     "Commands:\n"
-    "• /refresh <URL> — re-check chapters/metadata and resend "
-    "(useful when the author added timestamps after upload).\n"
-    "• /redownload <URL> — evict the cached copy and download again "
-    "from scratch.\n"
-    "• /chapters <URL> — browse a cached track's chapters as paginated "
-    "captions with navigation buttons.\n"
-)
-
-# Only appended for TIMESTAMP_EDITOR_IDS. The command menu already hides
-# /timestamps from everyone else, so telling non-editors about a command that
-# will refuse them would undo that.
-_HELP_TEXT_EDITOR = (
-    "• /timestamps <URL> — followed by a pasted timestamp list, sets the "
-    "chapters yourself when the uploader never published any. You can also "
-    "reply to an audio message with /timestamps and the list to add them to "
-    "that message in place.\n"
 )
 
 
@@ -157,10 +142,9 @@ async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     request = admit(update, context, label="/help")
     if request is None:
         return
-    help_text = _HELP_TEXT
-    if request.is_editor:
-        help_text += _HELP_TEXT_EDITOR
-    await request.reply(help_text)
+    # /timestamps is only listed for editors: the menu hides it from everyone
+    # else, and the help must not undo that.
+    await request.reply(_HELP_INTRO + help_lines(editor=request.is_editor))
 
 
 # ---------------------------------------------------------------------------
@@ -620,7 +604,7 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         except (VideoUnavailableError, DownloadError) as exc:
             logger.info("Refresh metadata fetch failed for %s", video_id, exc_info=True)
             await progress.set_step(Step.PROCESSING, StepStatus.ERROR)
-            await _edit_error(context.bot, progress, f"❌ {_user_facing_error(exc)}")
+            await _edit_error(progress, f"❌ {_user_facing_error(exc)}")
             return
 
         chapters_of = request.deps.chapters
@@ -998,7 +982,6 @@ async def _process_url_inner(
         logger.exception("File too large for user download")
         await progress.set_step(Step.UPLOADING, StepStatus.ERROR, "File too large")
         await _edit_error(
-            context.bot,
             progress,
             f"❌ {_user_facing_error(exc)}",
         )
@@ -1007,7 +990,6 @@ async def _process_url_inner(
         logger.exception("Download error")
         await progress.set_step(Step.DOWNLOADING, StepStatus.ERROR)
         await _edit_error(
-            context.bot,
             progress,
             f"❌ {_user_facing_error(exc)}",
         )
@@ -1099,7 +1081,7 @@ async def _cache_and_upload_one(
     return sent is not None
 
 
-async def _edit_error(bot: Bot, progress: ProgressManager, text: str) -> None:
+async def _edit_error(progress: ProgressManager, text: str) -> None:
     """Force-update the progress message with an error summary."""
     try:
         await progress.edit_text(text)

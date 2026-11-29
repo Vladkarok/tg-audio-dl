@@ -21,6 +21,7 @@ from telegram.ext import (
 )
 
 from src.bot.captions import CHAPTER_PAGE_CALLBACK_PATTERN
+from src.bot.commands import menu
 from src.bot.filters import MediaURLFilter
 from src.bot.handlers import (
     handle_chapter_page_callback,
@@ -182,25 +183,6 @@ def setup_logging(log_level: str) -> None:
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 
-# Slash-command menu published to Telegram at startup. Descriptions show up in
-# the client's "/" list, so they are written for someone who has never read the
-# help text.
-_PUBLIC_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("start", "What this bot does"),
-    ("help", "Supported links and commands"),
-    ("refresh", "Re-check chapters for a track and resend it"),
-    ("redownload", "Drop the cached copy and download again"),
-    ("chapters", "Browse a cached track's chapters"),
-)
-
-# Only advertised to users who can actually use it — /timestamps refuses
-# everyone outside TIMESTAMP_EDITOR_IDS, and offering a command that always
-# says no is worse than not listing it.
-_EDITOR_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("timestamps", "Set chapter timestamps by hand"),
-)
-
-
 class _RequestTimeouts(TypedDict):
     """Per-call timeout overrides, keyed as Bot methods name their kwargs.
 
@@ -248,7 +230,8 @@ async def _register_commands(
       would mean remembering who used to be an editor.
     """
     log = logging.getLogger(__name__)
-    public = [BotCommand(name, description) for name, description in _PUBLIC_COMMANDS]
+    # Descriptions show up in the client's "/" list: see src/bot/commands.py.
+    public = [BotCommand(name, text) for name, text in menu(editor=False)]
 
     try:
         await application.bot.set_my_commands(public, **_COMMAND_TIMEOUTS)
@@ -256,9 +239,7 @@ async def _register_commands(
         log.warning("Could not publish the command menu: %s", exc)
         return
 
-    editor = public + [
-        BotCommand(name, description) for name, description in _EDITOR_COMMANDS
-    ]
+    editor = [BotCommand(name, text) for name, text in menu(editor=True)]
     for user_id in settings.TIMESTAMP_EDITOR_IDS:
         try:
             # In a private chat the chat id is the user id.
