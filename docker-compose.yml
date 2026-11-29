@@ -46,8 +46,11 @@ services:
     env_file: .env
     environment:
       TELEGRAM_LOCAL_SERVER_URL: http://telegram-bot-api:8081
+    # Lets PROXY_URL name a proxy outside the compose network as
+    # host.docker.internal. Defaults to the Docker host itself; set
+    # HOST_DOCKER_INTERNAL in .env when the proxy runs on another machine.
     extra_hosts:
-      - "host.docker.internal:10.0.0.65"
+      - "host.docker.internal:${HOST_DOCKER_INTERNAL:-host-gateway}"
     volumes:
       - ./cache:/app/cache:rw
     networks:
@@ -68,8 +71,10 @@ services:
       # just for being "unhealthy". Still far better than the old PID-only
       # check, which reported "healthy" while the bot was actually dead.
       # Deadline mirrors the watchdog (interval*max_failures + probe_timeout),
-      # read from the same HEARTBEAT_* env so it tracks config; the defaults
-      # below match src/config.py.
+      # read from the same HEARTBEAT_* env so it tracks config. Like the
+      # watchdog it reads the file's mtime, never its contents. The defaults
+      # below and the path must match src/config.py and src/main.py;
+      # tests/test_compose.py fails if they drift.
       test:
         - CMD-SHELL
         - >-
@@ -78,7 +83,7 @@ services:
           f=float(os.getenv('HEARTBEAT_MAX_FAILURES','3'));
           t=float(os.getenv('HEARTBEAT_PROBE_TIMEOUT_SECONDS','20'));
           p=pathlib.Path('/tmp/bot_heartbeat');
-          sys.exit(0 if p.is_file() and time.time()-float(p.read_text())<i*f+t else 1)"
+          sys.exit(0 if p.is_file() and time.time()-p.stat().st_mtime<i*f+t else 1)"
       interval: 30s
       timeout: 5s
       retries: 3

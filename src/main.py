@@ -35,8 +35,9 @@ from src.config import Settings, get_settings
 from src.downloader.client import AudioDownloader
 
 # Heartbeat file the Docker healthcheck reads. Lives on the container's /tmp
-# tmpfs (writable under the read-only rootfs); must stay in sync with the path
-# in the bot service healthcheck in docker-compose.yml.
+# tmpfs (writable under the read-only rootfs). Its mtime is the signal, here and
+# in the bot service healthcheck in docker-compose.yml, which names the same
+# path (tests/test_compose.py holds the two together).
 HEARTBEAT_PATH = Path("/tmp/bot_heartbeat")  # noqa: S108 — container tmpfs, by design
 
 
@@ -49,6 +50,10 @@ async def _error_handler(_update: object, context: CallbackContext) -> None:  # 
 
 def _record_heartbeat() -> bool:
     """Refresh the heartbeat file. Returns False when the write failed.
+
+    The mtime is what counts. The timestamp written into the file is only for
+    a person reading it; nothing parses it, so a truncated write cannot make
+    a live bot look dead.
 
     A failure here must not escape: it would kill the refresher task, the
     heartbeat would go stale, and the watchdog would restart the process every
@@ -193,8 +198,8 @@ _EDITOR_COMMANDS: tuple[tuple[str, str], ...] = (
 )
 
 # The menu is a nicety and must never hold up polling. Without these, the calls
-# inherit the 300s read/write defaults and an unhealthy endpoint keeps the bot
-# offline for minutes at startup.
+# inherit TELEGRAM_READ/WRITE_TIMEOUT_SECONDS (300s by default) and an unhealthy
+# endpoint keeps the bot offline for minutes at startup.
 _COMMAND_TIMEOUTS = {"read_timeout": 10, "write_timeout": 10, "connect_timeout": 10}
 
 
@@ -341,9 +346,9 @@ def build_application(settings: Settings) -> Application[Any, Any, Any, Any, Any
     builder = (
         ApplicationBuilder()
         .token(settings.TELEGRAM_BOT_TOKEN)
-        .read_timeout(300)
-        .write_timeout(300)
-        .connect_timeout(30)
+        .read_timeout(settings.TELEGRAM_READ_TIMEOUT_SECONDS)
+        .write_timeout(settings.TELEGRAM_WRITE_TIMEOUT_SECONDS)
+        .connect_timeout(settings.TELEGRAM_CONNECT_TIMEOUT_SECONDS)
         # Fail fast when no pooled connection is free instead of blocking
         # forever; the in-flight edit guard keeps the pool from filling up.
         .pool_timeout(settings.POOL_TIMEOUT_SECONDS)

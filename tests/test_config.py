@@ -587,6 +587,10 @@ class TestHeartbeatAndPoolConfig:
 
         s = Settings()
         assert s.POOL_TIMEOUT_SECONDS == 20.0
+        # The literals build_application used before they became settings.
+        assert s.TELEGRAM_READ_TIMEOUT_SECONDS == 300.0
+        assert s.TELEGRAM_WRITE_TIMEOUT_SECONDS == 300.0
+        assert s.TELEGRAM_CONNECT_TIMEOUT_SECONDS == 30.0
         assert s.HEARTBEAT_INTERVAL_SECONDS == 30
         assert s.HEARTBEAT_PROBE_TIMEOUT_SECONDS == 20
         assert s.HEARTBEAT_MAX_FAILURES == 3
@@ -596,6 +600,21 @@ class TestHeartbeatAndPoolConfig:
         from src.config import Settings
 
         with pytest.raises((ValidationError, ValueError)):
+            Settings()
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "TELEGRAM_READ_TIMEOUT_SECONDS",
+            "TELEGRAM_WRITE_TIMEOUT_SECONDS",
+            "TELEGRAM_CONNECT_TIMEOUT_SECONDS",
+        ],
+    )
+    def test_telegram_timeouts_must_be_positive(self, monkeypatch, name):
+        monkeypatch.setenv(name, "0")
+        from src.config import Settings
+
+        with pytest.raises(ValidationError, match=name):
             Settings()
 
     def test_heartbeat_interval_too_low_rejected(self, monkeypatch):

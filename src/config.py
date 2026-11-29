@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import field_validator, model_validator
+from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # The user-id list settings are comma-separated ("1,2"), not JSON. NoDecode
@@ -59,6 +59,12 @@ class Settings(BaseSettings):
     # False to fall back to the legacy multi-message chapter index.
     CHAPTER_PAGES_ENABLED: bool = True
 
+    # Telegram Bot API HTTP timeouts: the defaults for every call the bot
+    # makes, next to the pool timeout below so all four live in one place.
+    # Sending audio overrides read/write with its own, in bot/delivery.py.
+    TELEGRAM_READ_TIMEOUT_SECONDS: float = 300.0
+    TELEGRAM_WRITE_TIMEOUT_SECONDS: float = 300.0
+    TELEGRAM_CONNECT_TIMEOUT_SECONDS: float = 30.0
     # Telegram HTTPX connection pool: how long a request waits for a free
     # connection before failing instead of blocking forever.
     POOL_TIMEOUT_SECONDS: float = 20.0
@@ -191,11 +197,16 @@ class Settings(BaseSettings):
             raise ValueError("TMP_CLEANUP_INTERVAL_SECONDS must be at least 60")
         return v
 
-    @field_validator("POOL_TIMEOUT_SECONDS")
+    @field_validator(
+        "TELEGRAM_READ_TIMEOUT_SECONDS",
+        "TELEGRAM_WRITE_TIMEOUT_SECONDS",
+        "TELEGRAM_CONNECT_TIMEOUT_SECONDS",
+        "POOL_TIMEOUT_SECONDS",
+    )
     @classmethod
-    def validate_pool_timeout(cls, v: float) -> float:
+    def validate_http_timeout(cls, v: float, info: ValidationInfo) -> float:
         if v <= 0:
-            raise ValueError("POOL_TIMEOUT_SECONDS must be positive")
+            raise ValueError(f"{info.field_name} must be positive")
         return v
 
     @field_validator("HEARTBEAT_INTERVAL_SECONDS")

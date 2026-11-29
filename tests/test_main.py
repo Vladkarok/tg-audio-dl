@@ -332,6 +332,34 @@ def test_build_application_sets_pool_timeout():
     mock_chain.pool_timeout.assert_called_once_with(12.5)
 
 
+def test_build_application_takes_its_http_timeouts_from_settings():
+    settings = make_settings(
+        TELEGRAM_READ_TIMEOUT_SECONDS=11.0,
+        TELEGRAM_WRITE_TIMEOUT_SECONDS=12.0,
+        TELEGRAM_CONNECT_TIMEOUT_SECONDS=13.0,
+    )
+
+    with patch("src.main.ApplicationBuilder") as mock_builder_cls:
+        mock_chain = MagicMock()
+        mock_builder_cls.return_value = mock_chain
+        for attr in (
+            "token",
+            "read_timeout",
+            "write_timeout",
+            "connect_timeout",
+            "pool_timeout",
+            "post_init",
+        ):
+            getattr(mock_chain, attr).return_value = mock_chain
+        mock_chain.build.return_value.bot_data = {}
+
+        build_application(settings)
+
+    mock_chain.read_timeout.assert_called_once_with(11.0)
+    mock_chain.write_timeout.assert_called_once_with(12.0)
+    mock_chain.connect_timeout.assert_called_once_with(13.0)
+
+
 async def test_error_handler_logs_the_error(caplog):
     """_error_handler logs context.error instead of swallowing it."""
     context = MagicMock()
