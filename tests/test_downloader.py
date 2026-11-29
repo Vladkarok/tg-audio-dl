@@ -17,9 +17,11 @@ from src.downloader.client import (
     DownloadProgress,
     DownloadResult,
     FileTooLargeError,
+    GeoBlockedError,
     VideoUnavailableError,
     _js_runtimes,
 )
+from src.downloader.failures import FailureKind
 from src.downloader.url_parser import ParsedURL, Platform, URLType
 
 # ---------------------------------------------------------------------------
@@ -1554,7 +1556,6 @@ class TestDownloadIsolation:
                         url=_make_parsed_single().canonical_url,
                         yt_id=VIDEO_ID,
                         cache_id=None,
-                        noplaylist=True,
                         progress_callback=None,
                         loop=loop,
                     )
@@ -2208,3 +2209,149 @@ class TestPlaylistRetryBudget:
         assert len(attempts) == expected
         # Without the budget every track would have retried.
         assert len(attempts) < len(entries) * _DOWNLOAD_ATTEMPTS
+
+
+# ---------------------------------------------------------------------------
+# One classifier and one options builder behind every yt-dlp call
+# ---------------------------------------------------------------------------
+
+
+def _raising_ydl_cls(message: str, constructed: list[dict] | None = None):
+    """A YoutubeDL stand-in whose extract_info always fails with *message*."""
+    import yt_dlp
+
+    def fake_ydl_cls(opts):
+        if constructed is not None:
+            constructed.append(opts)
+        mock_ydl = MagicMock()
+        mock_ydl.__enter__ = MagicMock(return_value=mock_ydl)
+        mock_ydl.__exit__ = MagicMock(return_value=False)
+        mock_ydl.extract_info.side_effect = yt_dlp.utils.DownloadError(message)
+        return mock_ydl
+
+    return fake_ydl_cls
+
+
+_GEO_MESSAGE = "The uploader has not made this video available in your country"
+
+
+class TestGeoBlockIsItsOwnKind:
+    """Geo-blocks get their own error, so a fallback can act on them alone."""
+
+    async def test_download_raises_geo_blocked_without_retrying(
+        self, tmp_path: Path
+    ) -> None:
+        downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+        constructed: list[dict] = []
+        with (
+            patch(
+                "src.downloader.client.yt_dlp.YoutubeDL",
+                side_effect=_raising_ydl_cls(_GEO_MESSAGE, constructed),
+            ),
+            pytest.raises(GeoBlockedError) as excinfo,
+        ):
+            await downloader.download(_make_parsed_single())
+        assert excinfo.value.kind is FailureKind.GEO_BLOCKED
+        assert len(constructed) == 1  # one attempt: a retry cannot change regions
+
+    async def test_metadata_fetch_raises_geo_blocked(self, tmp_path: Path) -> None:
+        downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+        with (
+            patch(
+                "src.downloader.client.yt_dlp.YoutubeDL",
+                side_effect=_raising_ydl_cls(_GEO_MESSAGE),
+            ),
+            pytest.raises(GeoBlockedError),
+        ):
+            await downloader.fetch_metadata(_make_parsed_single())
+
+    async def test_playlist_probe_classifies_its_failure(self, tmp_path: Path) -> None:
+        # The flat probe used to skip classification entirely.
+        downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+        with (
+            patch(
+                "src.downloader.client.yt_dlp.YoutubeDL",
+                side_effect=_raising_ydl_cls(_GEO_MESSAGE),
+            ),
+            pytest.raises(GeoBlockedError),
+        ):
+            await downloader.download(_make_parsed_playlist())
+
+    async def test_transient_failure_is_marked_transient(self, tmp_path: Path) -> None:
+        downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+        with (
+            patch(
+                "src.downloader.client.yt_dlp.YoutubeDL",
+                side_effect=_raising_ydl_cls("HTTP Error 503: Service Unavailable"),
+            ),
+            pytest.raises(DownloadError) as excinfo,
+        ):
+            await downloader.download(_make_parsed_single())
+        assert excinfo.value.kind is FailureKind.TRANSIENT
+
+
+class TestEveryCallGetsTheSharedOptions:
+    """Proxy, cookies, socket timeout and JS runtime reach every yt-dlp call."""
+
+    PROXY = "http://proxy.test:8080"
+
+    def _downloader(self, tmp_path: Path) -> AudioDownloader:
+        cookies = tmp_path / "cookies.txt"
+        cookies.write_text("# Netscape HTTP Cookie File\n")
+        return AudioDownloader(
+            tmp_path,
+            max_file_size_bytes=10**9,
+            proxy_url=self.PROXY,
+            cookies_file=str(cookies),
+            download_timeout=123,
+        )
+
+    def _assert_shared(self, opts: dict, tmp_path: Path) -> None:
+        assert opts["proxy"] == self.PROXY
+        assert opts["cookiefile"] == str(tmp_path / "cookies.txt")
+        assert opts["socket_timeout"] == 123
+        assert opts["js_runtimes"] == _js_runtimes()
+
+    async def test_single_download(self, tmp_path: Path) -> None:
+        _create_fake_m4a(tmp_path, VIDEO_ID)
+        captured: list[dict] = []
+
+        def fake_ydl_cls(opts):
+            captured.append(opts)
+            return _make_ydl_mock(FAKE_SINGLE_INFO)
+
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=fake_ydl_cls):
+            await self._downloader(tmp_path).download(_make_parsed_single())
+        assert len(captured) == 1
+        self._assert_shared(captured[0], tmp_path)
+
+    async def test_metadata_fetch(self, tmp_path: Path) -> None:
+        captured: list[dict] = []
+
+        def fake_ydl_cls(opts):
+            captured.append(opts)
+            return _make_ydl_mock(FAKE_SINGLE_INFO)
+
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=fake_ydl_cls):
+            await self._downloader(tmp_path).fetch_metadata(_make_parsed_single())
+        self._assert_shared(captured[0], tmp_path)
+
+    async def test_playlist_probe_and_its_tracks(self, tmp_path: Path) -> None:
+        for entry in FAKE_PLAYLIST_ENTRIES:
+            _create_fake_m4a(tmp_path, entry["id"])
+        captured: list[dict] = []
+
+        def fake_ydl_cls(opts):
+            captured.append(opts)
+            if opts.get("extract_flat"):
+                return _make_ydl_mock(FAKE_FLAT_PLAYLIST_INFO)
+            idx = sum(1 for o in captured if not o.get("extract_flat")) - 1
+            return _make_ydl_mock(FAKE_PLAYLIST_ENTRIES[idx])
+
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=fake_ydl_cls):
+            await self._downloader(tmp_path).download(
+                _make_parsed_playlist(), max_tracks=10
+            )
+        assert len(captured) == 1 + len(FAKE_PLAYLIST_ENTRIES)
+        for opts in captured:
+            self._assert_shared(opts, tmp_path)

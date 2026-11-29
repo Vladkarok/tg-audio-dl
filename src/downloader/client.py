@@ -34,12 +34,19 @@ import shutil
 import uuid
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse as _urlparse
 
 import yt_dlp
 
+from src.downloader.failures import DownloadError as DownloadError
+from src.downloader.failures import FailureKind as FailureKind
+from src.downloader.failures import FileTooLargeError as FileTooLargeError
+from src.downloader.failures import GeoBlockedError as GeoBlockedError
+from src.downloader.failures import VideoUnavailableError as VideoUnavailableError
+from src.downloader.failures import failure_from
 from src.downloader.url_parser import (
     ParsedURL,
     Platform,
@@ -128,30 +135,6 @@ class DownloadProgress:
 
 
 # ---------------------------------------------------------------------------
-# Error hierarchy
-# ---------------------------------------------------------------------------
-
-
-class DownloadError(Exception):
-    """Base download error."""
-
-
-class VideoUnavailableError(DownloadError):
-    """Video is private, deleted, or geo-blocked."""
-
-
-class FileTooLargeError(DownloadError):
-    """Downloaded file exceeds max_file_size_bytes."""
-
-    def __init__(self, file_size_bytes: int, max_bytes: int) -> None:
-        self.file_size_bytes = file_size_bytes
-        self.max_bytes = max_bytes
-        super().__init__(
-            f"File size {file_size_bytes} bytes exceeds limit of {max_bytes} bytes"
-        )
-
-
-# ---------------------------------------------------------------------------
 # Type alias
 # ---------------------------------------------------------------------------
 
@@ -171,67 +154,6 @@ async def _run_blocking[**P, T](
     return await asyncio.to_thread(func, *args, **kwargs)
 
 
-# Phrase markers that yt-dlp emits when a video is genuinely unavailable
-# (as opposed to transient proxy/network/rate-limit failures). Matching is
-# case-insensitive and substring-based — yt-dlp's wording drifts across
-# versions, so we look for stable keywords rather than exact messages.
-_UNAVAILABLE_MARKERS = (
-    "video unavailable",
-    "private video",
-    "this video is private",
-    "has been removed",
-    "removed by the uploader",
-    "age-restricted",
-    "age restricted",
-    "sign in to confirm your age",
-    "not available in your country",
-    "not available in your region",
-    "has not made this video available",  # yt-dlp YouTube geo-block phrasing
-    "geo-restricted",
-    "geo restricted",
-    "no longer available",
-    "account has been terminated",
-    "copyright grounds",
-    "copyright claim",
-    "this video is not available",
-)
-
-
-def _is_unavailable_error(message: str) -> bool:
-    """Return True when the yt-dlp error message clearly indicates the
-    video is unavailable (private, removed, geo-blocked, age-gated, etc.)
-    rather than a transient extractor/network failure.
-    """
-    lower = message.lower()
-    return any(marker in lower for marker in _UNAVAILABLE_MARKERS)
-
-
-# Markers for failures a fresh extraction is likely to clear. YouTube signs
-# each media URL for the requesting session, and an expired or rejected
-# signature surfaces as "HTTP Error 403: Forbidden" at connection setup —
-# yt-dlp treats that as fatal and never re-extracts. Retrying the whole
-# extract_info gets a newly signed URL. Server-side 5xx, rate limits, and
-# dropped connections are transient in the same way. Errors NOT listed here
-# (unsupported URL, no extractor) are deterministic; retrying only delays the
-# user's error message.
-_TRANSIENT_MARKERS = (
-    "403",
-    "429",
-    "500",
-    "502",
-    "503",
-    "too many requests",
-    "unable to download video data",
-    "connection reset",
-    "connection aborted",
-    "connection timed out",
-    "read timed out",
-    "temporary failure",
-    "incomplete read",
-    "remote end closed",
-)
-
-
 def _js_runtimes() -> dict[str, dict[str, str]]:
     """yt-dlp ``js_runtimes`` option for YouTube's signature/n challenges.
 
@@ -241,6 +163,76 @@ def _js_runtimes() -> dict[str, dict[str, str]]:
     scripts/smoke_test.py checks the same runtimes after each deploy.
     """
     return {"deno": {}}
+
+
+class _Purpose(Enum):
+    """What a yt-dlp call is for. Decides the purpose-specific options."""
+
+    DOWNLOAD = "download"  # fetch audio, thumbnail and tags into output_dir
+    METADATA = "metadata"  # info_dict only, for /refresh and /timestamps
+    PLAYLIST_PROBE = "playlist_probe"  # flat entry list, no per-track extraction
+
+
+def _ydl_options(
+    purpose: _Purpose,
+    *,
+    proxy_url: str | None,
+    cookies_file: str | None,
+    socket_timeout: int,
+    output_dir: Path | None = None,
+    progress_hook: Callable[[dict[str, Any]], None] | None = None,
+    playlistend: int | None = None,
+) -> dict[str, Any]:
+    """Build the options dict for one yt-dlp call.
+
+    The options every call needs are set here once, so a call cannot forget
+    one: ``socket_timeout`` is the backstop that lets a timed-out worker thread
+    unblock, and ``js_runtimes`` answers YouTube's signature challenge, which
+    even metadata-only calls can hit. *proxy_url* is the network route for this
+    one call, passed in rather than read from the downloader, so an attempt can
+    choose its route.
+
+    A fresh dict per call: YoutubeDL edits the one it is given.
+    """
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": socket_timeout,
+        "js_runtimes": _js_runtimes(),
+    }
+    if proxy_url is not None:
+        opts["proxy"] = proxy_url
+    if cookies_file is not None:
+        opts["cookiefile"] = cookies_file
+
+    if purpose is _Purpose.DOWNLOAD:
+        if output_dir is None:
+            raise ValueError("a download needs an output_dir")
+        opts.update(
+            {
+                "format": "bestaudio[ext=m4a]/bestaudio",
+                "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
+                "writethumbnail": True,
+                "embedchapters": True,
+                "postprocessors": [
+                    # 1. Convert WebP thumbnail to JPG (must precede embed)
+                    {"key": "FFmpegThumbnailsConvertor", "format": "jpg"},
+                    # 2. Write metadata tags first (ffmpeg -vn strips cover art)
+                    {"key": "FFmpegMetadata"},
+                    # 3. Embed thumbnail LAST via mutagen (survives ffmpeg)
+                    {"key": "EmbedThumbnail"},
+                ],
+                "noplaylist": True,
+                "progress_hooks": [progress_hook] if progress_hook is not None else [],
+            }
+        )
+    elif purpose is _Purpose.METADATA:
+        opts.update({"skip_download": True, "noplaylist": True})
+    else:  # _Purpose.PLAYLIST_PROBE
+        opts.update({"extract_flat": "in_playlist", "noplaylist": False})
+        if playlistend is not None:
+            opts["playlistend"] = playlistend
+    return opts
 
 
 # Total attempts per download, and the wait before each retry.
@@ -261,14 +253,6 @@ _RETRY_DELAYS_SECONDS = (5.0, 30.0)
 # the block is on us, not on that video — so once this many tracks have burned
 # their full budget, the rest of the playlist fails fast.
 _PLAYLIST_RETRY_GIVEUP = 2
-
-
-def _is_transient_error(exc: DownloadError) -> bool:
-    """Return True when *exc* is worth retrying with a fresh extraction."""
-    if isinstance(exc, (VideoUnavailableError, FileTooLargeError)):
-        return False
-    lower = str(exc).lower()
-    return any(marker in lower for marker in _TRANSIENT_MARKERS)
 
 
 def _parse_chapters(info: dict[str, Any]) -> tuple[Chapter, ...] | None:
@@ -387,21 +371,12 @@ class AudioDownloader:
 
         Raises :class:`DownloadError` (or subclass) on failure.
         """
-        opts: dict[str, Any] = {
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "noplaylist": True,
-            "socket_timeout": self._download_timeout,
-            # Same JS runtime as the download path — YouTube's JS
-            # signature challenge is required even for metadata-only
-            # extract_info calls on many videos.
-            "js_runtimes": _js_runtimes(),
-        }
-        if self._proxy_url is not None:
-            opts["proxy"] = self._proxy_url
-        if self._cookies_file is not None:
-            opts["cookiefile"] = self._cookies_file
+        opts = _ydl_options(
+            _Purpose.METADATA,
+            proxy_url=self._proxy_url,
+            cookies_file=self._cookies_file,
+            socket_timeout=self._download_timeout,
+        )
 
         media_key = parsed_url.video_id or parsed_url.canonical_url
         if media_key in self._inflight:
@@ -416,7 +391,11 @@ class AudioDownloader:
                 try:
                     info = await asyncio.wait_for(
                         _run_blocking(
-                            self._run_ydl_metadata, opts, parsed_url.canonical_url
+                            self._run_ydl,
+                            opts,
+                            parsed_url.canonical_url,
+                            download=False,
+                            context="Failed to fetch metadata",
                         ),
                         timeout=self._download_timeout,
                     )
@@ -450,38 +429,6 @@ class AudioDownloader:
             chapters=_parse_chapters(info),
             duration_seconds=duration,
         )
-
-    def _run_ydl_metadata(self, ydl_opts: dict[str, Any], url: str) -> dict[str, Any]:
-        """Call yt-dlp synchronously with download=False; translate errors.
-
-        Error classification: yt-dlp reports both genuine unavailability
-        ("private video", "removed", "age-restricted", "geo-blocked") and
-        transient failures (proxy/network/rate-limit) through the same
-        exception types. We heuristically separate them via message
-        markers so the user gets an accurate message:
-
-        - Matching an unavailability marker → :class:`VideoUnavailableError`
-        - Everything else                     → :class:`DownloadError`
-        """
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info: dict[str, Any] = ydl.extract_info(url, download=False)
-            return info
-        except (
-            yt_dlp.utils.DownloadError,
-            yt_dlp.utils.ExtractorError,
-            yt_dlp.utils.UnsupportedError,
-        ) as exc:
-            message = self._sanitize_error(str(exc))
-            if _is_unavailable_error(str(exc)):
-                raise VideoUnavailableError(message) from exc
-            raise DownloadError(f"Failed to fetch metadata: {message}") from exc
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            raise DownloadError(
-                self._sanitize_error(f"Unexpected metadata error: {exc}")
-            ) from exc
 
     async def _download_inner(
         self,
@@ -522,7 +469,6 @@ class AudioDownloader:
             url=parsed_url.canonical_url,
             yt_id=yt_id,
             cache_id=cache_id,
-            noplaylist=True,
             progress_callback=progress_callback,
             loop=loop,
         )
@@ -563,7 +509,6 @@ class AudioDownloader:
         url: str,
         yt_id: str | None,
         cache_id: str | None,
-        noplaylist: bool,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
         max_attempts: int = _DOWNLOAD_ATTEMPTS,
@@ -581,7 +526,6 @@ class AudioDownloader:
         info, dl_dir = await self._extract_with_retry(
             url=url,
             yt_id=yt_id,
-            noplaylist=noplaylist,
             progress_callback=progress_callback,
             loop=loop,
             max_attempts=max_attempts,
@@ -599,7 +543,6 @@ class AudioDownloader:
         self,
         url: str,
         yt_id: str | None,
-        noplaylist: bool,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
         max_attempts: int = _DOWNLOAD_ATTEMPTS,
@@ -622,11 +565,13 @@ class AudioDownloader:
             dl_dir = self._download_dir / f".dl-{uuid.uuid4().hex}"
             dl_dir.mkdir(parents=True, exist_ok=True)
 
-            ydl_opts = self._build_opts(
-                noplaylist=noplaylist,
-                progress_callback=progress_callback,
-                loop=loop,
+            ydl_opts = _ydl_options(
+                _Purpose.DOWNLOAD,
+                proxy_url=self._proxy_url,
+                cookies_file=self._cookies_file,
+                socket_timeout=self._download_timeout,
                 output_dir=dl_dir,
+                progress_hook=self._make_sync_progress_hook(progress_callback, loop),
             )
 
             try:
@@ -649,7 +594,7 @@ class AudioDownloader:
                 # regardless of how the failure was classified.
                 self._cleanup_partials(yt_id)
                 self._cleanup_download_dir(dl_dir)
-                if attempt == max_attempts or not _is_transient_error(exc):
+                if attempt == max_attempts or exc.kind is not FailureKind.TRANSIENT:
                     raise
                 delay = _RETRY_DELAYS_SECONDS[attempt - 1]
                 logger.warning(
@@ -680,21 +625,23 @@ class AudioDownloader:
         list of (track_ref, title) pairs capped at max_tracks, where track_ref
         is a bare YouTube video ID or a full track URL (SoundCloud).
         """
-        opts: dict[str, Any] = {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": "in_playlist",
-            "noplaylist": False,
-            "playlistend": max_tracks,
-        }
-        if self._proxy_url is not None:
-            opts["proxy"] = self._proxy_url
-        if self._cookies_file is not None:
-            opts["cookiefile"] = self._cookies_file
+        opts = _ydl_options(
+            _Purpose.PLAYLIST_PROBE,
+            proxy_url=self._proxy_url,
+            cookies_file=self._cookies_file,
+            socket_timeout=self._download_timeout,
+            playlistend=max_tracks,
+        )
 
         try:
             info = await asyncio.wait_for(
-                _run_blocking(self._run_ydl_flat, opts, url),
+                _run_blocking(
+                    self._run_ydl,
+                    opts,
+                    url,
+                    download=False,
+                    context="Failed to fetch playlist metadata",
+                ),
                 timeout=self._download_timeout,
             )
         except TimeoutError as exc:
@@ -778,7 +725,6 @@ class AudioDownloader:
                     url=track_url,
                     yt_id=yt_id,
                     cache_id=cache_id,
-                    noplaylist=True,
                     progress_callback=progress_callback,
                     loop=loop,
                     max_attempts=attempts,
@@ -818,56 +764,37 @@ class AudioDownloader:
     # yt-dlp orchestration (synchronous — runs inside to_thread)
     # ------------------------------------------------------------------
 
-    def _run_ydl(self, ydl_opts: dict[str, Any], url: str) -> dict[str, Any]:
-        """Call yt-dlp synchronously; translate errors to our hierarchy.
+    def _run_ydl(
+        self,
+        ydl_opts: dict[str, Any],
+        url: str,
+        *,
+        download: bool = True,
+        context: str = "Download failed",
+    ) -> dict[str, Any]:
+        """Call yt-dlp synchronously and translate any failure into our errors.
 
-        Same marker-based classification as :meth:`_run_ydl_metadata`:
-        genuine unavailability (private/removed/geo-blocked/age-gated)
-        becomes :class:`VideoUnavailableError`; transient failures
-        (proxy/network/rate-limit) stay generic :class:`DownloadError` so
-        the user is not told the video itself is gone.
+        Every yt-dlp call (download, metadata, playlist probe) goes through
+        here, so every failure is classified the same way: see
+        :mod:`src.downloader.failures`. The message is redacted before it is
+        classified or stored, so proxy credentials never reach a log line or
+        the classifier.
         """
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info: dict[str, Any] = ydl.extract_info(url, download=True)
+                info: dict[str, Any] = ydl.extract_info(url, download=download)
             return info
+        except asyncio.CancelledError:
+            raise
         except (
             yt_dlp.utils.DownloadError,
             yt_dlp.utils.ExtractorError,
             yt_dlp.utils.UnsupportedError,
         ) as exc:
-            message = self._sanitize_error(str(exc))
-            if _is_unavailable_error(str(exc)):
-                raise VideoUnavailableError(message) from exc
-            raise DownloadError(f"Download failed: {message}") from exc
-        except asyncio.CancelledError:
-            raise
+            raise failure_from(self._sanitize_error(str(exc)), context=context) from exc
         except Exception as exc:
-            raise DownloadError(
-                self._sanitize_error(f"Unexpected download error: {exc}")
-            ) from exc
-
-    def _run_ydl_flat(self, ydl_opts: dict[str, Any], url: str) -> dict[str, Any]:
-        """Call yt-dlp synchronously with extract_flat; no audio downloaded."""
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info: dict[str, Any] = ydl.extract_info(url, download=False)
-            return info
-        except (
-            yt_dlp.utils.DownloadError,
-            yt_dlp.utils.ExtractorError,
-            yt_dlp.utils.UnsupportedError,
-        ) as exc:
-            raise DownloadError(
-                self._sanitize_error(f"Failed to fetch playlist metadata: {exc}")
-            ) from exc
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            raise DownloadError(
-                self._sanitize_error(
-                    f"Unexpected error fetching playlist metadata: {exc}"
-                )
+            raise failure_from(
+                self._sanitize_error(f"unexpected error: {exc}"), context=context
             ) from exc
 
     # ------------------------------------------------------------------
@@ -992,47 +919,6 @@ class AudioDownloader:
     # ------------------------------------------------------------------
     # yt-dlp options builder
     # ------------------------------------------------------------------
-
-    def _build_opts(
-        self,
-        noplaylist: bool,
-        progress_callback: ProgressCallback | None,
-        loop: asyncio.AbstractEventLoop,
-        playlistend: int | None = None,
-        output_dir: Path | None = None,
-    ) -> dict[str, Any]:
-        out_dir = output_dir if output_dir is not None else self._download_dir
-        opts: dict[str, Any] = {
-            "format": "bestaudio[ext=m4a]/bestaudio",
-            "outtmpl": str(out_dir / "%(id)s.%(ext)s"),
-            "writethumbnail": True,
-            "embedchapters": True,
-            "postprocessors": [
-                # 1. Convert WebP thumbnail to JPG (must precede embed)
-                {"key": "FFmpegThumbnailsConvertor", "format": "jpg"},
-                # 2. Write metadata tags first (ffmpeg -vn strips cover art)
-                {"key": "FFmpegMetadata"},
-                # 3. Embed thumbnail LAST via mutagen (survives ffmpeg)
-                {"key": "EmbedThumbnail"},
-            ],
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": noplaylist,
-            "progress_hooks": [self._make_sync_progress_hook(progress_callback, loop)],
-            # Network-level timeout backstop — ensures the yt-dlp thread unblocks
-            # even if asyncio.wait_for fires first (the thread keeps running until
-            # a blocking network call returns; socket_timeout bounds that wait).
-            "socket_timeout": self._download_timeout,
-            # JS runtime for YouTube's signature/n challenges.
-            "js_runtimes": _js_runtimes(),
-        }
-        if self._proxy_url is not None:
-            opts["proxy"] = self._proxy_url
-        if self._cookies_file is not None:
-            opts["cookiefile"] = self._cookies_file
-        if playlistend is not None:
-            opts["playlistend"] = playlistend
-        return opts
 
     # ------------------------------------------------------------------
     # Progress hook bridge: sync (yt-dlp) → async (caller)
