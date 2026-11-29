@@ -1,6 +1,7 @@
 """Tests for src/cache/disk.py — Phase 3."""
 
 import asyncio
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -767,3 +768,52 @@ class TestUploadLinksAreInvisibleToTheCache:
 
         assert await cache.exists("LooksLikeAnId") is False
         assert await cache.get("LooksLikeAnId") is None
+
+
+class TestAnUploadLinkSurvivesTheSweep:
+    """A hardlink shares the original file's inode, and so its mtime.
+
+    A track cached a week ago therefore produces a link whose own mtime is a
+    week old. If the sweep judged by that, it would delete the link out from
+    under a long upload. What saves it is the fresh directory the link is
+    wrapped in, which _newest_mtime starts from. Putting the link directly in
+    .uploads/ would break long uploads silently, so pin the behaviour.
+    """
+
+    async def test_a_fresh_link_to_an_old_file_is_not_swept(self, tmp_path):
+        import os
+
+        from src.cache.disk import cleanup_stale_tmp
+
+        cached = tmp_path / "dQw4w9WgXcQ.m4a"
+        cached.write_bytes(b"audio")
+        week_ago = time.time() - 7 * 24 * 3600
+        os.utime(cached, (week_ago, week_ago))
+
+        uploads = tmp_path / ".uploads"
+        link_dir = uploads / "token"
+        link_dir.mkdir(parents=True)
+        link = link_dir / "Pretty Name.m4a"
+        link.hardlink_to(cached)
+        assert time.time() - link.stat().st_mtime > 3600  # the inode is old
+
+        removed = await cleanup_stale_tmp(uploads, max_age_seconds=3600)
+
+        assert removed == 0
+        assert link.exists(), "the sweep deleted a link an upload is using"
+
+    async def test_a_link_left_by_a_crash_is_swept(self, tmp_path):
+        import os
+
+        from src.cache.disk import cleanup_stale_tmp
+
+        uploads = tmp_path / ".uploads"
+        link_dir = uploads / "token"
+        link_dir.mkdir(parents=True)
+        (link_dir / "Pretty Name.m4a").write_bytes(b"audio")
+        old = time.time() - 7200
+        os.utime(link_dir / "Pretty Name.m4a", (old, old))
+        os.utime(link_dir, (old, old))
+
+        assert await cleanup_stale_tmp(uploads, max_age_seconds=3600) == 1
+        assert not link_dir.exists()

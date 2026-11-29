@@ -204,8 +204,7 @@ async def _named_for_download(path: Path, filename: str) -> AsyncIterator[Path]:
         link.hardlink_to(path)
     except OSError as exc:
         logger.warning("Could not name %s for download: %s", path.name, exc)
-        with contextlib.suppress(OSError):
-            shutil.rmtree(link_dir, ignore_errors=True)
+        shutil.rmtree(link_dir, ignore_errors=True)
         yield path
         return
 

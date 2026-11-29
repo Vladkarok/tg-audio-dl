@@ -142,9 +142,12 @@ only when `master` has nothing else unreleased.
 git tag v1.2.3 && git push origin v1.2.3
 ```
 
-Upgrading past the release that added the shared cache mount recreates the
-`telegram-bot-api` container once, so it picks the mount up. Nothing is lost:
-its own state lives in the `telegram-api-data` volume.
+`scripts/deploy.sh` copies `docker-compose.yml` to the server and runs
+`docker compose up -d` across all services before recreating the bot, so a
+changed mount or environment reaches the `telegram-bot-api` sidecar too.
+Upgrading past the release that added the shared cache mount therefore
+recreates that container once. Nothing is lost: its state lives in the
+`telegram-api-data` volume.
 
 The image is pushed to GHCR with two tags:
 - `ghcr.io/<owner>/youtube-download-bot:v1.2.3` — pinned version used for the deploy
