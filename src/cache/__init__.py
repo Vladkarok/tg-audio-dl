@@ -68,6 +68,10 @@ class CompositeCache(CacheBackend):
                         video_id,
                         exc,
                     )
+                    # Usually still the S3 temp copy, which can be sent. A put
+                    # that failed after moving it leaves nothing to send.
+                    if not path.exists():
+                        return None
                 else:
                     # Only next to audio that made it to disk: LRU walks audio
                     # files, so a sidecar with nothing beside it stays forever.

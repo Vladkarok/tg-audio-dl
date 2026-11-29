@@ -481,3 +481,23 @@ class TestCompositeRestoresChapters:
 
         assert await cache.get("AAAAAAAAAAA") is not None
         assert await cache.get_chapters("AAAAAAAAAAA") is None
+
+
+class TestCompositeBackfillNeverReturnsAMissingPath:
+    async def test_a_put_that_lost_the_file_returns_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """disk.put can fail after moving the S3 copy (another put's eviction
+        during a cross-device copy). get must not hand back the old path (#55)."""
+        s3_copy = tmp_path / "s3_copy.m4a"
+        s3_copy.write_bytes(b"audio")
+        disk = _make_mock_disk(get_return=None)
+
+        async def put_that_loses_the_file(video_id: str, path: Path) -> Path:
+            path.unlink()
+            raise FileNotFoundError("evicted while it was stored")
+
+        disk.put.side_effect = put_that_loses_the_file
+        cache = CompositeCache(disk=disk, s3=_make_mock_s3(get_return=s3_copy))
+
+        assert await cache.get("dQw4w9WgXcQ") is None
