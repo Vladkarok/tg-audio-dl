@@ -15,6 +15,11 @@ import pytest
 from src.cache.base import CacheBackend
 from src.cache.disk import DiskCache
 from src.cache.memory import InMemoryCache
+from src.utils.media_files import (
+    AUDIO_EXTENSIONS,
+    InvalidCacheKeyError,
+    UnsupportedAudioError,
+)
 
 VID = "dQw4w9WgXcQ"
 CHAPTERS = ((0, "Intro"), (90, "Verse"))
@@ -34,8 +39,8 @@ def cache(request: pytest.FixtureRequest, tmp_path: Path) -> CacheBackend:
     return factory(tmp_path)
 
 
-def _audio(tmp_path: Path, data: bytes = b"audio") -> Path:
-    src = tmp_path / "incoming" / f"{VID}.m4a"
+def _audio(tmp_path: Path, data: bytes = b"audio", ext: str = ".m4a") -> Path:
+    src = tmp_path / "incoming" / f"{VID}{ext}"
     src.parent.mkdir(parents=True, exist_ok=True)
     src.write_bytes(data)
     return src
@@ -102,7 +107,7 @@ async def test_evict_clears_audio_and_every_sidecar(
 
 
 async def test_rejects_an_invalid_video_id(cache: CacheBackend) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(InvalidCacheKeyError):
         await cache.exists("../etc/passwd")
 
 
@@ -114,3 +119,27 @@ async def test_a_failed_put_keeps_the_existing_entry(
         await cache.put(VID, tmp_path / "missing" / f"{VID}.m4a")
     got = await cache.get(VID)
     assert got is not None and got.read_bytes() == b"good"
+
+
+@pytest.mark.parametrize("ext", AUDIO_EXTENSIONS)
+async def test_finds_audio_in_every_container_it_stores(
+    cache: CacheBackend, tmp_path: Path, ext: str
+) -> None:
+    """When put and the lookups kept separate lists, a file in a container only
+    one side knew was stored and then never found again (#30)."""
+    await cache.put(VID, _audio(tmp_path, b"bytes", ext))
+    assert await cache.exists(VID) is True
+    got = await cache.get(VID)
+    assert got is not None and got.suffix == ext
+    assert await cache.total_size_bytes() == len(b"bytes")
+
+
+async def test_refuses_a_container_no_lookup_would_find(
+    cache: CacheBackend, tmp_path: Path
+) -> None:
+    """Storing it would succeed and every later lookup would miss it."""
+    src = _audio(tmp_path, ext=".wav")
+    with pytest.raises(UnsupportedAudioError):
+        await cache.put(VID, src)
+    assert await cache.exists(VID) is False
+    assert src.exists(), "the caller keeps the file, so it can still be sent"

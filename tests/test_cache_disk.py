@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from src.cache.disk import DiskCache
+from src.utils.media_files import InvalidCacheKeyError
 
 
 @pytest.fixture
@@ -184,7 +185,7 @@ class TestDiskCacheVideoIdValidation:
     async def test_put_rejects_invalid_video_id(
         self, disk_cache: DiskCache, source_file: Path, bad_id: str
     ) -> None:
-        with pytest.raises(ValueError, match="Invalid video_id"):
+        with pytest.raises(InvalidCacheKeyError):
             await disk_cache.put(bad_id, source_file)
 
     @pytest.mark.parametrize(
@@ -198,7 +199,7 @@ class TestDiskCacheVideoIdValidation:
     async def test_get_rejects_invalid_video_id(
         self, disk_cache: DiskCache, bad_id: str
     ) -> None:
-        with pytest.raises(ValueError, match="Invalid video_id"):
+        with pytest.raises(InvalidCacheKeyError):
             await disk_cache.get(bad_id)
 
     @pytest.mark.parametrize(
@@ -253,12 +254,12 @@ class TestDiskCacheFileId:
 
     async def test_get_file_id_rejects_invalid_video_id(self, tmp_path: Path) -> None:
         cache = DiskCache(tmp_path, max_size_bytes=10**9)
-        with pytest.raises(ValueError):
+        with pytest.raises(InvalidCacheKeyError):
             await cache.get_file_id("../evil")
 
     async def test_store_file_id_rejects_invalid_video_id(self, tmp_path: Path) -> None:
         cache = DiskCache(tmp_path, max_size_bytes=10**9)
-        with pytest.raises(ValueError):
+        with pytest.raises(InvalidCacheKeyError):
             await cache.store_file_id("../evil", "some_id")
 
     async def test_total_size_excludes_fid_files(self, tmp_path: Path) -> None:

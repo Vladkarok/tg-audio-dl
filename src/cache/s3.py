@@ -18,7 +18,8 @@ from pathlib import Path
 import boto3
 from botocore.exceptions import ClientError
 
-from src.cache.base import CacheBackend, validate_video_id
+from src.cache.base import CacheBackend
+from src.utils.media_files import AUDIO_EXTENSIONS, validate_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -29,9 +30,6 @@ _PROBE_KEY = f"{_S3_KEY_PREFIX}.probe-sentinel"
 # no body to carry a code); GET answers "NoSuchKey". Anything else is a real
 # failure: a permissions problem or an outage, never an absence.
 _NOT_FOUND_CODES = frozenset({"404", "NoSuchKey"})
-
-# Audio extensions to probe when the extension is unknown, in priority order
-_AUDIO_EXTENSIONS = (".m4a", ".opus", ".webm", ".mp3", ".ogg")
 
 
 def _s3_key(video_id: str, suffix: str = ".m4a") -> str:
@@ -68,7 +66,7 @@ class S3Cache(CacheBackend):
         Checks .m4a first (most common), then other formats. Returns the full
         S3 key or None if no object exists.
         """
-        for ext in _AUDIO_EXTENSIONS:
+        for ext in AUDIO_EXTENSIONS:
             key = _s3_key(video_id, ext)
             try:
                 self._client.head_object(Bucket=self._bucket, Key=key)
@@ -118,7 +116,7 @@ class S3Cache(CacheBackend):
 
     async def get(self, video_id: str) -> Path | None:
         """Download object from S3 to local_tmp_dir; return path or None."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
 
         def _download() -> Path | None:
             key = self._find_s3_key(video_id)
@@ -149,7 +147,7 @@ class S3Cache(CacheBackend):
 
     async def put(self, video_id: str, file_path: Path) -> Path:
         """Upload *file_path* to S3 preserving extension; return original path."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         key = _s3_key(video_id, file_path.suffix)
 
         def _upload() -> None:
@@ -178,7 +176,7 @@ class S3Cache(CacheBackend):
             return file_path
 
     async def exists(self, video_id: str) -> bool:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
 
         def _probe() -> bool:
             return self._find_s3_key(video_id) is not None
@@ -207,7 +205,7 @@ class S3Cache(CacheBackend):
         the strength of "S3 no longer has it" has to be able to tell a real
         absence from an outage. Only a delete that raised nothing counts.
         """
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
 
         def _delete() -> None:
             key = self._find_s3_key(video_id)

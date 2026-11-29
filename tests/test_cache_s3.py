@@ -12,6 +12,7 @@ import pytest
 from moto import mock_aws
 
 from src.cache.s3 import S3Cache
+from src.utils.media_files import AUDIO_EXTENSIONS, InvalidCacheKeyError
 
 BUCKET = "test-audio-bucket"
 REGION = "us-east-1"
@@ -81,6 +82,22 @@ class TestS3CachePutGetExistsEvict:
             assert result is not None
             assert result.exists()
             assert result.read_bytes() == source_file.read_bytes()
+
+    @pytest.mark.parametrize("ext", AUDIO_EXTENSIONS)
+    async def test_s3_finds_every_audio_extension(
+        self, local_tmp: Path, tmp_path: Path, ext: str
+    ) -> None:
+        """S3 can only HEAD names it can guess, so the shared list is all it tries."""
+        with mock_aws():
+            _make_bucket()
+            cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
+            src = tmp_path / f"upload{ext}"
+            src.write_bytes(b"audio")
+
+            await cache.put("dQw4w9WgXcQ", src)
+            result = await cache.get("dQw4w9WgXcQ")
+
+            assert result is not None and result.suffix == ext
 
     async def test_s3_get_returns_none_for_missing(self, local_tmp: Path) -> None:
         with mock_aws():
@@ -160,7 +177,7 @@ class TestS3CacheValidatesVideoId:
         with mock_aws():
             _make_bucket()
             cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
-            with pytest.raises(ValueError, match="Invalid video_id"):
+            with pytest.raises(InvalidCacheKeyError):
                 await cache.get("../evil")
 
     async def test_s3_rejects_invalid_video_id_put(
@@ -169,21 +186,21 @@ class TestS3CacheValidatesVideoId:
         with mock_aws():
             _make_bucket()
             cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
-            with pytest.raises(ValueError, match="Invalid video_id"):
+            with pytest.raises(InvalidCacheKeyError):
                 await cache.put("../evil", source_file)
 
     async def test_s3_rejects_invalid_video_id_exists(self, local_tmp: Path) -> None:
         with mock_aws():
             _make_bucket()
             cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
-            with pytest.raises(ValueError, match="Invalid video_id"):
+            with pytest.raises(InvalidCacheKeyError):
                 await cache.exists("has/slash")
 
     async def test_s3_rejects_invalid_video_id_evict(self, local_tmp: Path) -> None:
         with mock_aws():
             _make_bucket()
             cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
-            with pytest.raises(ValueError, match="Invalid video_id"):
+            with pytest.raises(InvalidCacheKeyError):
                 await cache.evict("a" * 65)
 
 

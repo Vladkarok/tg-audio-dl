@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.cache.base import CacheBackend, validate_video_id
+from src.cache.base import CacheBackend
+from src.utils.media_files import validate_audio_file, validate_cache_key
 
 Chapters = tuple[tuple[int, str], ...]
 
@@ -26,26 +27,27 @@ class InMemoryCache(CacheBackend):
         self._manual: dict[str, Chapters] = {}
 
     async def get(self, video_id: str) -> Path | None:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         path = self._audio.get(video_id)
         return path if path is not None and path.exists() else None
 
     async def put(self, video_id: str, file_path: Path) -> Path:
         """Record *file_path*. A missing file raises, like DiskCache's move."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
+        validate_audio_file(file_path)
         if not file_path.exists():
             raise FileNotFoundError(file_path)
         self._audio[video_id] = file_path
         return file_path
 
     async def exists(self, video_id: str) -> bool:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         path = self._audio.get(video_id)
         return path is not None and path.exists()
 
     async def evict(self, video_id: str) -> None:
         """Drop the audio and every sidecar, like DiskCache's clean reset."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         self._audio.pop(video_id, None)
         self._file_ids.pop(video_id, None)
         self._chapters.pop(video_id, None)
@@ -55,11 +57,11 @@ class InMemoryCache(CacheBackend):
         return sum(p.stat().st_size for p in self._audio.values() if p.exists())
 
     async def get_file_id(self, video_id: str) -> str | None:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         return self._file_ids.get(video_id)
 
     async def store_file_id(self, video_id: str, file_id: str) -> None:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         self._file_ids[video_id] = file_id
 
     async def find_by_file_id(self, file_id: str) -> str | None:
@@ -67,21 +69,21 @@ class InMemoryCache(CacheBackend):
         return matches[0] if len(matches) == 1 else None
 
     async def get_chapters(self, video_id: str) -> Chapters | None:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         return self._chapters.get(video_id)
 
     async def store_chapters(self, video_id: str, chapters: Chapters) -> None:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         self._chapters[video_id] = tuple(chapters)
 
     async def get_manual_chapters(self, video_id: str) -> Chapters | None:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         return self._manual.get(video_id)
 
     async def store_manual_chapters(self, video_id: str, chapters: Chapters) -> None:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         self._manual[video_id] = tuple(chapters)
 
     async def delete_manual_chapters(self, video_id: str) -> bool:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         return self._manual.pop(video_id, None) is not None

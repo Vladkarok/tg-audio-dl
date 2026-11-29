@@ -15,14 +15,18 @@ from pathlib import Path
 
 import aiofiles
 
-from src.cache.base import VIDEO_ID_RE, CacheBackend, validate_video_id
+from src.cache.base import CacheBackend
+from src.utils.media_files import (
+    AUDIO_EXTENSIONS,
+    is_cache_key,
+    validate_audio_file,
+    validate_cache_key,
+)
 
 CHUNK_SIZE = 256 * 1024  # 256 KB
 # Telegram file_ids are Base64-encoded and may contain A-Z, a-z, 0-9, _, -, =, .
 _FILE_ID_RE = re.compile(r"^[A-Za-z0-9_\-.=]{1,512}$")
 
-# Audio extensions supported by yt-dlp output, in priority order for discovery
-_AUDIO_EXTENSIONS = (".m4a", ".opus", ".webm", ".mp3", ".ogg")
 # Sidecar suffixes dropped when LRU evicts the audio they belong to.
 # ``.chapters.manual.json`` is deliberately NOT here: upstream chapters can be
 # re-fetched from yt-dlp at any time, but hand-entered ones cannot be recovered
@@ -56,7 +60,7 @@ class DiskCache(CacheBackend):
 
     def _locate_audio(self, video_id: str) -> Path | None:
         """Find an existing cached audio file for *video_id*, any extension."""
-        for ext in _AUDIO_EXTENSIONS:
+        for ext in AUDIO_EXTENSIONS:
             candidate = self.cache_dir / f"{video_id}{ext}"
             # Guard against symlinks that escape the cache directory.
             if candidate.exists() and candidate.resolve().is_relative_to(
@@ -98,7 +102,7 @@ class DiskCache(CacheBackend):
         if not self.cache_dir.exists():
             return []
         result: list[Path] = []
-        for ext in _AUDIO_EXTENSIONS:
+        for ext in AUDIO_EXTENSIONS:
             result.extend(self.cache_dir.glob(f"*{ext}"))
         return result
 
@@ -108,7 +112,7 @@ class DiskCache(CacheBackend):
 
     async def get(self, video_id: str) -> Path | None:
         """Return cached path and update access time, or None if missing."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         path = self._locate_audio(video_id)
         if path is None:
             return None
@@ -121,7 +125,8 @@ class DiskCache(CacheBackend):
 
         The returned path preserves the extension of *file_path*.
         """
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
+        validate_audio_file(file_path)
         self._ensure_cache_dir()
         dest = self.cache_dir / f"{video_id}{file_path.suffix}"
 
@@ -164,7 +169,7 @@ class DiskCache(CacheBackend):
         return dest
 
     async def exists(self, video_id: str) -> bool:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         return self._locate_audio(video_id) is not None
 
     async def evict(self, video_id: str, *, drop_manual: bool = True) -> None:
@@ -174,7 +179,7 @@ class DiskCache(CacheBackend):
         gone everywhere (see CompositeCache.evict) — hand-entered chapters are
         irreplaceable, so they are kept unless the reset really is clean.
         """
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         # Remove any audio file regardless of extension
         path = self._locate_audio(video_id)
         if path is not None:
@@ -193,7 +198,7 @@ class DiskCache(CacheBackend):
 
     async def get_file_id(self, video_id: str) -> str | None:
         """Return stored Telegram file_id or None if not stored."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         path = self._fid_path(video_id)
         if not path.exists():
             return None
@@ -201,7 +206,7 @@ class DiskCache(CacheBackend):
 
     async def store_file_id(self, video_id: str, file_id: str) -> None:
         """Persist a Telegram file_id for the given video_id."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         if not _FILE_ID_RE.fullmatch(file_id):
             logger.warning("store_file_id: invalid file_id %r, skipping", file_id)
             return
@@ -230,7 +235,7 @@ class DiskCache(CacheBackend):
             except OSError:
                 continue
             candidate = path.name[: -len(".fid")]
-            if VIDEO_ID_RE.fullmatch(candidate):
+            if is_cache_key(candidate):
                 matches.append(candidate)
 
         if len(matches) > 1:
@@ -246,7 +251,7 @@ class DiskCache(CacheBackend):
 
     async def get_chapters(self, video_id: str) -> tuple[tuple[int, str], ...] | None:
         """Return cached chapters from JSON sidecar, or None."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         path = self._chapters_path(video_id)
         if not path.exists():
             return None
@@ -262,7 +267,7 @@ class DiskCache(CacheBackend):
         self, video_id: str, chapters: tuple[tuple[int, str], ...]
     ) -> None:
         """Persist chapters as a JSON sidecar file."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         self._ensure_cache_dir()
         data = json.dumps(list(chapters))
         self._atomic_write_text(self._chapters_path(video_id), data)
@@ -275,7 +280,7 @@ class DiskCache(CacheBackend):
         An empty tuple is a valid stored value (an intentional "no chapters"
         override) and is distinct from None.
         """
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         path = self._manual_chapters_path(video_id)
         if not path.exists():
             return None
@@ -292,7 +297,7 @@ class DiskCache(CacheBackend):
         self, video_id: str, chapters: tuple[tuple[int, str], ...]
     ) -> None:
         """Persist hand-entered chapters, replacing any previous set."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         self._ensure_cache_dir()
         data = json.dumps(
             {
@@ -305,7 +310,7 @@ class DiskCache(CacheBackend):
 
     async def delete_manual_chapters(self, video_id: str) -> bool:
         """Remove hand-entered chapters. Returns True if any were stored."""
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
         try:
             self._manual_chapters_path(video_id).unlink()
         except FileNotFoundError:
