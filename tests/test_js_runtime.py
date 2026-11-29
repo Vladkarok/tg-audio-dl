@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import importlib.util
+import logging
 import stat
 import subprocess
 import sys
@@ -171,12 +172,28 @@ class TestSmokeCheckAsksWhatTheBotAsks:
             cookies_file=configured.COOKIES_FILE,
             socket_timeout=opts["socket_timeout"],
         )
-        assert {k: v for k, v in opts.items() if k != "no_warnings"} == {
-            k: v for k, v in bots.items() if k != "no_warnings"
-        }
+        # The logger is a fresh object per call; what it does is checked below.
+        mine = {k: v for k, v in opts.items() if k not in ("no_warnings", "logger")}
+        theirs = {k: v for k, v in bots.items() if k not in ("no_warnings", "logger")}
+        assert mine == theirs
         assert opts["cookiefile"] == configured.COOKIES_FILE
         assert opts["proxy"] == "socks5://proxy.invalid:1080"
-        assert opts["no_warnings"] is False, "warnings explain a degraded run"
+
+    def test_warnings_are_shown_redacted(
+        self,
+        smoke: ModuleType,
+        configured: Settings,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Warnings explain a degraded run; the deploy log must not get the proxy."""
+        opts = smoke.metadata_options(configured)
+        assert opts["no_warnings"] is False
+
+        with caplog.at_level(logging.WARNING):
+            opts["logger"].warning("retrying via socks5://proxy.invalid:1080")
+
+        assert "retrying via <proxy>" in caplog.text
+        assert "proxy.invalid" not in caplog.text
 
     def test_a_wedged_network_fails_the_check_in_bounded_time(
         self, smoke: ModuleType, configured: Settings
@@ -197,7 +214,9 @@ class TestSmokeCheckAsksWhatTheBotAsks:
         monkeypatch.setattr(yt_dlp, "YoutubeDL", _RecordingYDL)
 
         assert smoke.check_extraction(configured) == 0
-        assert _RecordingYDL.seen == [smoke.metadata_options(configured)]
+        (seen,) = _RecordingYDL.seen
+        assert seen.keys() == smoke.metadata_options(configured).keys()
+        assert seen["proxy"] == configured.PROXY_URL
 
     def test_a_failed_extraction_counts(
         self,

@@ -223,11 +223,14 @@ class _YtdlpLog:
     is the container log, before raising. That line can quote the proxy URL,
     so it has to pass the same redaction as our error. Once a logger is set
     yt-dlp stops honouring ``quiet`` and ``no_warnings`` and hands it
-    everything; this drops what those options dropped.
+    everything; this drops what those options dropped, warnings included
+    unless *show_warnings* asks for them (the smoke test does: they explain a
+    degraded extraction).
     """
 
-    def __init__(self, redact: _ProxyRedactor) -> None:
+    def __init__(self, redact: _ProxyRedactor, *, show_warnings: bool = False) -> None:
         self._redact = redact
+        self._show_warnings = show_warnings
 
     def debug(self, msg: str) -> None:
         """Progress and status lines, which ``quiet`` silenced."""
@@ -236,7 +239,9 @@ class _YtdlpLog:
         """Not called by yt-dlp today; silenced like ``debug`` if it ever is."""
 
     def warning(self, msg: str) -> None:
-        """Warnings, which ``no_warnings`` silenced."""
+        """Warnings, which ``no_warnings`` silenced, unless they were asked for."""
+        if self._show_warnings:
+            logger.warning("yt-dlp: %s", self._redact(msg))
 
     def error(self, msg: str) -> None:
         # The same text arrives in the error yt-dlp raises right after, which
@@ -262,6 +267,7 @@ def _ydl_options(
     output_dir: Path | None = None,
     progress_hook: Callable[[dict[str, Any]], None] | None = None,
     playlistend: int | None = None,
+    show_warnings: bool = False,
 ) -> dict[str, Any]:
     """Build the options dict for one yt-dlp call.
 
@@ -271,16 +277,16 @@ def _ydl_options(
     even metadata-only calls can hit. *proxy_url* is the network route for this
     one call, passed in rather than read from the downloader, so an attempt can
     choose its route. yt-dlp's own error lines go through ``logger``, redacted
-    for that route.
+    for that route, and so are its warnings when *show_warnings* is set.
 
     A fresh dict per call: YoutubeDL edits the one it is given.
     """
     opts: dict[str, Any] = {
         "quiet": True,
-        "no_warnings": True,
+        "no_warnings": not show_warnings,
         "socket_timeout": socket_timeout,
         "js_runtimes": _js_runtimes(),
-        "logger": _YtdlpLog(_ProxyRedactor(proxy_url)),
+        "logger": _YtdlpLog(_ProxyRedactor(proxy_url), show_warnings=show_warnings),
     }
     if proxy_url is not None:
         opts["proxy"] = proxy_url
