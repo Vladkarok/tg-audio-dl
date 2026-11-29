@@ -2592,3 +2592,30 @@ class TestPlaylistReportsTracksThatFailedToSend:
         assert context.bot.send_audio.await_count == 2
         context.bot.delete_message.assert_awaited_once()
 
+
+class TestChaptersRespectsAnEmptyOverride:
+    """An editor's empty set means "no chapters"; /chapters used to ignore it."""
+
+    async def test_it_does_not_fetch_or_show_the_hidden_upstream_list(self, tmp_path):
+        cache = await _seeded_cache(
+            tmp_path, chapters=((0, "Upstream"), (60, "Hidden"))
+        )
+        await cache.store_manual_chapters(_VID, ())
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+        context.bot_data["downloader"].fetch_metadata = AsyncMock(
+            return_value=TrackMetadata(
+                video_id=_VID, title="Song", chapters=((0, "Fetched"),)
+            )
+        )
+        update = make_update(text=f"/chapters {_TS_URL}")
+
+        await handle_chapters(update, context)
+
+        update.message.reply_text.assert_awaited_with(
+            "No chapters found for this track."
+        )
+        context.bot_data["downloader"].fetch_metadata.assert_not_called()
+        context.bot.send_audio.assert_not_called()
+        # The upstream sidecar was not overwritten either.
+        assert await cache.get_chapters(_VID) == ((0, "Upstream"), (60, "Hidden"))

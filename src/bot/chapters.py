@@ -49,6 +49,15 @@ class TrackChapters:
             return upstream
         return await self._cache.get_chapters(video_id)
 
+    async def is_suppressed(self, video_id: str) -> bool:
+        """True when an editor stored an empty set: "this track has no chapters".
+
+        displayed() returns None both for that and for "nothing stored", and a
+        caller that goes looking for chapters on None must not do so here: it
+        would show the upstream list the editor deliberately hid.
+        """
+        return await self.manual(video_id) == ()
+
     async def upstream(self, video_id: str) -> Chapters | None:
         """Return the stored upstream set, ignoring any manual override."""
         return await self._cache.get_chapters(video_id)

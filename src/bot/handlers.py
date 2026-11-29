@@ -674,7 +674,13 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    chapters = await request.deps.chapters.displayed(video_id)
+    chapters_of = request.deps.chapters
+    if await chapters_of.is_suppressed(video_id):
+        # Not "nothing stored": an editor said this track has none. Fetching
+        # metadata here would show the hidden upstream list and overwrite it.
+        await request.reply("No chapters found for this track.")
+        return
+    chapters = await chapters_of.displayed(video_id)
     display_title = video_id
     metadata_checked = False
     if not chapters:
@@ -688,7 +694,7 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         display_title = _usable_track_title(metadata.title, video_id) or video_id
         chapters = metadata.chapters
         if chapters:
-            await request.deps.chapters.store_upstream(video_id, chapters)
+            await chapters_of.store_upstream(video_id, chapters)
         with contextlib.suppress(Exception):
             await status.delete()
 
