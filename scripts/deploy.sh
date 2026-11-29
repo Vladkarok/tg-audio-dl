@@ -23,6 +23,7 @@ scp docker-compose.yml "$target_alias:$(quote "$app_dir")/docker-compose.yml"
 scp .env.example "$target_alias:$(quote "$app_dir")/.env.example"
 scp scripts/smoke_test.py "$target_alias:$(quote "$app_dir")/scripts/smoke_test.py"
 scp scripts/verify_shared_cache.sh "$target_alias:$(quote "$app_dir")/scripts/verify_shared_cache.sh"
+scp scripts/grant_sidecar_cache_access.sh "$target_alias:$(quote "$app_dir")/scripts/grant_sidecar_cache_access.sh"
 
 if [[ -n "${GHCR_TOKEN:-}" ]]; then
   printf "%s" "$GHCR_TOKEN" | ssh "$target_alias" \
@@ -49,6 +50,7 @@ docker compose pull bot
 # sidecar are untouched and still serving. stdin is /dev/null on purpose: this
 # whole block is read by `bash -s` from the ssh pipe, and a docker command that
 # inherits that stdin swallows every step after it.
+bash scripts/grant_sidecar_cache_access.sh </dev/null
 bash scripts/verify_shared_cache.sh </dev/null
 # Apply docker-compose.yml to the sidecar before the bot starts against it:
 # the bot hands the Bot API server a path into the shared cache mount, and a

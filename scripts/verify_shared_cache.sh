@@ -43,20 +43,25 @@ fi
 # The path is the last line; anything the image printed before it is noise.
 probe=$(printf '%s\n' "$out" | tail -n 1)
 
+# Read as the server's own user, not root: the image's entrypoint drops to
+# telegram-bot-api before starting the server, and root would read anything.
+# A failed read exits 3, so it cannot be confused with compose itself failing.
 status=0
-docker compose run --rm --no-deps -T --entrypoint sh telegram-bot-api \
-  -c 'test -r "$1"' _ "$probe" </dev/null || status=$?
+docker compose run --rm --no-deps -T --user telegram-bot-api --entrypoint sh \
+  telegram-bot-api -c 'test -r "$1" || exit 3' _ "$probe" </dev/null || status=$?
 
 case $status in
   0)
     echo "Shared cache OK: the Bot API server can read $probe."
     ;;
-  1)
+  3)
     {
       echo "The Bot API server could not read $probe, which the bot just wrote."
       echo "The bot sends tracks as file:// paths, so both services must mount the"
-      echo "cache at the same path (./cache -> /app/cache in docker-compose.yml) and"
-      echo "CACHE_DIR in .env must be inside it. Nothing has been recreated yet."
+      echo "cache at the same path (./cache -> /app/cache in docker-compose.yml),"
+      echo "CACHE_DIR in .env must be inside it, and the server's group must be able"
+      echo "to read it (scripts/grant_sidecar_cache_access.sh). Nothing has been"
+      echo "recreated yet."
     } >&2
     exit 1
     ;;

@@ -17,7 +17,7 @@ ssh-copy-id -i ~/.ssh/deploy_youtube_bot.pub your-server
 ### 3. Create the app directory and cache folder on the server
 
 ```bash
-ssh your-server "mkdir -p ~/youtube-download-bot/cache && sudo chown 10001:10001 ~/youtube-download-bot/cache && chmod 750 ~/youtube-download-bot/cache"
+ssh your-server "mkdir -p ~/youtube-download-bot/cache && sudo chown 10001:10001 ~/youtube-download-bot/cache && sudo chmod 750 ~/youtube-download-bot/cache"
 ```
 
 > The bot container runs as UID 10001 (non-root). The cache directory must be owned by this UID so the container can read/write cached audio files.
@@ -124,12 +124,22 @@ container is capped at 512 MB.
 For that to work, **both containers mount the cache at the same path**
 (`/app/cache`), the Bot API server read-only, and `CACHE_DIR` stays inside it.
 
-The deploy checks this itself, before it recreates anything.
+The server also has to be *allowed* to read the files. Its container starts
+as root, but the image's entrypoint runs the server itself as its own
+`telegram-bot-api` user (uid/gid 101), not root. The cache belongs to the bot
+(UID 10001) and is closed to everyone else, so the server reads it as a member
+of the cache's group: `scripts/grant_sidecar_cache_access.sh` makes the cache
+group-owned by the server's group, group-readable, and setgid on every
+directory, so the files the bot writes later inherit that group. Everyone else
+stays shut out. The deploy runs it every time; it only touches entries that are
+not already right.
+
+The deploy then checks all of this before it recreates anything.
 `scripts/verify_shared_cache.sh` starts a one-off container of the new bot
 image to write a probe file into `CACHE_DIR`, and a one-off container of the
 sidecar, with the mounts from the new `docker-compose.yml`, which must read it
-at the same path. If it cannot, the deploy stops with a message saying why,
-and the running bot and sidecar are untouched.
+**as the server's own user** at the same path. If it cannot, the deploy stops
+with a message saying why, and the running bot and sidecar are untouched.
 
 The filename the user gets when saving comes from the path, not from an
 upload parameter, so the bot hardlinks the track under its title in
