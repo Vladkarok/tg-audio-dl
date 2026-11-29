@@ -687,3 +687,32 @@ class TestDerivedValues:
         s.MAX_FILE_SIZE_MB = 2
         assert s.tmp_dir == tmp_path / "elsewhere" / "tmp"
         assert s.max_file_size_bytes == 2 * 1024 * 1024
+
+
+class TestDescribeValidationError:
+    def test_names_the_setting_and_leaves_the_value_out(self, monkeypatch):
+        from src.config import Settings, describe_validation_error
+
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token-123")
+        monkeypatch.setenv("PROXY_URL", "ftp://user:hunter2@proxy:21")
+
+        with pytest.raises(ValidationError) as exc_info:
+            Settings(_env_file=None)
+
+        described = describe_validation_error(exc_info.value)
+        assert described.startswith("PROXY_URL: ")
+        assert "hunter2" not in described
+        assert "hunter2" in str(exc_info.value), "the reason this helper exists"
+
+    def test_a_cross_field_error_is_attributed_to_settings(self, monkeypatch):
+        from src.config import Settings, describe_validation_error
+
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token-123")
+        monkeypatch.setenv("S3_ENABLED", "true")
+
+        with pytest.raises(ValidationError) as exc_info:
+            Settings(_env_file=None)
+
+        assert describe_validation_error(exc_info.value).startswith(
+            "settings: Value error, S3_BUCKET must be set"
+        )

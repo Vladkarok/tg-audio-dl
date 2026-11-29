@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import ValidationInfo, field_validator, model_validator
+from pydantic import ValidationError, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # The user-id list settings are comma-separated ("1,2"), not JSON. NoDecode
@@ -286,6 +286,21 @@ class Settings(BaseSettings):
                 "to avoid deleting files that are still being downloaded"
             )
         return self
+
+
+def describe_validation_error(exc: ValidationError) -> str:
+    """Name each invalid setting and what is wrong with it, on one line.
+
+    Not ``str(exc)``, which quotes every input value: PROXY_URL carries the
+    proxy's credentials, and a malformed token is still the token. Whatever
+    prints this (startup logs, the deploy smoke check) ends up in places
+    secrets should not.
+    """
+    problems = []
+    for error in exc.errors(include_url=False, include_input=False):
+        where = ".".join(str(part) for part in error["loc"]) or "settings"
+        problems.append(f"{where}: {error['msg']}")
+    return "; ".join(problems)
 
 
 @lru_cache(maxsize=1)

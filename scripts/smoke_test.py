@@ -8,22 +8,44 @@ Run directly in the container to diagnose issues without deploying:
 Or from the host:
     ssh your-server "docker exec youtube-download-bot-bot-1 \
         python3 /app/scripts/smoke_test.py"
+
+It reads the bot's own settings and builds its yt-dlp options with the bot's
+own code, so it checks what the bot would actually do: the proxy, the cookies
+file and the socket timeout included. Only the test URL is its own.
 """
 
+from __future__ import annotations
+
 import importlib.metadata
-import os
 import re
 import shutil
 import socket
 import sys
 import urllib.parse
 import urllib.request
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.config import Settings
+
+# The app root, so `src` imports. The deploy pipes this file in on stdin
+# (`python3 - < smoke_test.py`), where there is no __file__ and the working
+# directory is the image's WORKDIR, /app.
+if "__file__" in globals():
+    _APP_ROOT = Path(__file__).resolve().parent.parent
+else:
+    _APP_ROOT = Path.cwd()
+if str(_APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(_APP_ROOT))
 
 # "Me at the zoo" — first YT video, always public
 TEST_URL = "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
-# Must match _js_runtimes() in src/downloader/client.py (a test checks).
-JS_RUNTIMES = {"deno": {}}
+# A smoke check must fail, not hang, on a wedged network. The bot passes
+# DOWNLOAD_TIMEOUT_SECONDS here, sized for a whole download; one metadata
+# request needs far less.
+_SOCKET_TIMEOUT_SECONDS = 30
 
 ICON_OK = "\033[92m✓\033[0m"
 FAIL = "\033[91m✗\033[0m"
@@ -137,22 +159,31 @@ def _required_ejs_version() -> str | None:
     return None
 
 
-def check_js_challenge_solver() -> int:
+def check_js_challenge_solver(
+    js_runtimes: dict[str, dict[str, str]] | None = None,
+) -> int:
     """Return the number of failed checks for YouTube's JS challenge solving.
 
     Both halves are properties of the image alone (no network): a JS runtime
     yt-dlp reports as supported, and the yt-dlp-ejs solver scripts at the
     version yt-dlp expects. Without either, yt-dlp only warns and YouTube
     extraction degrades, so this is where a broken image gets caught.
+
+    *js_runtimes* defaults to the bot's own, so the check cannot drift from
+    what the bot asks yt-dlp for.
     """
     import yt_dlp
 
+    from src.downloader.client import _js_runtimes
+
+    if js_runtimes is None:
+        js_runtimes = _js_runtimes()
     failures = 0
 
     runtime_ok = False
-    runtime_detail = "none of: " + ", ".join(JS_RUNTIMES)
+    runtime_detail = "none of: " + ", ".join(js_runtimes)
     try:
-        with yt_dlp.YoutubeDL({"quiet": True, "js_runtimes": dict(JS_RUNTIMES)}) as ydl:
+        with yt_dlp.YoutubeDL({"quiet": True, "js_runtimes": dict(js_runtimes)}) as ydl:
             # yt-dlp's own detection, the same one behind "JS runtimes:" in
             # `yt-dlp -v`. Private attribute: if a yt-dlp release renames it,
             # this check fails and says so rather than passing blindly.
@@ -196,6 +227,81 @@ def check_js_challenge_solver() -> int:
     return failures
 
 
+def load_settings() -> Settings | None:
+    """The bot's settings, the same way the bot loads them, or None.
+
+    Through get_settings() rather than os.environ, so run outside the
+    container it still sees what .env configures. A setting the bot would
+    refuse to start with fails here too, named but without its value.
+    """
+    from pydantic import ValidationError
+
+    from src.config import describe_validation_error, get_settings
+
+    try:
+        settings = get_settings()
+    except ValidationError as exc:
+        check("settings load", False, describe_validation_error(exc))
+        return None
+    check("settings load", True)
+    return settings
+
+
+def metadata_options(settings: Settings) -> dict[str, Any]:
+    """The options the bot uses for a metadata-only call, from *settings*.
+
+    Built by the bot's own _ydl_options, so proxy, cookiefile and
+    socket_timeout are the ones a real request would use. The one change:
+    warnings stay on, since they are what explains a degraded extraction.
+    """
+    from src.downloader.client import _Purpose, _ydl_options
+
+    opts = _ydl_options(
+        _Purpose.METADATA,
+        proxy_url=settings.PROXY_URL,
+        cookies_file=settings.COOKIES_FILE,
+        socket_timeout=_SOCKET_TIMEOUT_SECONDS,
+    )
+    opts["no_warnings"] = False
+    return opts
+
+
+def check_extraction(settings: Settings) -> int:
+    """Return 1 if yt-dlp cannot read TEST_URL's metadata as the bot would."""
+    import yt_dlp
+
+    print("\n  Testing yt-dlp extract (no download)...")
+    try:
+        with yt_dlp.YoutubeDL(metadata_options(settings)) as ydl:
+            info = ydl.extract_info(TEST_URL, download=False)
+
+        title = info.get("title", "unknown")
+        fmts = [f for f in info.get("formats", []) if f.get("vcodec") == "none"]
+        check("metadata extraction", True, f'"{title}"')
+        check("audio formats available", len(fmts) > 0, f"{len(fmts)} formats")
+    except Exception as e:
+        msg = str(e)[:120]
+        if "Sign in to confirm" in msg:
+            check("metadata extraction", False, "bot detection")
+            if not settings.PROXY_URL:
+                print(f"  {WARN} Set PROXY_URL to a residential proxy in .env")
+            else:
+                print(f"  {WARN} Proxy may also be a datacenter IP. Use residential.")
+        else:
+            check("metadata extraction", False, msg)
+        return 1
+    return 0
+
+
+def _summary(failures: int) -> int:
+    print()
+    if failures == 0:
+        print(f"{ICON_OK} All checks passed — bot should be working.\n")
+    else:
+        print(f"{FAIL} {failures} check(s) failed — see above.\n")
+    return failures
+
+
 def main() -> int:
     print("\n=== tg-audio-dl smoke test ===\n")
     failures = 0
@@ -219,15 +325,21 @@ def main() -> int:
     # --- 3. JS challenge solving (runtime + solver scripts) ---
     failures += check_js_challenge_solver()
 
-    # --- 4. Proxy ---
-    proxy_url = os.environ.get("PROXY_URL", "").strip()
+    # --- 4. Settings ---
+    settings = load_settings()
+    if settings is None:
+        print("\n  Cannot check the network path without valid settings.")
+        return _summary(failures + 1)
+
+    # --- 5. Proxy ---
+    proxy_url = settings.PROXY_URL or ""
     if proxy_url:
         check("PROXY_URL configured", True, proxy_url.split("@")[-1])
     else:
         check("PROXY_URL configured", False, "not set")
         print(f"  {WARN} Datacenter IPs need a proxy. Set PROXY_URL in .env")
 
-    # --- 4a. SOCKS5 handshake (only for socks5:// proxies) ---
+    # --- 5a. SOCKS5 handshake (only for socks5:// proxies) ---
     if proxy_url and urllib.parse.urlparse(proxy_url).scheme in (
         "socks5",
         "socks5h",
@@ -258,49 +370,14 @@ def main() -> int:
         if not check("SOCKS5 handshake", socks5_ok, socks5_detail):
             failures += 1
 
-    # --- 4b. Egress IP differs from direct IP ---
+    # --- 5b. Egress IP differs from direct IP ---
     if proxy_url and urllib.parse.urlparse(proxy_url).scheme in ("socks5", "socks5h"):
         failures += _check_egress_differs(proxy_url)
 
-    # --- 5. Extraction check (no download) ---
-    print("\n  Testing yt-dlp extract (no download)...")
-    try:
-        opts: dict = {
-            "quiet": True,
-            "no_warnings": False,
-            "skip_download": True,
-            "js_runtimes": dict(JS_RUNTIMES),
-        }
-        if proxy_url:
-            opts["proxy"] = proxy_url
+    # --- 6. Extraction check (no download) ---
+    failures += check_extraction(settings)
 
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(TEST_URL, download=False)
-
-        title = info.get("title", "unknown")
-        fmts = [f for f in info.get("formats", []) if f.get("vcodec") == "none"]
-        check("metadata extraction", True, f'"{title}"')
-        check("audio formats available", len(fmts) > 0, f"{len(fmts)} formats")
-
-    except Exception as e:
-        msg = str(e)[:120]
-        if "Sign in to confirm" in msg:
-            check("metadata extraction", False, "bot detection")
-            if not proxy_url:
-                print(f"  {WARN} Set PROXY_URL to a residential proxy in .env")
-            else:
-                print(f"  {WARN} Proxy may also be a datacenter IP. Use residential.")
-        else:
-            check("metadata extraction", False, msg)
-        failures += 1
-
-    # --- Summary ---
-    print()
-    if failures == 0:
-        print(f"{ICON_OK} All checks passed — bot should be working.\n")
-    else:
-        print(f"{FAIL} {failures} check(s) failed — see above.\n")
-    return failures
+    return _summary(failures)
 
 
 if __name__ == "__main__":
