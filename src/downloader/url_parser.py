@@ -175,7 +175,8 @@ def _extract_video_id_from_path(path: str) -> str | None:
     return None
 
 
-def _make_canonical_single(video_id: str) -> str:
+def youtube_watch_url(video_id: str) -> str:
+    """The canonical watch URL for a YouTube video id."""
     return f"https://www.youtube.com/watch?v={video_id}"
 
 
@@ -267,7 +268,7 @@ def parse_youtube_url(raw_url: str) -> ParsedURL | None:
             url_type=URLType.RADIO_MIX,
             video_id=video_id,
             playlist_id=None,
-            canonical_url=_make_canonical_single(video_id),
+            canonical_url=youtube_watch_url(video_id),
             platform=Platform.YOUTUBE,
         )
 
@@ -291,7 +292,7 @@ def parse_youtube_url(raw_url: str) -> ParsedURL | None:
             url_type=URLType.SINGLE,
             video_id=video_id,
             playlist_id=None,
-            canonical_url=_make_canonical_single(video_id),
+            canonical_url=youtube_watch_url(video_id),
             platform=Platform.YOUTUBE,
         )
 
