@@ -10,6 +10,7 @@ from telegram.error import NetworkError
 
 from src.bot.captions import AudioMessage, build_audio_message
 from src.bot.delivery import Track, finish, send_track
+from src.bot.media import AudioTags
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.cache.memory import InMemoryCache
 
@@ -48,10 +49,9 @@ def _audio(tmp_path: Path) -> Path:
 @pytest.fixture(autouse=True)
 def _no_media_parsing():
     with (
-        patch("src.bot.delivery._extract_thumbnail", return_value=None),
         patch(
-            "src.bot.delivery._extract_audio_metadata",
-            return_value=("Tag Title", "Tag Artist"),
+            "src.bot.delivery.read_tags",
+            return_value=AudioTags("Tag Title", "Tag Artist"),
         ),
     ):
         yield

@@ -23,6 +23,7 @@ from src.bot.handlers import (
     handle_timestamps,
     handle_url,
 )
+from src.bot.media import AudioTags
 from src.downloader.client import (
     DownloadError,
     DownloadResult,
@@ -508,7 +509,7 @@ class TestHandleUrlCacheMiss:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
         ):
             await asyncio.gather(
                 handle_url(make_update(), context),
@@ -558,7 +559,7 @@ class TestHandleUrlChapterPagesOnDownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
         ):
             await handle_url(update, context)
 
@@ -582,7 +583,7 @@ class TestHandleUrlChapterPagesOnDownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
         ):
             await handle_url(update, context)
 
@@ -962,7 +963,7 @@ class TestHandleRedownload:
         with (
             patch("asyncio.sleep", new_callable=AsyncMock),
             patch("pathlib.Path.open", mock_open(read_data=b"x")),
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
         ):
             await asyncio.gather(
                 handle_url(make_update(), context),
@@ -1472,8 +1473,8 @@ class TestHandleChapters:
         )
 
         with patch(
-            "src.bot.handlers._extract_audio_metadata",
-            return_value=("Test Song", "Test Artist"),
+            "src.bot.handlers.read_tags",
+            return_value=AudioTags("Test Song", "Test Artist"),
         ):
             await handle_chapters(update, context)
 
@@ -1517,8 +1518,8 @@ class TestHandleChapters:
         )
 
         with patch(
-            "src.bot.handlers._extract_audio_metadata",
-            return_value=("https://youtu.be/dQw4w9WgXcQ", "Test Artist"),
+            "src.bot.handlers.read_tags",
+            return_value=AudioTags("https://youtu.be/dQw4w9WgXcQ", "Test Artist"),
         ):
             await handle_chapters(update, context)
 
@@ -2120,10 +2121,10 @@ class TestChaptersFileIdFallback:
         context.bot.send_audio = AsyncMock(side_effect=[NetworkError("x"), _uploaded()])
 
         with (
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
             patch(
-                "src.bot.handlers._extract_audio_metadata",
-                return_value=("Song", "Artist"),
+                "src.bot.handlers.read_tags",
+                return_value=AudioTags("Song", "Artist"),
             ),
         ):
             await handle_chapters(make_update(text=f"/chapters {_TS_URL}"), context)
@@ -2173,10 +2174,10 @@ class TestCacheHitTitle:
         context.bot.send_audio = AsyncMock(return_value=_uploaded())
 
         with (
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
             patch(
-                "src.bot.handlers._extract_audio_metadata",
-                return_value=(tag_title, None),
+                "src.bot.handlers.read_tags",
+                return_value=AudioTags(tag_title),
             ),
         ):
             await handle_url(make_update(text=_TS_URL), context)
@@ -2222,7 +2223,7 @@ class TestTimestampsStaleCacheFallsBackToDownload:
             user_id=_EDITOR_ID, text=f"/timestamps {_TS_URL}\n{_TS_BODY}"
         )
 
-        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+        with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_timestamps(update, context)
 
         # The timestamps were saved, and the track was fetched rather than refused.
@@ -2302,7 +2303,7 @@ class TestPlaylistReportsTracksThatFailedToSend:
             text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
         )
 
-        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+        with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_url(update, context)
 
         # Every track was attempted, the failure did not stop the playlist...
@@ -2325,7 +2326,7 @@ class TestPlaylistReportsTracksThatFailedToSend:
             text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
         )
 
-        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+        with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_url(update, context)
 
         # Streamed once each; the final loop must not send them a second time.
@@ -2388,7 +2389,7 @@ class TestPlaylistCountsANoneSendAsAFailure:
             return None if calls == 2 else await real_send_track(*args, **kwargs)
 
         with (
-            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
             patch.object(
                 handlers_module, "send_track", side_effect=nothing_the_second_time
             ),
@@ -2413,7 +2414,7 @@ class TestPlaylistCountsANoneSendAsAFailure:
             text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
         )
 
-        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+        with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_url(update, context)
 
         # As before the fix: each streamed callback uploads.

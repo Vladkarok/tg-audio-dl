@@ -26,7 +26,7 @@ from src.bot.chapters import TrackChapters
 from src.bot.delivery import Track, finish, send_chapter_index, send_track
 from src.bot.deps import deps
 from src.bot.guard import admit, is_allowed
-from src.bot.media import _extract_audio_metadata
+from src.bot.media import AudioTags, read_tags
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.bot.timestamps import TimestampParseError, parse_timestamps
 from src.cache.base import CacheBackend
@@ -408,7 +408,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             if display_title is None:
                 cached_path = await cache.get(video_id)
                 if cached_path is not None:
-                    cached_title, _ = _extract_audio_metadata(cached_path)
+                    cached_title = read_tags(cached_path).title
                     display_title = _usable_track_title(cached_title, video_id)
             await _resend_cached_audio(
                 update,
@@ -705,7 +705,8 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     cached_path = await cache.get(video_id)
     cached_artist = None
     if cached_path is not None:
-        cached_title, cached_artist = _extract_audio_metadata(cached_path)
+        tags = read_tags(cached_path)
+        cached_title, cached_artist = tags.title, tags.artist
         cached_display_title = _usable_track_title(cached_title, video_id)
         if display_title == video_id and cached_display_title:
             display_title = cached_display_title
@@ -891,9 +892,8 @@ async def _process_url_inner(
             looked_up = True
         except Exception:
             logger.warning("Cache read failed for %s", video_id, exc_info=True)
-        tag_title, tag_artist = (
-            _extract_audio_metadata(cached_path) if cached_path else (None, None)
-        )
+        tags = read_tags(cached_path) if cached_path else AudioTags()
+        tag_title, tag_artist = tags.title, tags.artist
         title = _usable_track_title(tag_title, video_id) or video_id
         chapters = await d.chapters.displayed(video_id)
         message = build_audio_message(title, chapters, video_id, paginate=paginate)
