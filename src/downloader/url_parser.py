@@ -45,10 +45,23 @@ class Platform(Enum):
 @dataclass(frozen=True)
 class ParsedURL:
     url_type: URLType
+    # The cache key, under a name that predates SoundCloud: read cache_key.
     video_id: str | None
     playlist_id: str | None
     canonical_url: str
     platform: Platform = field(default=Platform.YOUTUBE)
+
+    @property
+    def cache_key(self) -> str | None:
+        """The id this track is stored under, or None when the URL cannot say.
+
+        A YouTube video id, or ``sc_<slug>`` for SoundCloud, whose own numeric
+        id yt-dlp only reveals after a download. None for a playlist, which is
+        many tracks, and for an ``on.soundcloud.com`` short link, whose slug is
+        unknown until it is resolved. One rule for every platform, so no
+        caller has to know which of them names a track how.
+        """
+        return self.video_id
 
 
 # ---------------------------------------------------------------------------
@@ -370,6 +383,16 @@ _PLATFORMS: dict[
     Platform.YOUTUBE: (_YT_URL_RE, parse_youtube_url),
     Platform.SOUNDCLOUD: (_SC_URL_RE, parse_soundcloud_url),
 }
+
+
+def parse_platform_url(platform: Platform, raw_url: str) -> ParsedURL | None:
+    """Parse *raw_url* as a URL of *platform*, or return None.
+
+    For a URL whose platform is already known, such as a playlist entry: it is
+    keyed exactly like the same URL sent on its own.
+    """
+    _finder, parse = _PLATFORMS[platform]
+    return parse(raw_url)
 
 
 def extract_media_urls(text: str) -> list[ParsedURL]:

@@ -1558,8 +1558,7 @@ class TestDownloadIsolation:
                 asyncio.create_task(
                     downloader._download_one(
                         url=_make_parsed_single().canonical_url,
-                        yt_id=VIDEO_ID,
-                        cache_id=None,
+                        cache_key=VIDEO_ID,
                         progress_callback=None,
                         loop=loop,
                         delays=(),
@@ -2650,3 +2649,126 @@ class TestProxyCredentialsAreRedacted:
         assert str(excinfo.value) == "Download failed: ERROR: could not reach <proxy>"
         assert type(excinfo.value.__cause__) is UpstreamCause
         assert yt_dlp.utils.DownloadError not in map(type, _chain(excinfo.value))
+
+
+# ---------------------------------------------------------------------------
+# One cache key rule for every platform (issue #35)
+# ---------------------------------------------------------------------------
+
+
+class TestCacheKey:
+    """A track is reported under the URL's cache key, or yt-dlp's id without one."""
+
+    SC_URL = "https://soundcloud.com/artist/t1"
+
+    @staticmethod
+    def _sc_info(numeric_id: str) -> dict:
+        return {"id": numeric_id, "title": "T1", "uploader": "artist", "ext": "m4a"}
+
+    async def test_a_soundcloud_track_is_reported_under_its_slug_key(
+        self, tmp_path: Path
+    ) -> None:
+        from src.downloader.url_parser import parse_soundcloud_url
+
+        _create_fake_m4a(tmp_path, "100000001")
+        parsed = parse_soundcloud_url(self.SC_URL)
+        with patch(
+            "src.downloader.client.yt_dlp.YoutubeDL",
+            return_value=_make_ydl_mock(self._sc_info("100000001")),
+        ):
+            downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+            [result] = await downloader.download(parsed)
+            metadata = await downloader.fetch_metadata(parsed)
+
+        assert result.video_id == parsed.cache_key
+        assert metadata.video_id == parsed.cache_key
+        # The file itself is still found by yt-dlp's own id.
+        assert result.file_path == tmp_path / "100000001.m4a"
+
+    async def test_a_short_link_falls_back_to_yt_dlp_s_id(self, tmp_path: Path) -> None:
+        from src.downloader.url_parser import parse_soundcloud_url
+
+        _create_fake_m4a(tmp_path, "100000001")
+        parsed = parse_soundcloud_url("https://on.soundcloud.com/AbCdEf")
+        assert parsed.cache_key is None
+        with patch(
+            "src.downloader.client.yt_dlp.YoutubeDL",
+            return_value=_make_ydl_mock(self._sc_info("100000001")),
+        ):
+            downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+            [result] = await downloader.download(parsed)
+
+        assert result.video_id == "100000001"
+
+    async def test_a_set_track_shares_the_key_of_the_same_track_sent_alone(
+        self, tmp_path: Path
+    ) -> None:
+        from src.downloader.url_parser import parse_soundcloud_url
+
+        flat = {
+            "id": "myset",
+            "_type": "playlist",
+            "entries": [{"id": "100000001", "title": "T1", "url": self.SC_URL}],
+        }
+        _create_fake_m4a(tmp_path, "100000001")
+
+        def factory(opts):
+            if opts.get("extract_flat"):
+                return _make_ydl_mock(flat)
+            return _make_ydl_mock(self._sc_info("100000001"))
+
+        playlist = parse_soundcloud_url("https://soundcloud.com/artist/sets/s")
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory):
+            downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+            [result] = await downloader.download(playlist)
+
+        assert result.video_id == parse_soundcloud_url(self.SC_URL).cache_key
+
+    async def test_a_youtube_playlist_track_is_keyed_by_its_video_id(
+        self, tmp_path: Path
+    ) -> None:
+        for entry in FAKE_PLAYLIST_ENTRIES:
+            _create_fake_m4a(tmp_path, entry["id"])
+        infos = iter(FAKE_PLAYLIST_ENTRIES)
+
+        def factory(opts):
+            if opts.get("extract_flat"):
+                return _make_ydl_mock(FAKE_FLAT_PLAYLIST_INFO)
+            return _make_ydl_mock(next(infos))
+
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory):
+            downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+            results = await downloader.download(_make_parsed_playlist(), max_tracks=10)
+
+        assert [r.video_id for r in results] == [e["id"] for e in FAKE_FLAT_ENTRIES]
+
+    async def test_requests_without_a_key_deduplicate_on_the_canonical_url(
+        self, tmp_path: Path
+    ) -> None:
+        """Two downloads of one short link must not run yt-dlp side by side."""
+        from src.downloader.url_parser import parse_soundcloud_url
+
+        _create_fake_m4a(tmp_path, "100000001")
+        call_order: list[str] = []
+
+        async def fake_run_blocking(func, /, *args, **kwargs):
+            call_order.append("enter")
+            await asyncio.sleep(0)
+            result = func(*args, **kwargs)
+            call_order.append("exit")
+            return result
+
+        parsed = parse_soundcloud_url("https://on.soundcloud.com/AbCdEf")
+        downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+        with (
+            patch(
+                "src.downloader.client.yt_dlp.YoutubeDL",
+                return_value=_make_ydl_mock(self._sc_info("100000001")),
+            ),
+            patch("src.downloader.client._run_blocking", new=fake_run_blocking),
+        ):
+            await asyncio.gather(
+                downloader.download(parsed), downloader.download(parsed)
+            )
+
+        assert call_order == ["enter", "exit", "enter", "exit"]

@@ -17,6 +17,7 @@ from src.downloader.url_parser import (
     Platform,
     URLType,
     extract_media_urls,
+    parse_platform_url,
     parse_soundcloud_url,
     parse_youtube_url,
 )
@@ -358,6 +359,56 @@ NOT_SOUNDCLOUD = [
 @pytest.mark.parametrize("raw", NOT_SOUNDCLOUD)
 def test_not_a_soundcloud_url(raw: str) -> None:
     assert parse_soundcloud_url(raw) is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "cache_key"),
+    [
+        pytest.param(_watch(f"v={VIDEO_ID}"), VIDEO_ID, id="youtube-video"),
+        pytest.param(
+            _watch(f"v={VIDEO_ID}&list={RADIO_ID}"), VIDEO_ID, id="youtube-mix"
+        ),
+        pytest.param(
+            f"https://www.youtube.com/playlist?list={PLAYLIST_ID}",
+            None,
+            id="youtube-playlist",
+        ),
+        pytest.param(SC_TRACK_URL, SC_TRACK_KEY, id="soundcloud-track"),
+        pytest.param(
+            f"https://soundcloud.com/{SC_ARTIST}/sets/{SC_SET}",
+            None,
+            id="soundcloud-set",
+        ),
+        pytest.param("https://on.soundcloud.com/AbCdEf", None, id="short-link"),
+    ],
+)
+def test_cache_key_names_the_track_or_nothing(raw: str, cache_key: str | None) -> None:
+    """One rule whatever the platform: a key when the URL names one track."""
+    [parsed] = extract_media_urls(raw)
+    assert parsed.cache_key == cache_key
+
+
+@pytest.mark.parametrize(
+    ("platform", "raw", "expected"),
+    [
+        pytest.param(
+            Platform.YOUTUBE, _watch(f"v={VIDEO_ID}"), yt_single(), id="youtube"
+        ),
+        pytest.param(
+            Platform.SOUNDCLOUD,
+            SC_TRACK_URL,
+            sc_single(SC_TRACK_URL, SC_TRACK_KEY),
+            id="soundcloud",
+        ),
+        pytest.param(
+            Platform.SOUNDCLOUD, _watch(f"v={VIDEO_ID}"), None, id="wrong-platform"
+        ),
+    ],
+)
+def test_parse_platform_url_uses_that_platform_s_parser(
+    platform: Platform, raw: str, expected: ParsedURL | None
+) -> None:
+    assert parse_platform_url(platform, raw) == expected
 
 
 def test_soundcloud_parser_never_raises_on_a_non_string() -> None:

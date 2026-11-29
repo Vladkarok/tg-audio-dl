@@ -56,7 +56,7 @@ from src.downloader.url_parser import (
     ParsedURL,
     Platform,
     URLType,
-    parse_soundcloud_url,
+    parse_platform_url,
 )
 from src.utils.keyed_lock import KeyedLock
 
@@ -389,6 +389,25 @@ class _PlaylistRetries:
             )
 
 
+def _track_key(cache_key: str | None, ydl_id: str) -> str:
+    """The id a fetched track is stored and reported under.
+
+    The URL's cache key when it names one, so a track is stored under the
+    key the bot looks it up by; otherwise yt-dlp's own id. For YouTube the
+    two are the same id.
+    """
+    return cache_key or ydl_id
+
+
+def _inflight_key(parsed_url: ParsedURL) -> str:
+    """What two requests for the same thing share while one is in flight.
+
+    The cache key, or the canonical URL for what has none (a playlist, a
+    short link), so those still deduplicate on the exact URL.
+    """
+    return parsed_url.cache_key or parsed_url.canonical_url
+
+
 def _parse_chapters(info: dict[str, Any]) -> tuple[Chapter, ...] | None:
     """Extract and normalise the ``chapters`` field from a yt-dlp info dict.
 
@@ -458,8 +477,7 @@ class AudioDownloader:
 
         Raises DownloadError (or subclass) on failure.
         """
-        media_key = parsed_url.video_id or parsed_url.canonical_url
-        async with self._inflight.hold(media_key), self._semaphore:
+        async with self._inflight.hold(_inflight_key(parsed_url)), self._semaphore:
             return await self._download_inner(
                 parsed_url,
                 progress_callback,
@@ -490,8 +508,7 @@ class AudioDownloader:
             socket_timeout=self._download_timeout,
         )
 
-        media_key = parsed_url.video_id or parsed_url.canonical_url
-        async with self._inflight.hold(media_key), self._semaphore:
+        async with self._inflight.hold(_inflight_key(parsed_url)), self._semaphore:
             try:
                 info = await asyncio.wait_for(
                     _run_blocking(
@@ -512,8 +529,7 @@ class AudioDownloader:
         if not _TRACK_ID_RE.fullmatch(ydl_id):
             raise DownloadError(f"yt-dlp returned unexpected video id: {ydl_id!r}")
 
-        # Preserve caller's cache-key semantics (SoundCloud uses sc_slug).
-        result_id = parsed_url.video_id or ydl_id
+        result_id = _track_key(parsed_url.cache_key, ydl_id)
         title = info.get("title") or result_id
 
         raw_duration = info.get("duration")
@@ -549,22 +565,9 @@ class AudioDownloader:
             )
 
         # SINGLE or RADIO_MIX
-        # For YouTube: video_id is the 11-char yt ID — used for both file
-        #   lookup and as the cache key.
-        # For SoundCloud: video_id is our sc_slug cache key; yt-dlp uses its
-        #   own numeric ID for the file — so we pass yt_id=None (unknown) and
-        #   cache_id=sc_slug so _build_result uses the slug as the result key.
-        if parsed_url.platform == Platform.SOUNDCLOUD:
-            yt_id = None  # yt-dlp will use the numeric SC track ID for the file
-            cache_id = parsed_url.video_id  # sc_slug or None for short URLs
-        else:
-            yt_id = parsed_url.video_id  # YouTube 11-char ID
-            cache_id = None  # use yt-dlp's ID (same thing)
-
         result = await self._download_one(
             url=parsed_url.canonical_url,
-            yt_id=yt_id,
-            cache_id=cache_id,
+            cache_key=parsed_url.cache_key,
             progress_callback=progress_callback,
             loop=loop,
             delays=self._retry.delays,
@@ -604,8 +607,7 @@ class AudioDownloader:
     async def _download_one(
         self,
         url: str,
-        yt_id: str | None,
-        cache_id: str | None,
+        cache_key: str | None,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
         *,
@@ -614,10 +616,8 @@ class AudioDownloader:
     ) -> DownloadResult:
         """Run yt-dlp for a single URL and return a DownloadResult.
 
-        yt_id    — yt-dlp's expected track ID (used for cleanup on error).
-                   None for SoundCloud where the numeric ID is unknown pre-download.
-        cache_id — override for the result's video_id (our cache key).
-                   None means use whatever yt-dlp returns as info['id'].
+        cache_key — the URL's cache key, which the result is reported under
+                    (see :func:`_track_key`). None means yt-dlp's own id.
         delays, on_retries_spent — see :meth:`_extract_with_retry`.
 
         Writes into a private per-download directory so a lingering timed-out
@@ -625,7 +625,7 @@ class AudioDownloader:
         """
         info, dl_dir = await self._extract_with_retry(
             url=url,
-            yt_id=yt_id,
+            cache_key=cache_key,
             progress_callback=progress_callback,
             loop=loop,
             delays=delays,
@@ -633,7 +633,7 @@ class AudioDownloader:
         )
 
         try:
-            return self._build_result(info, dl_dir, cache_id=cache_id)
+            return self._build_result(info, dl_dir, cache_key=cache_key)
         finally:
             # The kept audio file has been moved to the canonical location by
             # _build_result; whatever remains here (sidecars, or an oversized
@@ -643,7 +643,7 @@ class AudioDownloader:
     async def _extract_with_retry(
         self,
         url: str,
-        yt_id: str | None,
+        cache_key: str | None,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
         *,
@@ -662,6 +662,10 @@ class AudioDownloader:
         ``len(delays) + 1`` attempts. *on_retries_spent* is called when a
         transient failure outlasted at least one retry, which is what the
         playlist budget counts.
+
+        *cache_key* names the flat-path partials to sweep on failure. Only a
+        YouTube key is also yt-dlp's file name; a SoundCloud key matches no
+        file, as yt-dlp names those by a numeric id it reveals only later.
 
         Timeouts are not retried: the caller already waited the full
         ``download_timeout``, and a second wait would double that budget.
@@ -694,7 +698,7 @@ class AudioDownloader:
                 # later recreates files in its own orphaned copy is reaped by
                 # the periodic stale-tmp job. Flat-path cleanup is
                 # defence-in-depth.
-                self._cleanup_partials(yt_id)
+                self._cleanup_partials(cache_key)
                 self._cleanup_download_dir(dl_dir)
                 raise DownloadError(
                     f"Download timed out after {self._download_timeout}s"
@@ -702,7 +706,7 @@ class AudioDownloader:
             except DownloadError as exc:
                 # Covers VideoUnavailableError too — partials must not linger
                 # regardless of how the failure was classified.
-                self._cleanup_partials(yt_id)
+                self._cleanup_partials(cache_key)
                 self._cleanup_download_dir(dl_dir)
                 if exc.kind is not FailureKind.TRANSIENT:
                     raise
@@ -816,25 +820,19 @@ class AudioDownloader:
                         "track_start_callback raised for track %d/%d", idx, total
                     )
 
-            # Determine the URL (and cache key) to pass to yt-dlp.
             if track_ref.startswith(("http://", "https://")):
                 track_url = track_ref
-                yt_id = None
-                # Derive the stable SoundCloud cache key so a track fetched via
-                # a set shares its cache entry with the same track requested as
-                # a standalone URL. None falls back to yt-dlp's numeric id.
-                parsed_track = parse_soundcloud_url(track_url)
-                cache_id = parsed_track.video_id if parsed_track else None
             else:
                 track_url = f"https://www.youtube.com/watch?v={track_ref}"
-                yt_id = track_ref
-                cache_id = None
+            # Keyed exactly like the same track sent on its own, so the two
+            # share one cache entry. A URL the parser rejects has no key, and
+            # its result falls back to yt-dlp's id.
+            track = parse_platform_url(platform, track_url)
 
             try:
                 result = await self._download_one(
                     url=track_url,
-                    yt_id=yt_id,
-                    cache_id=cache_id,
+                    cache_key=track.cache_key if track is not None else None,
                     progress_callback=progress_callback,
                     loop=loop,
                     delays=retries.delays(),
@@ -915,7 +913,7 @@ class AudioDownloader:
         self,
         info: dict[str, Any],
         dl_dir: Path,
-        cache_id: str | None = None,
+        cache_key: str | None = None,
     ) -> DownloadResult:
         """Build a DownloadResult from a yt-dlp info_dict.
 
@@ -923,8 +921,9 @@ class AudioDownloader:
                    into. The kept file is moved out to the canonical
                    ``{download_dir}/{id}.{ext}`` path so the cache layer and the
                    handler see the same flat location as before.
-        cache_id — if provided, used as result.video_id (our cache key).
-                   The yt-dlp info['id'] is still used to locate the file on disk.
+        cache_key — the URL's cache key, reported as result.video_id (see
+                    :func:`_track_key`). yt-dlp's info['id'] still locates the
+                    file on disk.
         """
         ydl_id = info.get("id", "")
         # Validate yt-dlp's ID first — it is used for filesystem operations
@@ -951,8 +950,7 @@ class AudioDownloader:
             self._cleanup_partials(ydl_id)
             raise FileTooLargeError(file_size, self._max_file_size_bytes)
 
-        # The result's video_id is the cache key: caller override or yt-dlp ID
-        result_id = cache_id if cache_id is not None else ydl_id
+        result_id = _track_key(cache_key, ydl_id)
 
         artist = info.get("uploader") or info.get("channel") or None
 
@@ -1062,11 +1060,11 @@ class AudioDownloader:
     # Cleanup helpers
     # ------------------------------------------------------------------
 
-    def _cleanup_partials(self, yt_id: str | None) -> None:
-        """Remove any partial files for *yt_id* from the flat download_dir."""
-        if not yt_id:
+    def _cleanup_partials(self, track_id: str | None) -> None:
+        """Remove any partial files for *track_id* from the flat download_dir."""
+        if not track_id:
             return
-        for path in self._download_dir.glob(f"{yt_id}.*"):
+        for path in self._download_dir.glob(f"{track_id}.*"):
             with contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
 
