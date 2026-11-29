@@ -21,8 +21,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
-# (start_seconds, title)
-Chapter = tuple[int, str]
+from src.chapter_types import Chapter, Chapters
 
 # Limits. Total volume is bounded by MAX_INPUT_CHARS and MAX_CHAPTERS; the
 # per-title cap exists because one entry has to fit on a chapter page by itself.
@@ -108,9 +107,7 @@ def _parse_line(line: str) -> Chapter:
     return _seconds(match), title
 
 
-def parse_timestamps(
-    text: str, duration_seconds: int | None = None
-) -> tuple[Chapter, ...]:
+def parse_timestamps(text: str, duration_seconds: int | None = None) -> Chapters:
     """Parse a pasted timestamp block into chapters.
 
     Starts must be strictly increasing: a list that jumps backwards is a paste

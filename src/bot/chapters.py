@@ -22,10 +22,9 @@ import logging
 
 from src.bot.captions import _normalize_chapters
 from src.cache.base import CacheBackend
+from src.chapter_types import Chapters
 
 logger = logging.getLogger(__name__)
-
-Chapters = tuple[tuple[int, str], ...]
 
 
 class TrackChapters:

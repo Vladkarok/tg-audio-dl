@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from src.cache.base import validate_video_id
-from src.downloader.client import Chapter
+from src.chapter_types import Chapter, Chapters
 from src.utils.sanitize import clean_title
 
 _CAPTION_MAX = 1024
@@ -64,7 +64,7 @@ def _format_timestamp(seconds: int) -> str:
     return f"{m}:{s:02d}"
 
 
-def _normalize_chapters(chapters: tuple[Chapter, ...]) -> tuple[Chapter, ...]:
+def _normalize_chapters(chapters: Chapters) -> Chapters:
     """Strip whitespace, drop empty names, deduplicate start times (first wins)."""
     seen: set[int] = set()
     result: list[Chapter] = []
@@ -78,7 +78,7 @@ def _normalize_chapters(chapters: tuple[Chapter, ...]) -> tuple[Chapter, ...]:
 
 
 def _build_index_messages(
-    chapters: tuple[Chapter, ...],
+    chapters: Chapters,
     header: str,
     include_timestamps: bool = False,
     max_length: int = _MESSAGE_MAX,
@@ -118,7 +118,7 @@ def _build_index_messages(
 
 def _build_caption_result(
     title: str,
-    chapters: tuple[Chapter, ...] | None,
+    chapters: Chapters | None,
 ) -> CaptionResult:
     """Build caption + optional chapter-index follow-up messages.
 
@@ -249,7 +249,7 @@ def _pack_chapter_page_entries(
 
 def _build_chapter_pages(
     title: str,
-    chapters: tuple[Chapter, ...],
+    chapters: Chapters,
 ) -> tuple[ChapterPage, ...]:
     """Build compact, lossless chapter caption pages for inline navigation."""
     normalized = _normalize_chapters(chapters)
@@ -320,7 +320,7 @@ def _build_chapter_pages_markup(
 
 def _build_audio_message(
     title: str,
-    chapters: tuple[Chapter, ...] | None,
+    chapters: Chapters | None,
     video_id: str | None,
     *,
     paginate: bool,
