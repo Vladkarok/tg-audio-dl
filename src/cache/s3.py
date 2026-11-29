@@ -25,6 +25,11 @@ logger = logging.getLogger(__name__)
 _S3_KEY_PREFIX = "audio/"
 _PROBE_KEY = f"{_S3_KEY_PREFIX}.probe-sentinel"
 
+# The error codes that mean "no such object". HEAD answers a bare "404" (it has
+# no body to carry a code); GET answers "NoSuchKey". Anything else is a real
+# failure: a permissions problem or an outage, never an absence.
+_NOT_FOUND_CODES = frozenset({"404", "NoSuchKey"})
+
 # Audio extensions to probe when the extension is unknown, in priority order
 _AUDIO_EXTENSIONS = (".m4a", ".opus", ".webm", ".mp3", ".ogg")
 
@@ -69,8 +74,7 @@ class S3Cache(CacheBackend):
                 self._client.head_object(Bucket=self._bucket, Key=key)
                 return key
             except ClientError as exc:
-                error_code = exc.response.get("Error", {}).get("Code", "")
-                if error_code in ("404", "NoSuchKey"):
+                if self._extract_error(exc)[0] in _NOT_FOUND_CODES:
                     continue
                 # Unexpected error — stop probing
                 raise
@@ -102,8 +106,7 @@ class S3Cache(CacheBackend):
             try:
                 self._client.head_object(Bucket=self._bucket, Key=_PROBE_KEY)
             except ClientError as exc:
-                code = exc.response.get("Error", {}).get("Code", "")
-                if code in ("404", "NoSuchKey"):
+                if self._extract_error(exc)[0] in _NOT_FOUND_CODES:
                     return  # bucket reachable; key simply doesn't exist
                 raise  # 403 AccessDenied or unexpected error
 
@@ -134,7 +137,7 @@ class S3Cache(CacheBackend):
             return await _run_blocking(_download)
         except ClientError as exc:
             code, msg = self._extract_error(exc)
-            if code in ("404", "NoSuchKey"):
+            if code in _NOT_FOUND_CODES:
                 return None
             logger.warning(
                 "S3Cache.get failed for %s: code=%s msg=%s", video_id, code, msg
