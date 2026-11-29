@@ -30,6 +30,7 @@ from src.chapter_types import Chapter, Chapters
 _CAPTION_MAX = 1024
 _MESSAGE_MAX = 4096
 _TITLE_PREFIX = "🎵 "
+_ELLIPSIS = "…"
 
 
 @dataclass(frozen=True)
@@ -130,9 +131,30 @@ def _display_title(title: str) -> str:
 
     One line because :func:`caption_title` reads the title back from the
     first line of the caption: an embedded newline would make the rebuilt
-    pages differ from the ones that were sent.
+    pages differ from the ones that were sent. Fitting it to a caption here
+    bounds every title line and index header built from it.
     """
-    return " ".join(title.split()) or "Untitled"
+    collapsed = " ".join(title.split()) or "Untitled"
+    return _fit("", collapsed, _CAPTION_MAX - len(_TITLE_PREFIX))
+
+
+def _fit(prefix: str, text: str, limit: int) -> str:
+    """``prefix + text`` within *limit* characters, *text* cut with an ellipsis.
+
+    The one rule for a line too long for where it goes, shared by the index
+    messages and the chapter pages so both treat an over-long chapter title
+    alike. Only *text* is shortened: the prefix holds the timestamp and the
+    number, and a chapter never loses its timestamp. When not even the prefix
+    and an ellipsis fit, the prefix comes back alone and may exceed *limit*;
+    a caller that cannot rule that out checks the length.
+    """
+    line = prefix + text
+    if len(line) <= limit:
+        return line
+    room = limit - len(prefix) - len(_ELLIPSIS)
+    if room < 1:
+        return prefix
+    return prefix + text[:room].rstrip() + _ELLIPSIS
 
 
 # ---------------------------------------------------------------------------
@@ -177,7 +199,7 @@ def _inline_caption(title: str, chapters: Chapters) -> str | None:
     """The title and the whole list in one caption, or None if it overflows."""
     title_line = _TITLE_PREFIX + title
     if not chapters:
-        return title_line[:_CAPTION_MAX]
+        return title_line
     lines = [f"{format_timestamp(s)} {name}" for s, name in chapters]
     caption = title_line + "\n\n" + "\n".join(lines)
     return caption if len(caption) <= _CAPTION_MAX else None
@@ -216,7 +238,7 @@ def _tiered(title: str, chapters: Chapters) -> AudioMessage:
     numbered = "\n".join(
         f"{format_timestamp(s)} {i}" for i, (s, _) in enumerate(chapters, 1)
     )
-    named = [f"{i} - {name}" for i, (_, name) in enumerate(chapters, 1)]
+    named = [(f"{i} - ", name) for i, (_, name) in enumerate(chapters, 1)]
 
     with_title = f"{title_line}\n\n{numbered}"
     if len(with_title) <= _CAPTION_MAX:
@@ -227,23 +249,26 @@ def _tiered(title: str, chapters: Chapters) -> AudioMessage:
         return AudioMessage.indexed(numbered, _index_messages(header, named))
 
     timed = [
-        f"{format_timestamp(s)} {i} - {name}" for i, (s, name) in enumerate(chapters, 1)
+        (f"{format_timestamp(s)} {i} - ", name)
+        for i, (s, name) in enumerate(chapters, 1)
     ]
     header = f"{title_line}\n\n📋 All chapters:"
-    return AudioMessage.indexed(
-        title_line[:_CAPTION_MAX], _index_messages(header, timed)
-    )
+    return AudioMessage.indexed(title_line, _index_messages(header, timed))
 
 
-def _index_messages(header: str, lines: Sequence[str]) -> tuple[str, ...]:
-    """Pack *header*, then *lines* in order, into messages within Telegram's limit.
+def _index_messages(header: str, entries: Sequence[tuple[str, str]]) -> tuple[str, ...]:
+    """Pack *header*, then each ``(prefix, name)`` entry, into index messages.
 
-    A line is never split across two messages.
+    Every message fits Telegram's limit. An entry is never split across two
+    messages; one too long for a message by itself is shortened by
+    :func:`_fit`. The header is bounded by the fitted title and a prefix is a
+    timestamp and a number, so no line can exceed the limit.
     """
     messages: list[str] = []
     current = [header]
     length = len(header)
-    for line in lines:
+    for prefix, name in entries:
+        line = _fit(prefix, name, _MESSAGE_MAX)
         if length + 1 + len(line) > _MESSAGE_MAX:
             messages.append("\n".join(current))
             current, length = [line], len(line)
@@ -290,7 +315,7 @@ def _pages(title: str, chapters: Chapters) -> tuple[ChapterPage, ...]:
     """Pages for an already normalised title and chapter list."""
     if not chapters:
         return ()
-    lines = [f"{format_timestamp(start)} - {name}" for start, name in chapters]
+    entries = [(f"{format_timestamp(start)} - ", name) for start, name in chapters]
 
     # Each header holds its page's label and the page count, which depend on
     # how the entries pack, and the room left for a body depends on the
@@ -298,8 +323,8 @@ def _pages(title: str, chapters: Chapters) -> tuple[ChapterPage, ...]:
     # changing. Repacking can move labels either way, so the tries are
     # bounded; one more than the entries lets a single entry settle too.
     body_max = _CHAPTER_PAGE_BODY_MAX
-    for _ in range(len(lines) + 1):
-        packed = _pack_pages(lines, body_max)
+    for _ in range(len(entries) + 1):
+        packed = _pack_pages(entries, body_max)
         if packed is None:
             return ()
         total = len(packed)
@@ -324,18 +349,22 @@ def _pages(title: str, chapters: Chapters) -> tuple[ChapterPage, ...]:
     return ()
 
 
-def _pack_pages(lines: Sequence[str], body_max: int) -> list[_PackedPage] | None:
-    """Pack entry lines, in order, into bodies of at most *body_max* characters.
+def _pack_pages(
+    entries: Sequence[tuple[str, str]], body_max: int
+) -> list[_PackedPage] | None:
+    """Pack ``(prefix, name)`` entries, in order, into bodies of *body_max* or less.
 
-    An entry is never split across pages. Chapter numbers are positions in
-    *lines*, so the labels cannot drift from the entries. Returns None when an
-    entry does not fit a body by itself.
+    An entry is never split across pages; one too long for a page by itself
+    is shortened by :func:`_fit`. Chapter numbers are positions in *entries*,
+    so the labels cannot drift from them. Returns None only when a body is
+    too small for even a timestamp.
     """
     pages: list[_PackedPage] = []
     current: list[str] = []
     length = 0
     first = 1
-    for number, line in enumerate(lines, start=1):
+    for number, (prefix, name) in enumerate(entries, start=1):
+        line = _fit(prefix, name, body_max)
         if len(line) > body_max:
             return None
         if current and length + 1 + len(line) > body_max:
@@ -343,7 +372,7 @@ def _pack_pages(lines: Sequence[str], body_max: int) -> list[_PackedPage] | None
             first, current, length = number, [], 0
         length += len(line) + (1 if current else 0)
         current.append(line)
-    pages.append(_PackedPage(first, len(lines), tuple(current)))
+    pages.append(_PackedPage(first, len(entries), tuple(current)))
     return pages
 
 

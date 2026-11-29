@@ -24,12 +24,12 @@ import unicodedata
 from src.chapter_types import Chapter, Chapters
 
 # Limits. Total volume is bounded by MAX_INPUT_CHARS and MAX_CHAPTERS; the
-# per-title cap exists because one entry has to fit on a chapter page by itself.
-# The hard ceiling there is _CHAPTER_PAGE_BODY_MAX (970) minus the timestamp
-# prefix: overshoot it and _build_chapter_pages gives up, killing pagination for
-# the whole track rather than just that line. 300 leaves room for three entries
-# per page while still accepting the most verbose real tracklist entries
-# ("Artist feat. Someone - Title (Extended Club Mix) [Label 2019]" and longer).
+# per-title cap exists so a hand-entered title is always shown whole. A chapter
+# page body holds 970 characters including the timestamp prefix, and an entry
+# longer than that is cut with an ellipsis: fine for an uploader's title, but a
+# curator typed this one and should see it as typed. 300 leaves room for three
+# entries per page while still accepting the most verbose real tracklist
+# entries ("Artist feat. Someone - Title (Extended Club Mix) [Label 2019]").
 MAX_CHAPTERS = 300
 MAX_TITLE_CHARS = 300
 MAX_INPUT_CHARS = 20_000

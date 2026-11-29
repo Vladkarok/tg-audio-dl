@@ -308,9 +308,6 @@ class TestChapterPages:
         assert "1:00 - Next" in pages[1].caption
         assert long_name not in pages[1].caption
 
-    def test_a_single_entry_that_cannot_fit_gives_no_pages(self) -> None:
-        assert build_chapter_pages("Full Track Title", ((0, "A" * 970),)) == ()
-
     @pytest.mark.parametrize("n", [15, 60, 300])
     def test_every_chapter_is_on_exactly_one_page(self, n: int) -> None:
         chapters = tuple((i * 60, f"Track {i:03d} " + "a" * 40) for i in range(n))
@@ -345,6 +342,77 @@ class TestChapterPages:
         assert build_chapter_pages(caption_title(pages[0].caption) or "", OVERFLOW) == (
             pages
         )
+
+
+class TestOverLongEntries:
+    """One rule in both packers: an entry too long for where it goes is cut
+    with an ellipsis, and its timestamp is never dropped (#47)."""
+
+    # yt-dlp chapter titles are unbounded; only hand-entered ones are capped.
+    HUGE = ((0, "Short"), (60, "N" * 5000), (120, "S2"))
+
+    def test_the_index_cuts_the_entry_to_fit_a_message(self) -> None:
+        message = _tiered("Pod", self.HUGE)
+        _assert_within_limits(message)
+        _assert_every_timestamp_shown(message, self.HUGE)
+        lines = "\n".join(message.index_messages).splitlines()
+        cut = next(line for line in lines if line.startswith("2 - N"))
+        assert cut.endswith("…")
+        assert len(cut) == MESSAGE_MAX
+        assert "3 - S2" in lines
+
+    def test_the_index_cuts_a_timed_entry_without_losing_its_timestamp(self) -> None:
+        chapters = tuple((i * 60, f"Chapter {i}") for i in range(150))
+        chapters = (*chapters[:70], (70 * 60, "N" * 5000), *chapters[71:])
+        message = _tiered("Podcast", chapters)
+        assert _tier(message, "Podcast") == 4
+        _assert_within_limits(message)
+        _assert_every_timestamp_shown(
+            AudioMessage.plain("\n".join(message.index_messages)), chapters
+        )
+
+    def test_a_page_cuts_the_entry_to_fit_its_body(self) -> None:
+        pages = build_chapter_pages("Full Track Title", ((0, "A" * 970),))
+        assert len(pages) == 1
+        line = pages[0].caption.splitlines()[-1]
+        assert line.startswith("0:00 - AAA")
+        assert line.endswith("…")
+        assert len(pages[0].caption) <= CAPTION_MAX
+
+    def test_pages_are_still_built_for_the_input_the_index_cuts(self) -> None:
+        """Before, the page packer gave up on this list and the index packer
+        sent a 5004-character message; now both shorten the same entry."""
+        message = build_audio_message("Pod", self.HUGE, VID, paginate=True)
+        assert message.index_messages == ()
+        pages = build_chapter_pages("Pod", self.HUGE)
+        assert pages
+        for page in pages:
+            assert len(page.caption) <= CAPTION_MAX
+        body = "\n".join(page.caption for page in pages)
+        for start, _ in self.HUGE:
+            assert f"{format_timestamp(start)} - " in body
+        assert message.caption == pages[0].caption
+
+    def test_a_tight_page_body_still_keeps_every_timestamp(self) -> None:
+        """A long title leaves little room for the body; names are cut harder,
+        timestamps stay."""
+        title = "T" * 880
+        chapters = tuple((i * 3600, "N" * 200) for i in range(5))
+        pages = build_chapter_pages(title, chapters)
+        assert pages
+        body = "\n".join(page.caption for page in pages)
+        for start, _ in chapters:
+            assert f"{format_timestamp(start)} - N" in body
+        for page in pages:
+            assert len(page.caption) <= CAPTION_MAX
+
+    def test_an_over_long_title_is_cut_once_for_every_layout(self) -> None:
+        title = "T" * 5000
+        for chapters in (None, tuple((i * 60, "Ch") for i in range(130))):
+            message = _tiered(title, chapters)
+            _assert_within_limits(message)
+            assert message.caption.startswith("🎵 TTT")
+            assert message.caption.splitlines()[0].endswith("…")
 
 
 class TestPageButtons:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from src.bot.captions import build_chapter_pages
 from src.bot.timestamps import (
     MAX_CHAPTERS,
     MAX_INPUT_CHARS,
@@ -140,34 +141,29 @@ class TestSanitisation:
 
 
 class TestTitleLengthCeiling:
-    """The cap exists so one entry always fits on a chapter page by itself."""
+    """The cap exists so a hand-entered title is never cut on a chapter page."""
 
     def test_longest_allowed_title_is_accepted(self):
         title = "A" * MAX_TITLE_CHARS
         assert parse_timestamps(f"0:00 {title}") == ((0, title),)
 
-    def test_worst_case_entry_fits_a_page_body(self):
+    def test_worst_case_entry_is_shown_whole(self):
         """The binding case is the longest legal timestamp, not a short one:
         999:59:59 renders a 9-char prefix plus " - ", so a cap that passes with
-        0:00 can still make build_chapter_pages give up here — and that kills
-        navigation for the whole track, not just the offending line."""
-        from src.bot.captions import _CHAPTER_PAGE_BODY_MAX, format_timestamp
-
-        longest_prefix = f"{format_timestamp(999 * 3600 + 59 * 60 + 59)} - "
-        assert len(longest_prefix) == 12
-        assert len(longest_prefix) + MAX_TITLE_CHARS <= _CHAPTER_PAGE_BODY_MAX
+        0:00 could still get the title cut here."""
+        title = "A" * MAX_TITLE_CHARS
+        start = 999 * 3600 + 59 * 60 + 59
+        pages = build_chapter_pages("Long Mix", ((start, title),))
+        assert f"999:59:59 - {title}" in pages[0].caption.splitlines()
 
     def test_longest_allowed_title_still_paginates(self):
         """The same bound, exercised end to end through the real renderer."""
-        from src.bot.captions import build_chapter_pages
-
         title = "A" * MAX_TITLE_CHARS
         chapters = parse_timestamps(
             "\n".join(f"{h}:59:59 {title}" for h in range(1, 11))
         )
         pages = build_chapter_pages("Long Mix", chapters)
         assert pages, "maximum-length titles must still be paginatable"
-        # Every entry must survive into the pages; silent dropping would make
-        # the assertion above meaningless.
+        # Every entry must survive whole into the pages.
         rendered = "".join(page.caption for page in pages)
         assert rendered.count(title) == len(chapters)
