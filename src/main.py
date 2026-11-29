@@ -32,7 +32,7 @@ from src.bot.handlers import (
     handle_timestamps,
     handle_url,
 )
-from src.cache import CompositeCache, create_cache
+from src.cache import create_cache
 from src.cache.disk import cleanup_stale_tmp
 from src.config import Settings, describe_validation_error, get_settings
 from src.downloader.client import AudioDownloader
@@ -374,18 +374,20 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
     cache = create_cache(settings)
     application.bot_data["cache"] = cache
 
-    # Validate S3 credentials at startup — fail fast rather than silently
-    # degrading on the first cache operation hours later.
-    if settings.S3_ENABLED and isinstance(cache, CompositeCache):
-        _log = logging.getLogger(__name__)
-        try:
-            await cache.s3.probe()
-            _log.info("S3 bucket access verified: %s", settings.S3_BUCKET)
-        except Exception as exc:
-            _log.error(
-                "S3 access check failed — verify credentials and bucket name: %s", exc
-            )
-            raise
+    # Check a remote tier (S3) at startup: fail fast rather than silently
+    # degrading on the first cache operation hours later. A disk-only cache
+    # has nothing to check.
+    _log = logging.getLogger(__name__)
+    try:
+        await cache.probe()
+    except Exception as exc:
+        _log.error(
+            "Cache access check failed — verify the S3 credentials and bucket: %s",
+            exc,
+        )
+        raise
+    if settings.S3_ENABLED:
+        _log.info("S3 bucket access verified: %s", settings.S3_BUCKET)
 
     if settings.COOKIES_FILE is not None:
         _keep_cookie_jar_private(Path(settings.COOKIES_FILE))

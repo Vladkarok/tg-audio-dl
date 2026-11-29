@@ -8,12 +8,13 @@ track. Not "video", because half the sources are not videos.
 
 **Cache key** — the id a track is stored under. A YouTube video id, or a
 `sc_<slug>` for SoundCloud, whose numeric id yt-dlp only reveals after a
-download. `ParsedURL.video_id` carries it, and it is `None` for a playlist and
+download. `ParsedURL.cache_key` names it, and it is `None` for a playlist and
 for a short link that has not been resolved yet.
 
 **Sidecar** — a small file stored next to a cached track: its Telegram
-`file_id`, the uploader's chapters, or hand-entered chapters. Sidecars are
-disk-only, even when S3 is enabled.
+`file_id`, the uploader's chapters, or hand-entered chapters. With S3 enabled,
+only the uploader's chapters also get a copy in S3; the `file_id` belongs to
+one bot, and hand-entered chapters stay on disk.
 
 **Chapters** — a list of `(start_second, title)`. A track has up to two sets:
 

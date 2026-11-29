@@ -5,7 +5,7 @@ Progress hooks are bridged from yt-dlp's sync callback to an async callback via
 asyncio.run_coroutine_threadsafe.
 
 Security notes:
-- track_id (cache key) is validated against _TRACK_ID_RE before use.
+- track_id (cache key) is validated with is_cache_key before use.
 - Output template uses %(id)s — yt-dlp controls the filename; no user input
   reaches the filesystem path directly.
 - URLs are passed to YoutubeDL() Python API only; never to a shell subprocess.
@@ -59,6 +59,7 @@ from src.downloader.url_parser import (
     parse_platform_url,
 )
 from src.utils.keyed_lock import KeyedLock
+from src.utils.media_files import AUDIO_EXTENSIONS, is_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -66,15 +67,11 @@ logger = logging.getLogger(__name__)
 # Public data models
 # ---------------------------------------------------------------------------
 
-# Accepts YouTube 11-char IDs, SoundCloud numeric IDs, and sc_slug cache keys
-_TRACK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-
-# Audio file discovery. The preferred extensions are tried by exact name first.
-# The glob fallback then accepts any remaining file EXCEPT a known sidecar — a
-# denylist (not an audio allowlist) so unusual but legitimate audio containers
-# yt-dlp may emit (weba, m4b, alac, …) are never wrongly rejected, while
-# thumbnails / metadata / partial files are.
-_PREFERRED_AUDIO_EXTS: tuple[str, ...] = ("m4a", "webm", "opus", "mp3", "ogg")
+# Audio file discovery. The cache's audio extensions are tried by exact name
+# first. The glob fallback then accepts any remaining file EXCEPT a known
+# sidecar, so an unusual audio container yt-dlp may emit (a SoundCloud original
+# in .wav or .aiff, say) is still sent. The cache refuses to store such a file,
+# since no lookup would find it again, and the track goes out uncached.
 _SIDECAR_EXTS: frozenset[str] = frozenset(
     {
         "jpg",
@@ -542,7 +539,7 @@ class AudioDownloader:
                 ) from exc
 
         ydl_id = info.get("id", "")
-        if not _TRACK_ID_RE.fullmatch(ydl_id):
+        if not is_cache_key(ydl_id):
             raise DownloadError(f"yt-dlp returned unexpected video id: {ydl_id!r}")
 
         result_id = _track_key(parsed_url.cache_key, ydl_id)
@@ -788,14 +785,14 @@ class AudioDownloader:
 
             if platform == Platform.SOUNDCLOUD:
                 # SoundCloud flat entries carry a numeric `id` that would be
-                # mistaken for a YouTube video ID (it matches _TRACK_ID_RE) and
+                # mistaken for a YouTube video ID (it is a valid cache key) and
                 # turned into a youtube.com/watch URL. Always download by URL.
                 entry_ref = entry.get("url") or entry.get("webpage_url") or ""
                 if not entry_ref.startswith(("http://", "https://")):
                     continue
             else:
                 entry_ref = entry.get("id") or entry.get("url", "")
-                if not entry_ref or not _TRACK_ID_RE.fullmatch(entry_ref):
+                if not entry_ref or not is_cache_key(entry_ref):
                     # id is a full URL (non-YouTube fallback) — use url field
                     entry_url = entry.get("url", "")
                     if entry_url.startswith(("http://", "https://")):
@@ -944,7 +941,7 @@ class AudioDownloader:
         """
         ydl_id = info.get("id", "")
         # Validate yt-dlp's ID first — it is used for filesystem operations
-        if not _TRACK_ID_RE.fullmatch(ydl_id):
+        if not is_cache_key(ydl_id):
             raise DownloadError(f"yt-dlp returned unexpected video id: {ydl_id!r}")
 
         # File on disk always uses yt-dlp's own ID. Look inside the per-download
@@ -996,14 +993,14 @@ class AudioDownloader:
     def _find_audio_file(self, ydl_id: str, *search_dirs: Path) -> Path:
         """Locate the downloaded audio file for *ydl_id* in *search_dirs*.
 
-        Directories are searched in order; within each, preferred extensions are
-        tried by exact name first, then a glob fallback accepts any remaining
-        file that is not a known sidecar (``.jpg`` thumbnail, ``.info.json``,
-        ``.part``) — these must never be mistaken for the audio.
+        Directories are searched in order; within each, the cache's audio
+        extensions are tried by exact name first, then a glob fallback accepts
+        any remaining file that is not a known sidecar (``.jpg`` thumbnail,
+        ``.info.json``, ``.part``) — these must never be mistaken for the audio.
         """
         for directory in search_dirs:
-            for ext in _PREFERRED_AUDIO_EXTS:
-                candidate = directory / f"{ydl_id}.{ext}"
+            for ext in AUDIO_EXTENSIONS:
+                candidate = directory / f"{ydl_id}{ext}"
                 if candidate.exists():
                     return candidate
 

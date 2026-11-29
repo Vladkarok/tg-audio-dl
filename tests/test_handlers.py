@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import logging
 import sys
 import time
 from pathlib import Path
@@ -818,6 +819,31 @@ class TestHandleRedownload:
         downloader.download.assert_called_once()
         # cache.exists must NOT be consulted (we force redownload)
         cache.exists.assert_not_called()
+
+    async def test_a_partial_eviction_is_logged(self, caplog):
+        """The kept hand-entered chapters will show on the fresh download."""
+        from src.bot.handlers import _evict_for_redownload
+        from src.cache.base import Eviction
+
+        cache = MagicMock()
+        cache.evict = AsyncMock(return_value=Eviction.PARTIAL)
+
+        with caplog.at_level(logging.WARNING, logger="src.bot.handlers"):
+            await _evict_for_redownload(cache, "dQw4w9WgXcQ")
+
+        assert "kept its hand-entered chapters" in caplog.text
+
+    async def test_a_complete_eviction_is_quiet(self, caplog):
+        from src.bot.handlers import _evict_for_redownload
+        from src.cache.base import Eviction
+
+        cache = MagicMock()
+        cache.evict = AsyncMock(return_value=Eviction.COMPLETE)
+
+        with caplog.at_level(logging.WARNING, logger="src.bot.handlers"):
+            await _evict_for_redownload(cache, "dQw4w9WgXcQ")
+
+        assert caplog.text == ""
 
     async def test_redownload_replies_usage_when_no_url(self):
         """/redownload without a URL tells the user how to use it."""

@@ -1,13 +1,16 @@
 """Tests for src/cache/disk.py — Phase 3."""
 
 import asyncio
+import os
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from src.cache.base import EntryTooLargeError
 from src.cache.disk import DiskCache
+from src.utils.media_files import InvalidCacheKeyError
 
 
 @pytest.fixture
@@ -164,6 +167,69 @@ class TestDiskCacheLRUEviction:
         assert after >= before, "access time should be updated after get()"
 
 
+class TestPutNeverReturnsAMissingPath:
+    """put's caller sends the path it gets back, so it must still exist (#55)."""
+
+    async def test_a_file_larger_than_the_budget_is_refused_up_front(
+        self, tmp_path: Path
+    ) -> None:
+        cache = DiskCache(cache_dir=tmp_path / "cache", max_size_bytes=100)
+        kept = tmp_path / "AAAAAAAAAAA.m4a"
+        kept.write_bytes(b"K" * 50)
+        await cache.put("AAAAAAAAAAA", kept)
+        big = tmp_path / "big.m4a"
+        big.write_bytes(b"B" * 101)
+
+        with pytest.raises(EntryTooLargeError):
+            await cache.put("BBBBBBBBBBB", big)
+
+        assert big.exists(), "the caller can still send the file uncached"
+        assert await cache.exists("BBBBBBBBBBB") is False
+        assert await cache.exists("AAAAAAAAAAA") is True, "nothing evicted for it"
+
+    async def test_a_file_exactly_the_budget_is_stored(self, tmp_path: Path) -> None:
+        cache = DiskCache(cache_dir=tmp_path / "cache", max_size_bytes=100)
+        src = tmp_path / "src.m4a"
+        src.write_bytes(b"X" * 100)
+
+        stored = await cache.put("AAAAAAAAAAA", src)
+
+        assert stored.exists()
+
+    async def test_a_failing_eviction_still_returns_the_stored_file(
+        self, tmp_path: Path, source_file: Path
+    ) -> None:
+        """The file has moved by then, so raising would leave the caller's
+        fallback pointing at a source path that is gone."""
+        cache = DiskCache(cache_dir=tmp_path / "cache", max_size_bytes=10**9)
+
+        with patch.object(cache, "evict_lru_if_needed", side_effect=OSError("io")):
+            stored = await cache.put("dQw4w9WgXcQ", source_file)
+
+        assert stored.exists()
+        assert not source_file.exists()
+
+    async def test_the_new_file_outlives_entries_read_while_it_downloaded(
+        self, tmp_path: Path
+    ) -> None:
+        """A long download keeps the atime it was created with. It must not be
+        the victim of the eviction its own put triggers."""
+        cache = DiskCache(cache_dir=tmp_path / "cache", max_size_bytes=150)
+        recent = tmp_path / "AAAAAAAAAAA.m4a"
+        recent.write_bytes(b"A" * 100)
+        await cache.put("AAAAAAAAAAA", recent)
+        await cache.get("AAAAAAAAAAA")
+        slow = tmp_path / "BBBBBBBBBBB.m4a"
+        slow.write_bytes(b"B" * 100)
+        hour_ago = time.time() - 3600
+        os.utime(slow, (hour_ago, hour_ago))
+
+        stored = await cache.put("BBBBBBBBBBB", slow)
+
+        assert stored.exists()
+        assert await cache.exists("AAAAAAAAAAA") is False
+
+
 # ---------------------------------------------------------------------------
 # Security: video_id validation
 # ---------------------------------------------------------------------------
@@ -184,7 +250,7 @@ class TestDiskCacheVideoIdValidation:
     async def test_put_rejects_invalid_video_id(
         self, disk_cache: DiskCache, source_file: Path, bad_id: str
     ) -> None:
-        with pytest.raises(ValueError, match="Invalid video_id"):
+        with pytest.raises(InvalidCacheKeyError):
             await disk_cache.put(bad_id, source_file)
 
     @pytest.mark.parametrize(
@@ -198,7 +264,7 @@ class TestDiskCacheVideoIdValidation:
     async def test_get_rejects_invalid_video_id(
         self, disk_cache: DiskCache, bad_id: str
     ) -> None:
-        with pytest.raises(ValueError, match="Invalid video_id"):
+        with pytest.raises(InvalidCacheKeyError):
             await disk_cache.get(bad_id)
 
     @pytest.mark.parametrize(
@@ -253,12 +319,12 @@ class TestDiskCacheFileId:
 
     async def test_get_file_id_rejects_invalid_video_id(self, tmp_path: Path) -> None:
         cache = DiskCache(tmp_path, max_size_bytes=10**9)
-        with pytest.raises(ValueError):
+        with pytest.raises(InvalidCacheKeyError):
             await cache.get_file_id("../evil")
 
     async def test_store_file_id_rejects_invalid_video_id(self, tmp_path: Path) -> None:
         cache = DiskCache(tmp_path, max_size_bytes=10**9)
-        with pytest.raises(ValueError):
+        with pytest.raises(InvalidCacheKeyError):
             await cache.store_file_id("../evil", "some_id")
 
     async def test_total_size_excludes_fid_files(self, tmp_path: Path) -> None:

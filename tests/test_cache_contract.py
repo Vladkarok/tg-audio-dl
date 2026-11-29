@@ -1,8 +1,8 @@
 """Behaviour every CacheBackend adapter that callers see must share.
 
-DiskCache is the production adapter; InMemoryCache stands in for it in the
-handler tests. Running one set of checks against both keeps the stand-in
-honest.
+DiskCache and CompositeCache are the production adapters; InMemoryCache stands
+in for them in the handler tests. Running one set of checks against all three
+keeps the stand-in honest. CompositeCache runs with a FakeRemoteTier behind it.
 """
 
 from __future__ import annotations
@@ -12,9 +12,16 @@ from pathlib import Path
 
 import pytest
 
-from src.cache.base import CacheBackend
+from src.cache import CompositeCache
+from src.cache.base import CacheBackend, Eviction
 from src.cache.disk import DiskCache
 from src.cache.memory import InMemoryCache
+from src.utils.media_files import (
+    AUDIO_EXTENSIONS,
+    InvalidCacheKeyError,
+    UnsupportedAudioError,
+)
+from tests.fakes import FakeRemoteTier
 
 VID = "dQw4w9WgXcQ"
 CHAPTERS = ((0, "Intro"), (90, "Verse"))
@@ -28,14 +35,21 @@ def _memory(tmp_path: Path) -> CacheBackend:
     return InMemoryCache()
 
 
-@pytest.fixture(params=[_disk, _memory], ids=["disk", "memory"])
+def _composite(tmp_path: Path) -> CacheBackend:
+    disk = DiskCache(cache_dir=tmp_path / "cache", max_size_bytes=10**9)
+    return CompositeCache(disk=disk, s3=FakeRemoteTier(tmp_path / "remote_tmp"))
+
+
+@pytest.fixture(
+    params=[_disk, _memory, _composite], ids=["disk", "memory", "composite"]
+)
 def cache(request: pytest.FixtureRequest, tmp_path: Path) -> CacheBackend:
     factory: Callable[[Path], CacheBackend] = request.param
     return factory(tmp_path)
 
 
-def _audio(tmp_path: Path, data: bytes = b"audio") -> Path:
-    src = tmp_path / "incoming" / f"{VID}.m4a"
+def _audio(tmp_path: Path, data: bytes = b"audio", ext: str = ".m4a") -> Path:
+    src = tmp_path / "incoming" / f"{VID}{ext}"
     src.parent.mkdir(parents=True, exist_ok=True)
     src.write_bytes(data)
     return src
@@ -93,7 +107,7 @@ async def test_evict_clears_audio_and_every_sidecar(
     await cache.store_chapters(VID, CHAPTERS)
     await cache.store_manual_chapters(VID, CHAPTERS)
 
-    await cache.evict(VID)
+    assert await cache.evict(VID) is Eviction.COMPLETE
 
     assert await cache.exists(VID) is False
     assert await cache.get_file_id(VID) is None
@@ -101,8 +115,12 @@ async def test_evict_clears_audio_and_every_sidecar(
     assert await cache.get_manual_chapters(VID) is None
 
 
+async def test_probe_passes_when_the_cache_is_usable(cache: CacheBackend) -> None:
+    await cache.probe()
+
+
 async def test_rejects_an_invalid_video_id(cache: CacheBackend) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(InvalidCacheKeyError):
         await cache.exists("../etc/passwd")
 
 
@@ -114,3 +132,27 @@ async def test_a_failed_put_keeps_the_existing_entry(
         await cache.put(VID, tmp_path / "missing" / f"{VID}.m4a")
     got = await cache.get(VID)
     assert got is not None and got.read_bytes() == b"good"
+
+
+@pytest.mark.parametrize("ext", AUDIO_EXTENSIONS)
+async def test_finds_audio_in_every_container_it_stores(
+    cache: CacheBackend, tmp_path: Path, ext: str
+) -> None:
+    """When put and the lookups kept separate lists, a file in a container only
+    one side knew was stored and then never found again (#30)."""
+    await cache.put(VID, _audio(tmp_path, b"bytes", ext))
+    assert await cache.exists(VID) is True
+    got = await cache.get(VID)
+    assert got is not None and got.suffix == ext
+    assert await cache.total_size_bytes() == len(b"bytes")
+
+
+async def test_refuses_a_container_no_lookup_would_find(
+    cache: CacheBackend, tmp_path: Path
+) -> None:
+    """Storing it would succeed and every later lookup would miss it."""
+    src = _audio(tmp_path, ext=".wav")
+    with pytest.raises(UnsupportedAudioError):
+        await cache.put(VID, src)
+    assert await cache.exists(VID) is False
+    assert src.exists(), "the caller keeps the file, so it can still be sent"
