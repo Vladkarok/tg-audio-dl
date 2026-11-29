@@ -2386,13 +2386,24 @@ class TestEveryCallGetsTheSharedOptions:
         for entry in FAKE_PLAYLIST_ENTRIES:
             _create_fake_m4a(tmp_path, entry["id"])
         captured: list[dict] = []
+        download_flags: list[tuple[bool, bool]] = []  # (is probe, download=)
 
         def fake_ydl_cls(opts):
             captured.append(opts)
             if opts.get("extract_flat"):
-                return _make_ydl_mock(FAKE_FLAT_PLAYLIST_INFO)
-            idx = sum(1 for o in captured if not o.get("extract_flat")) - 1
-            return _make_ydl_mock(FAKE_PLAYLIST_ENTRIES[idx])
+                mock = _make_ydl_mock(FAKE_FLAT_PLAYLIST_INFO)
+            else:
+                idx = sum(1 for o in captured if not o.get("extract_flat")) - 1
+                mock = _make_ydl_mock(FAKE_PLAYLIST_ENTRIES[idx])
+            info = mock.extract_info.return_value
+            is_probe = bool(opts.get("extract_flat"))
+
+            def extract_info(url, download):
+                download_flags.append((is_probe, download))
+                return info
+
+            mock.extract_info.side_effect = extract_info
+            return mock
 
         with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=fake_ydl_cls):
             await self._downloader(tmp_path).download(
@@ -2401,3 +2412,6 @@ class TestEveryCallGetsTheSharedOptions:
         assert len(captured) == 1 + len(FAKE_PLAYLIST_ENTRIES)
         for opts in captured:
             self._assert_shared(opts, tmp_path)
+        # The probe only lists entries; every track really downloads.
+        assert download_flags[0] == (True, False)
+        assert all(flags == (False, True) for flags in download_flags[1:])

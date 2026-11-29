@@ -128,6 +128,14 @@ class TestUnexpectedFailure:
         assert type(error) is DownloadError
         assert error.kind is FailureKind.PERMANENT
 
+    def test_a_quoted_private_title_does_not_hide_a_connection_reset(self) -> None:
+        # classify() would read "Private video" first; the real cause is the reset.
+        error = unexpected_failure(
+            "unexpected error: Connection reset by peer while fetching 'Private video'",
+            context="Download failed",
+        )
+        assert error.kind is FailureKind.TRANSIENT
+
     def test_a_transient_cause_is_still_retried(self) -> None:
         error = unexpected_failure(
             "unexpected error: Connection reset by peer", context="Download failed"

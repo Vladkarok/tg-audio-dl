@@ -92,9 +92,13 @@ def classify(message: str) -> FailureKind:
         return FailureKind.GEO_BLOCKED
     if any(marker in lower for marker in _UNAVAILABLE_MARKERS):
         return FailureKind.UNAVAILABLE
-    if any(marker in lower for marker in _TRANSIENT_MARKERS):
+    if _names_transient_cause(lower):
         return FailureKind.TRANSIENT
     return FailureKind.PERMANENT
+
+
+def _names_transient_cause(lower: str) -> bool:
+    return any(marker in lower for marker in _TRANSIENT_MARKERS)
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +167,6 @@ def unexpected_failure(message: str, *, context: str) -> DownloadError:
     the download through a fallback route. It can still be transient (a raw
     connection reset that escaped yt-dlp's own handling is worth a retry).
     """
-    kind = classify(message)
-    if kind is not FailureKind.TRANSIENT:
-        kind = FailureKind.PERMANENT
+    transient = _names_transient_cause(message.lower())
+    kind = FailureKind.TRANSIENT if transient else FailureKind.PERMANENT
     return DownloadError(f"{context}: {message}", kind=kind)

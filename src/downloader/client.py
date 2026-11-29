@@ -779,9 +779,10 @@ class AudioDownloader:
 
         Every yt-dlp call (download, metadata, playlist probe) goes through
         here, so every failure is classified the same way: see
-        :mod:`src.downloader.failures`. The message is redacted before it is
-        classified or stored, so proxy credentials never reach a log line or
-        the classifier.
+        :mod:`src.downloader.failures`. Our error's message is redacted before
+        it is classified or stored. The original yt-dlp exception stays chained
+        as ``__cause__`` and keeps its own text, so a traceback can still show
+        it.
         """
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
