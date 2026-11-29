@@ -1,5 +1,6 @@
 """Tests for src/config.py - written FIRST (TDD RED phase)."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -465,13 +466,47 @@ class TestCookiesFileValidation:
         s = Settings()
         assert s.COOKIES_FILE is None
 
-    def test_cookies_file_path_is_preserved(self, monkeypatch):
+    def test_cookies_file_path_is_preserved(self, monkeypatch, tmp_path):
+        cookies = tmp_path / "cookies.txt"
+        cookies.write_text("# Netscape HTTP Cookie File\n")
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
-        monkeypatch.setenv("COOKIES_FILE", "/app/cookies.txt")
+        monkeypatch.setenv("COOKIES_FILE", str(cookies))
         from src.config import Settings
 
         s = Settings()
-        assert s.COOKIES_FILE == "/app/cookies.txt"
+        assert s.COOKIES_FILE == str(cookies)
+
+    def test_a_missing_cookies_file_fails_naming_the_setting(
+        self, monkeypatch, tmp_path
+    ):
+        """A typo used to reach yt-dlp, which skips the file without a word."""
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("COOKIES_FILE", str(tmp_path / "cookeis.txt"))
+        from src.config import Settings
+
+        with pytest.raises(ValidationError, match="COOKIES_FILE .* does not exist"):
+            Settings()
+
+    def test_a_directory_is_not_a_cookies_file(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("COOKIES_FILE", str(tmp_path))
+        from src.config import Settings
+
+        with pytest.raises(ValidationError, match="COOKIES_FILE"):
+            Settings()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can write anything")
+    def test_a_read_only_cookies_file_is_refused(self, monkeypatch, tmp_path):
+        """yt-dlp writes the jar back after every call, so read-only fails too."""
+        cookies = tmp_path / "cookies.txt"
+        cookies.write_text("# Netscape HTTP Cookie File\n")
+        cookies.chmod(0o400)
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("COOKIES_FILE", str(cookies))
+        from src.config import Settings
+
+        with pytest.raises(ValidationError, match="readable and writable"):
+            Settings()
 
 
 # ---------------------------------------------------------------------------

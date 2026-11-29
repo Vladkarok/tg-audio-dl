@@ -1,4 +1,5 @@
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
@@ -259,6 +260,28 @@ class Settings(BaseSettings):
         if not v.startswith(valid_schemes):
             raise ValueError(
                 "PROXY_URL must start with http://, https://, socks4://, or socks5://"
+            )
+        return v
+
+    @field_validator("COOKIES_FILE")
+    @classmethod
+    def validate_cookies_file(cls, v: str | None) -> str | None:
+        """Refuse to start on a cookies file yt-dlp cannot use.
+
+        yt-dlp skips a cookies file it cannot read without a word, then
+        writes the jar back to that path when each call ends. Under the
+        read-only container that write fails, so a typo here fails every
+        download, forever, with an error that never names this setting.
+        """
+        if v is None:
+            return v
+        path = Path(v)
+        if not path.is_file():
+            raise ValueError(f"COOKIES_FILE {v} does not exist or is not a file")
+        if not os.access(path, os.R_OK | os.W_OK):
+            raise ValueError(
+                f"COOKIES_FILE {v} must be readable and writable by the bot: "
+                "yt-dlp rewrites it after every call"
             )
         return v
 

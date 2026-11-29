@@ -1,11 +1,14 @@
 import asyncio
+import contextlib
 import logging
 import os
 import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+from pydantic import ValidationError
 from telegram import Bot, BotCommand, BotCommandScopeChat
 from telegram.error import TelegramError
 from telegram.ext import (
@@ -31,7 +34,7 @@ from src.bot.handlers import (
 )
 from src.cache import CompositeCache, create_cache
 from src.cache.disk import cleanup_stale_tmp
-from src.config import Settings, get_settings
+from src.config import Settings, describe_validation_error, get_settings
 from src.downloader.client import AudioDownloader
 
 # Heartbeat file the Docker healthcheck reads. Lives on the container's /tmp
@@ -252,6 +255,60 @@ async def _register_commands(
             )
 
 
+_PROXY_DEFAULT_PORTS = {"http": 80, "https": 443, "socks4": 1080, "socks5": 1080}
+_PROXY_PROBE_TIMEOUT_SECONDS = 5.0
+
+
+async def _check_proxy(
+    proxy_url: str, timeout: float = _PROXY_PROBE_TIMEOUT_SECONDS
+) -> bool:
+    """Dial PROXY_URL once, and say so loudly at startup if nothing answers.
+
+    A TCP connect only: it proves something listens at host:port, which is
+    what a typo, a dead tunnel or a wrong HOST_DOCKER_INTERNAL breaks. It does
+    not prove the proxy works, which is the smoke test's job.
+
+    It warns rather than refusing to start. A proxy lives outside this host
+    (a home uplink, a tunnel, a provider) and is often down for a while, then
+    back. A bot that exits on it crash-loops for the whole outage, and is
+    useless all that time: no resends of cached tracks, no /help, no error
+    reply to anyone, and each restart drops the pending updates. Running
+    without it, a request fails with a reply, and recovers on its own.
+
+    Only host:port is logged, never the URL, which may carry credentials.
+    """
+    log = logging.getLogger(__name__)
+    try:
+        parsed = urlsplit(proxy_url)
+        host = parsed.hostname
+        port = parsed.port or _PROXY_DEFAULT_PORTS.get(parsed.scheme)
+    except ValueError as exc:  # a port that is not a number
+        log.warning("PROXY_URL has no usable host and port: %s", exc)
+        return False
+    if not host or port is None:
+        log.warning("PROXY_URL has no usable host and port")
+        return False
+
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout
+        )
+    except (OSError, TimeoutError) as exc:
+        log.warning(
+            "Proxy %s:%d is not reachable (%s); downloads through it will fail "
+            "until it is",
+            host,
+            port,
+            exc or type(exc).__name__,
+        )
+        return False
+    writer.close()
+    with contextlib.suppress(OSError):
+        await writer.wait_closed()
+    log.info("Proxy %s:%d is reachable", host, port)
+    return True
+
+
 async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> None:
     """Called after application is initialized. Wire dependencies into bot_data."""
     settings: Settings = application.bot_data["settings"]
@@ -275,6 +332,10 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
                 "S3 access check failed — verify credentials and bucket name: %s", exc
             )
             raise
+
+    # Unlike S3, a dead proxy only warns: see _check_proxy for why.
+    if settings.PROXY_URL is not None:
+        await _check_proxy(settings.PROXY_URL)
 
     application.bot_data["downloader"] = AudioDownloader(
         download_dir=settings.tmp_dir,
@@ -384,8 +445,34 @@ def build_application(settings: Settings) -> Application[Any, Any, Any, Any, Any
     return app
 
 
+# sysexits.h EX_CONFIG. A distinct code, so `docker inspect` tells a bad .env
+# apart from a crash.
+EXIT_CONFIG_ERROR = 78
+
+
+def _load_settings_or_exit() -> Settings:
+    """Settings, or one log line naming each bad setting and a config exit.
+
+    Not a traceback: a pydantic traceback repeats on every restart and buries
+    the one line that matters. There is deliberately no in-process wait
+    before exiting either. Docker's restart policy already backs off,
+    doubling from 100 ms up to a minute between attempts, and resets only
+    once a container stays up for 10 s; a sleep here would hold every attempt
+    past those 10 s and turn that backoff into a steady retry instead.
+    """
+    try:
+        return get_settings()
+    except ValidationError as exc:
+        setup_logging("INFO")  # LOG_LEVEL is one of the settings that failed
+        logging.getLogger(__name__).critical(
+            "Configuration error, not starting: %s",
+            describe_validation_error(exc),
+        )
+        raise SystemExit(EXIT_CONFIG_ERROR) from None
+
+
 def main() -> None:
-    settings = get_settings()
+    settings = _load_settings_or_exit()
     setup_logging(settings.LOG_LEVEL)  # LOG_LEVEL is already UPPER_CASE
 
     logger = logging.getLogger(__name__)

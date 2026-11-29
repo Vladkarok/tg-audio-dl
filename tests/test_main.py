@@ -735,3 +735,130 @@ def _recorder(into):
         return 0
 
     return record
+
+
+# ---------------------------------------------------------------------------
+# Startup checks for settings that would otherwise fail hours later
+# ---------------------------------------------------------------------------
+
+
+class TestProxyCheck:
+    """PROXY_URL is dialled once at startup; a dead one warns, never stops it."""
+
+    async def test_a_listening_proxy_is_reachable(self, caplog):
+        from src.main import _check_proxy
+
+        server = await asyncio.start_server(
+            lambda _r, w: w.close(), host="127.0.0.1", port=0
+        )
+        port = server.sockets[0].getsockname()[1]
+        try:
+            with caplog.at_level(logging.INFO):
+                assert await _check_proxy(f"socks5://127.0.0.1:{port}") is True
+        finally:
+            server.close()
+            await server.wait_closed()
+        assert f"127.0.0.1:{port} is reachable" in caplog.text
+
+    async def test_nothing_listening_warns_without_the_credentials(self, caplog):
+        import socket
+
+        from src.main import _check_proxy
+
+        with socket.socket() as probe:  # a port that was free a moment ago
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+
+        with caplog.at_level(logging.WARNING):
+            ok = await _check_proxy(f"socks5://user:hunter2@127.0.0.1:{port}")
+
+        assert ok is False
+        assert f"127.0.0.1:{port} is not reachable" in caplog.text
+        assert "hunter2" not in caplog.text
+
+    async def test_a_proxy_that_never_answers_times_out(self, monkeypatch, caplog):
+        from src.main import _check_proxy
+
+        async def hang(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr("src.main.asyncio.open_connection", hang)
+
+        with caplog.at_level(logging.WARNING):
+            assert await _check_proxy("http://proxy.invalid", timeout=0.01) is False
+
+        assert "proxy.invalid:80 is not reachable" in caplog.text
+
+    @pytest.mark.parametrize("url", ["socks5://:1080", "socks5://proxy.invalid:x"])
+    async def test_an_unusable_address_warns(self, url, caplog):
+        from src.main import _check_proxy
+
+        with caplog.at_level(logging.WARNING):
+            assert await _check_proxy(url) is False
+        assert "no usable host and port" in caplog.text
+
+
+async def _post_init_with(settings):
+    mock_app = MagicMock()
+    mock_app.bot_data = {"settings": settings}
+    mock_app.bot.set_my_commands = AsyncMock()
+    with (
+        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.AudioDownloader", return_value=MagicMock()),
+        patch("src.main._start_heartbeat"),
+        patch("src.main._check_proxy", AsyncMock(return_value=False)) as check,
+    ):
+        await post_init(mock_app)
+    return mock_app, check
+
+
+async def test_post_init_dials_the_proxy_and_starts_even_when_it_is_down(tmp_path):
+    settings = make_settings(
+        cache_dir=tmp_path / "cache", PROXY_URL="socks5://proxy.invalid:1080"
+    )
+
+    app, check = await _post_init_with(settings)
+
+    check.assert_awaited_once_with("socks5://proxy.invalid:1080")
+    assert "downloader" in app.bot_data, "startup must carry on"
+
+
+async def test_post_init_skips_the_proxy_check_without_a_proxy(tmp_path):
+    _, check = await _post_init_with(make_settings(cache_dir=tmp_path / "cache"))
+
+    check.assert_not_awaited()
+
+
+class TestConfigurationErrorAtStartup:
+    def test_exits_with_a_config_code_naming_the_setting(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        from src import main as main_module
+
+        def bad_settings():
+            return make_settings(COOKIES_FILE=str(tmp_path / "missing.txt"))
+
+        monkeypatch.setattr(main_module, "get_settings", bad_settings)
+        build = MagicMock()
+        monkeypatch.setattr(main_module, "build_application", build)
+
+        with caplog.at_level(logging.CRITICAL), pytest.raises(SystemExit) as exit_:
+            main_module.main()
+
+        assert exit_.value.code == main_module.EXIT_CONFIG_ERROR
+        assert "Configuration error" in caplog.text
+        assert "COOKIES_FILE" in caplog.text
+        assert "Traceback" not in caplog.text
+        build.assert_not_called()
+
+    def test_valid_settings_start_polling(self, monkeypatch):
+        from src import main as main_module
+
+        monkeypatch.setattr(main_module, "get_settings", make_settings)
+        app = MagicMock()
+        monkeypatch.setattr(main_module, "build_application", lambda _s: app)
+        monkeypatch.setattr(main_module, "setup_logging", lambda _level: None)
+
+        main_module.main()
+
+        app.run_polling.assert_called_once_with(drop_pending_updates=True)
