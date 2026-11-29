@@ -30,9 +30,9 @@ from src.chapter_types import Chapter, Chapters
 # the track title in the page header is long, and an entry longer than the body
 # is cut with an ellipsis: fine for an uploader's title, but a curator typed
 # this one and should see it as typed. 300 fits beside any track title up to
-# about 650 characters, and YouTube caps titles at 100. 300 leaves room for three
-# entries per page while still accepting the most verbose real tracklist
-# entries ("Artist feat. Someone - Title (Extended Club Mix) [Label 2019]").
+# about 650 characters (YouTube caps titles at 100), leaves room for three
+# entries per page, and still accepts the most verbose real tracklist entries
+# ("Artist feat. Someone - Title (Extended Club Mix) [Label 2019]").
 MAX_CHAPTERS = 300
 MAX_TITLE_CHARS = 300
 MAX_INPUT_CHARS = 20_000
