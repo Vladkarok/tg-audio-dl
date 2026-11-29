@@ -9,7 +9,6 @@ broken one instead of passing.
 
 from __future__ import annotations
 
-import asyncio
 import importlib.metadata
 import importlib.util
 import stat
@@ -20,7 +19,7 @@ from types import ModuleType
 
 import pytest
 
-from src.downloader.client import AudioDownloader, _js_runtimes
+from src.downloader.client import _js_runtimes, _Purpose, _ydl_options
 
 _SMOKE_TEST_PATH = Path(__file__).resolve().parent.parent / "scripts" / "smoke_test.py"
 
@@ -58,21 +57,18 @@ class TestLockedEnvironment:
         assert wanted is not None, "yt-dlp no longer pins yt-dlp-ejs in its extras"
         assert importlib.metadata.version("yt-dlp-ejs") == wanted
 
+    @pytest.mark.parametrize("purpose", list(_Purpose))
     def test_app_and_smoke_check_use_the_same_runtimes(
-        self, smoke: ModuleType, tmp_path: Path
+        self, smoke: ModuleType, tmp_path: Path, purpose: _Purpose
     ) -> None:
-        """Download options and the smoke check name the same runtimes.
-
-        fetch_metadata's options are covered in test_downloader.py.
-        """
-        downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
-        loop = asyncio.new_event_loop()
-        try:
-            opts = downloader._build_opts(
-                noplaylist=True, progress_callback=None, loop=loop
-            )
-        finally:
-            loop.close()
+        """Every kind of yt-dlp call and the smoke check name the same runtimes."""
+        opts = _ydl_options(
+            purpose,
+            proxy_url=None,
+            cookies_file=None,
+            socket_timeout=30,
+            output_dir=tmp_path,
+        )
         assert opts["js_runtimes"] == _js_runtimes() == smoke.JS_RUNTIMES
         assert _js_runtimes() is not _js_runtimes()
 
