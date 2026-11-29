@@ -29,7 +29,7 @@ from src.bot.guard import admit, is_allowed
 from src.bot.media import AudioTags, read_tags
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.bot.timestamps import TimestampParseError, parse_timestamps
-from src.cache.base import CacheBackend
+from src.cache.base import CacheBackend, Eviction
 from src.chapter_types import Chapters
 from src.downloader.client import (
     DownloadError,
@@ -87,10 +87,19 @@ async def _evict_for_redownload(cache: CacheBackend, video_id: str) -> None:
     at the cost of possibly-stale sidecars — we don't block on a flaky S3.
     """
     try:
-        await cache.evict(video_id)
+        eviction = await cache.evict(video_id)
     except Exception:
         logger.warning(
             "Failed to evict cache for %s before redownload", video_id, exc_info=True
+        )
+        return
+    if eviction is Eviction.PARTIAL:
+        # The remote copy may survive, so the hand-entered chapters were kept
+        # on purpose, and the fresh download will show them.
+        logger.warning(
+            "Redownload of %s kept its hand-entered chapters: the remote copy "
+            "could not be confirmed gone",
+            video_id,
         )
 
 
