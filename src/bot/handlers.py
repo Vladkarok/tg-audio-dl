@@ -16,11 +16,11 @@ from telegram.ext import ContextTypes
 
 from src.bot.captions import (
     AudioMessage,
-    _build_audio_message,
-    _build_chapter_pages,
-    _build_chapter_pages_markup,
-    _extract_chapter_page_title,
-    _parse_chapter_page_callback_data,
+    build_audio_message,
+    build_chapter_pages,
+    build_chapter_pages_markup,
+    caption_title,
+    parse_chapter_page_callback_data,
 )
 from src.bot.chapters import TrackChapters
 from src.bot.delivery import Track, finish, send_chapter_index, send_track
@@ -314,7 +314,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                     title=_usable_track_title(
                         getattr(replied_audio, "title", None), video_id
                     )
-                    or _extract_chapter_page_title(getattr(replied, "caption", None))
+                    or caption_title(getattr(replied, "caption", None))
                     or video_id,
                     chapters=remaining,
                     paginate=settings.CHAPTER_PAGES_ENABLED,
@@ -340,7 +340,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if parsed_url is None and replied_audio is not None:
         duration = replied_audio.duration or None
         display_title = _usable_track_title(replied_audio.title, video_id) or (
-            _extract_chapter_page_title(getattr(replied, "caption", None))
+            caption_title(getattr(replied, "caption", None))
         )
     elif parsed_url is not None:
         try:
@@ -445,7 +445,7 @@ async def _apply_chapters_in_place(
     caption unchanged) so the caller can say so — the chapters are stored
     either way and will show up on the next send.
     """
-    audio_message = _build_audio_message(title, chapters, video_id, paginate=paginate)
+    audio_message = build_audio_message(title, chapters, video_id, paginate=paginate)
     try:
         await context.bot.edit_message_caption(
             chat_id=message.chat_id,
@@ -500,7 +500,7 @@ async def _resend_cached_audio(
         return
 
     d = deps(context)
-    message = _build_audio_message(
+    message = build_audio_message(
         display_title, chapters, video_id, paginate=d.settings.CHAPTER_PAGES_ENABLED
     )
     sent = await send_track(
@@ -722,12 +722,12 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         else:
             display_title = _usable_track_title(metadata.title, video_id) or video_id
 
-    pages = _build_chapter_pages(display_title, chapters)
+    pages = build_chapter_pages(display_title, chapters)
     if not pages:
         await request.reply("Chapter titles are too long for paginated captions.")
         return
 
-    markup = _build_chapter_pages_markup(video_id, pages)
+    markup = build_chapter_pages_markup(video_id, pages)
     if len(pages) > 1 and markup is None:
         await request.reply("This cache key is too long for Telegram callback buttons.")
         return
@@ -743,7 +743,7 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             path=cached_path,
             path_looked_up=True,
         ),
-        message=AudioMessage(caption=pages[0].caption, reply_markup=markup),
+        message=AudioMessage.paged(pages[0].caption, markup),
         progress=None,
     )
     if sent is None:
@@ -769,7 +769,7 @@ async def handle_chapter_page_callback(
         await query.answer("Not allowed.", show_alert=True)
         return
 
-    parsed = _parse_chapter_page_callback_data(query.data or "")
+    parsed = parse_chapter_page_callback_data(query.data or "")
     if parsed is None:
         await query.answer("Invalid chapter page.", show_alert=True)
         return
@@ -788,15 +788,12 @@ async def handle_chapter_page_callback(
         await query.answer()
 
         chapters = await deps(context).chapters.displayed(video_id)
-        title = (
-            _extract_chapter_page_title(getattr(query.message, "caption", None))
-            or video_id
-        )
-        pages = _build_chapter_pages(title, chapters) if chapters else ()
+        title = caption_title(getattr(query.message, "caption", None)) or video_id
+        pages = build_chapter_pages(title, chapters) if chapters else ()
         if not pages or page_index >= len(pages):
             return
 
-        markup = _build_chapter_pages_markup(video_id, pages)
+        markup = build_chapter_pages_markup(video_id, pages)
         if len(pages) > 1 and markup is None:
             return
 
@@ -899,7 +896,7 @@ async def _process_url_inner(
         )
         title = _usable_track_title(tag_title, video_id) or video_id
         chapters = await d.chapters.displayed(video_id)
-        message = _build_audio_message(title, chapters, video_id, paginate=paginate)
+        message = build_audio_message(title, chapters, video_id, paginate=paginate)
         await progress.set_step(Step.PROCESSING, StepStatus.DONE)
         sent = await send_track(
             context.bot,
@@ -1068,7 +1065,7 @@ async def _cache_and_upload_one(
     )
 
     title = clean_title(result.title) or result.video_id
-    message = _build_audio_message(
+    message = build_audio_message(
         title, display_chapters, result.video_id, paginate=paginate and pageable
     )
     sent = await send_track(

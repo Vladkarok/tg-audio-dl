@@ -149,23 +149,23 @@ class TestTitleLengthCeiling:
     def test_worst_case_entry_fits_a_page_body(self):
         """The binding case is the longest legal timestamp, not a short one:
         999:59:59 renders a 9-char prefix plus " - ", so a cap that passes with
-        0:00 can still make _build_chapter_pages give up here — and that kills
+        0:00 can still make build_chapter_pages give up here — and that kills
         navigation for the whole track, not just the offending line."""
-        from src.bot.captions import _CHAPTER_PAGE_BODY_MAX, _format_timestamp
+        from src.bot.captions import _CHAPTER_PAGE_BODY_MAX, format_timestamp
 
-        longest_prefix = f"{_format_timestamp(999 * 3600 + 59 * 60 + 59)} - "
+        longest_prefix = f"{format_timestamp(999 * 3600 + 59 * 60 + 59)} - "
         assert len(longest_prefix) == 12
         assert len(longest_prefix) + MAX_TITLE_CHARS <= _CHAPTER_PAGE_BODY_MAX
 
     def test_longest_allowed_title_still_paginates(self):
         """The same bound, exercised end to end through the real renderer."""
-        from src.bot.captions import _build_chapter_pages
+        from src.bot.captions import build_chapter_pages
 
         title = "A" * MAX_TITLE_CHARS
         chapters = parse_timestamps(
             "\n".join(f"{h}:59:59 {title}" for h in range(1, 11))
         )
-        pages = _build_chapter_pages("Long Mix", chapters)
+        pages = build_chapter_pages("Long Mix", chapters)
         assert pages, "maximum-length titles must still be paginatable"
         # Every entry must survive into the pages; silent dropping would make
         # the assertion above meaningless.

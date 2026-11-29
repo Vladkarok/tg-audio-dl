@@ -1,7 +1,18 @@
-"""Caption building for audio messages: overflow tiers and chapter pages.
+"""What an audio message says: its caption and how a long chapter list overflows.
 
-Pure functions only — no Telegram I/O happens here. Handlers compose these
-into send_audio calls and callback-query edits.
+Pure functions only: no Telegram I/O happens here. The interface is:
+
+- :func:`build_audio_message` — the :class:`AudioMessage` for a normal send.
+- :func:`build_chapter_pages` and :func:`build_chapter_pages_markup` — the
+  chapter pages and their buttons, for /chapters and the page callback.
+- :func:`parse_chapter_page_callback_data` and
+  :data:`CHAPTER_PAGE_CALLBACK_PATTERN` — reading a page button press.
+- :func:`caption_title` — the track title back out of a caption built here.
+- :func:`normalize_chapters` — the chapter list as it is rendered, so two
+  lists can be compared the way a user would see them.
+- :func:`format_timestamp` — how a start time is written everywhere.
+
+Everything else is how the tiers and pages are packed, and stays private.
 """
 
 from __future__ import annotations
@@ -19,7 +30,7 @@ _MESSAGE_MAX = 4096
 
 
 @dataclass(frozen=True)
-class CaptionResult:
+class _CaptionResult:
     """Caption for send_audio plus optional chapter-index reply messages."""
 
     caption: str
@@ -37,21 +48,46 @@ class ChapterPage:
 
 @dataclass(frozen=True)
 class AudioMessage:
-    """How to render one audio message's chapters in the normal send path.
+    """The caption of one audio message and how its chapters overflow, if at all.
 
-    Exactly one overflow strategy is active:
+    At most one overflow strategy is active, and construction enforces it:
 
-    - ``reply_markup`` set → paginated chapter pages (``caption`` is page 1).
-    - ``index_messages`` set → four-tier index-message follow-ups.
-    - both empty → the caption fit, nothing more to send.
+    - ``reply_markup`` set → chapter pages, ``caption`` is the page shown.
+    - ``index_messages`` set → the tiered index messages follow the audio.
+    - both empty → the caption says everything.
+
+    Build one with :meth:`plain`, :meth:`paged` or :meth:`indexed`.
     """
 
     caption: str
     reply_markup: InlineKeyboardMarkup | None = None
     index_messages: tuple[str, ...] = field(default_factory=tuple)
 
+    def __post_init__(self) -> None:
+        # delivery sends whatever is set; both at once would put page buttons
+        # and an index reply on one message, two lists that disagree.
+        if self.reply_markup is not None and self.index_messages:
+            raise ValueError("an AudioMessage has page buttons or an index, not both")
 
-def _format_timestamp(seconds: int) -> str:
+    @classmethod
+    def plain(cls, caption: str) -> AudioMessage:
+        """A caption that holds everything; nothing follows it."""
+        return cls(caption)
+
+    @classmethod
+    def paged(
+        cls, caption: str, reply_markup: InlineKeyboardMarkup | None
+    ) -> AudioMessage:
+        """One chapter page, with the buttons to the others (None: one page)."""
+        return cls(caption, reply_markup=reply_markup)
+
+    @classmethod
+    def indexed(cls, caption: str, index_messages: tuple[str, ...]) -> AudioMessage:
+        """A caption followed by index messages holding the rest of the list."""
+        return cls(caption, index_messages=index_messages)
+
+
+def format_timestamp(seconds: int) -> str:
     """Format seconds as a compact Telegram media timestamp.
 
     Keeps exact second precision while omitting redundant leading hours/zeroes:
@@ -64,7 +100,7 @@ def _format_timestamp(seconds: int) -> str:
     return f"{m}:{s:02d}"
 
 
-def _normalize_chapters(chapters: Chapters) -> Chapters:
+def normalize_chapters(chapters: Chapters) -> Chapters:
     """Strip whitespace, drop empty names, deduplicate start times (first wins)."""
     seen: set[int] = set()
     result: list[Chapter] = []
@@ -90,7 +126,7 @@ def _build_index_messages(
     """
     if include_timestamps:
         lines = [
-            f"{_format_timestamp(s)} {i} - {name}"
+            f"{format_timestamp(s)} {i} - {name}"
             for i, (s, name) in enumerate(chapters, 1)
         ]
     else:
@@ -119,7 +155,7 @@ def _build_index_messages(
 def _build_caption_result(
     title: str,
     chapters: Chapters | None,
-) -> CaptionResult:
+) -> _CaptionResult:
     """Build caption + optional chapter-index follow-up messages.
 
     Four-tier strategy (timestamps are NEVER individually truncated):
@@ -143,38 +179,38 @@ def _build_caption_result(
     title_line = f"🎵 {title}"
 
     if not chapters:
-        return CaptionResult(caption=title_line[:_CAPTION_MAX])
+        return _CaptionResult(caption=title_line[:_CAPTION_MAX])
 
-    chapters = _normalize_chapters(chapters)
+    chapters = normalize_chapters(chapters)
     if not chapters:
-        return CaptionResult(caption=title_line[:_CAPTION_MAX])
+        return _CaptionResult(caption=title_line[:_CAPTION_MAX])
 
     # --- Tier 1: full caption with chapter names ---
-    full_lines = [f"{_format_timestamp(s)} {name}" for s, name in chapters]
+    full_lines = [f"{format_timestamp(s)} {name}" for s, name in chapters]
     full_caption = title_line + "\n\n" + "\n".join(full_lines)
     if len(full_caption) <= _CAPTION_MAX:
-        return CaptionResult(caption=full_caption)
+        return _CaptionResult(caption=full_caption)
 
     # --- Tier 2: numbered timestamps + title ---
     numbered_lines = [
-        f"{_format_timestamp(s)} {i}" for i, (s, _) in enumerate(chapters, 1)
+        f"{format_timestamp(s)} {i}" for i, (s, _) in enumerate(chapters, 1)
     ]
     tier2_caption = title_line + "\n\n" + "\n".join(numbered_lines)
     if len(tier2_caption) <= _CAPTION_MAX:
         index = _build_index_messages(chapters, header="📋 Chapters:")
-        return CaptionResult(caption=tier2_caption, index_messages=index)
+        return _CaptionResult(caption=tier2_caption, index_messages=index)
 
     # --- Tier 3: numbered timestamps only (no title) ---
     tier3_caption = "\n".join(numbered_lines)
     if len(tier3_caption) <= _CAPTION_MAX:
         header = f"🎵 {title}\n\n📋 Chapters:"
         index = _build_index_messages(chapters, header=header)
-        return CaptionResult(caption=tier3_caption, index_messages=index)
+        return _CaptionResult(caption=tier3_caption, index_messages=index)
 
     # --- Tier 4: title-only caption; all info in follow-up (with timestamps) ---
     header = f"🎵 {title}\n\n📋 All chapters:"
     index = _build_index_messages(chapters, header=header, include_timestamps=True)
-    return CaptionResult(caption=title_line[:_CAPTION_MAX], index_messages=index)
+    return _CaptionResult(caption=title_line[:_CAPTION_MAX], index_messages=index)
 
 
 _CHAPTER_PAGE_CALLBACK_PREFIX = "cp"
@@ -187,7 +223,7 @@ def _chapter_page_header(title: str, page_number: int, total: int, label: str) -
     return f"🎵 {title}\n{page_number}/{total} · {label}"
 
 
-def _extract_chapter_page_title(caption: str | None) -> str | None:
+def caption_title(caption: str | None) -> str | None:
     if not caption:
         return None
     first_line = caption.splitlines()[0].strip()
@@ -203,7 +239,7 @@ def _chapter_page_callback_data(video_id: str, page_index: int) -> str | None:
     return data if len(data.encode()) <= 64 else None
 
 
-def _parse_chapter_page_callback_data(data: str) -> tuple[str, int] | None:
+def parse_chapter_page_callback_data(data: str) -> tuple[str, int] | None:
     parts = data.split(":")
     if len(parts) != 3 or parts[0] != _CHAPTER_PAGE_CALLBACK_PREFIX:
         return None
@@ -247,12 +283,12 @@ def _pack_chapter_page_entries(
     return raw_pages
 
 
-def _build_chapter_pages(
+def build_chapter_pages(
     title: str,
     chapters: Chapters,
 ) -> tuple[ChapterPage, ...]:
     """Build compact, lossless chapter caption pages for inline navigation."""
-    normalized = _normalize_chapters(chapters)
+    normalized = normalize_chapters(chapters)
     if not normalized:
         return ()
     # Collapse to a single line: the page header puts the title on its own line
@@ -261,7 +297,7 @@ def _build_chapter_pages(
     title = " ".join((clean_title(title) or "Untitled").split()) or "Untitled"
 
     entries = [
-        (index, f"{_format_timestamp(start)} - {name}")
+        (index, f"{format_timestamp(start)} - {name}")
         for index, (start, name) in enumerate(normalized, start=1)
     ]
 
@@ -299,7 +335,7 @@ def _build_chapter_pages(
     return tuple(pages)
 
 
-def _build_chapter_pages_markup(
+def build_chapter_pages_markup(
     video_id: str,
     pages: tuple[ChapterPage, ...],
 ) -> InlineKeyboardMarkup | None:
@@ -318,7 +354,7 @@ def _build_chapter_pages_markup(
     return InlineKeyboardMarkup(rows)
 
 
-def _build_audio_message(
+def build_audio_message(
     title: str,
     chapters: Chapters | None,
     video_id: str | None,
@@ -329,7 +365,7 @@ def _build_audio_message(
 
     - Chapters fit in the 1024-char caption → caption only, no follow-up.
     - Overflow + ``paginate`` + pages buildable → first chapter page with inline
-      navigation buttons (``_build_chapter_pages`` / ``_build_chapter_pages_markup``).
+      navigation buttons (``build_chapter_pages`` / ``build_chapter_pages_markup``).
     - Overflow otherwise → the four-tier ``_build_caption_result`` index messages.
 
     The pages path needs ``video_id`` for callback data; when it is missing or the
@@ -340,15 +376,15 @@ def _build_audio_message(
 
     # No overflow (or no chapters): the caption already says everything.
     if not result.index_messages:
-        return AudioMessage(caption=result.caption)
+        return AudioMessage.plain(result.caption)
 
     # Overflow: prefer paginated pages when enabled and constructible.
     if paginate and chapters and video_id:
-        pages = _build_chapter_pages(title, chapters)
+        pages = build_chapter_pages(title, chapters)
         if pages:
-            markup = _build_chapter_pages_markup(video_id, pages)
+            markup = build_chapter_pages_markup(video_id, pages)
             if len(pages) == 1 or markup is not None:
-                return AudioMessage(caption=pages[0].caption, reply_markup=markup)
+                return AudioMessage.paged(pages[0].caption, markup)
 
     # Fallback: original four-tier index-message behavior.
-    return AudioMessage(caption=result.caption, index_messages=result.index_messages)
+    return AudioMessage.indexed(result.caption, result.index_messages)

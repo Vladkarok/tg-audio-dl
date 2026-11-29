@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 
-from src.bot.captions import _normalize_chapters
+from src.bot.captions import normalize_chapters
 from src.cache.base import CacheBackend
 from src.chapter_types import Chapters
 
@@ -95,7 +95,7 @@ class TrackChapters:
         stored = await self.upstream(video_id)
         if reported is None:
             return stored
-        if _normalize_chapters(reported) == _normalize_chapters(stored or ()):
+        if normalize_chapters(reported) == normalize_chapters(stored or ()):
             return stored
         await self.store_upstream(video_id, reported)
         return reported
