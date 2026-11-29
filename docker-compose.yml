@@ -10,6 +10,11 @@ services:
       TELEGRAM_LOCAL: "true"
     volumes:
       - telegram-api-data:/var/lib/telegram-bot-api
+      # The bot sends a file:// path instead of uploading bytes, so this
+      # server opens the file itself. Same mount point as the bot, or the
+      # path it is given does not exist here — and CACHE_DIR in .env has to
+      # stay inside it. Read-only: this server never writes.
+      - ./cache:/app/cache:ro
     networks:
       - internal
     # No ports exposed to host — only internal network

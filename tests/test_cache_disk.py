@@ -1,6 +1,7 @@
 """Tests for src/cache/disk.py — Phase 3."""
 
 import asyncio
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -735,3 +736,84 @@ class TestFindByFileId:
         await cache.store_file_id("BBBBBBBBBBB", "SHARED")
 
         assert await cache.find_by_file_id("SHARED") is None
+
+
+class TestUploadLinksAreInvisibleToTheCache:
+    """delivery hardlinks a track under its title to give the download a name.
+
+    Those links live in a .uploads/ subdirectory. If the cache counted them
+    they would double every cached track's size and trigger LRU eviction of
+    real entries.
+    """
+
+    async def test_a_link_does_not_count_towards_the_cache_size(self, tmp_path):
+        cache = DiskCache(cache_dir=tmp_path, max_size_bytes=10**9)
+        src = tmp_path / "incoming.m4a"
+        src.write_bytes(b"x" * 1000)
+        await cache.put("dQw4w9WgXcQ", src)
+        size_before = await cache.total_size_bytes()
+
+        link_dir = tmp_path / ".uploads" / "token"
+        link_dir.mkdir(parents=True)
+        (link_dir / "Pretty Name.m4a").hardlink_to(tmp_path / "dQw4w9WgXcQ.m4a")
+
+        assert await cache.total_size_bytes() == size_before
+
+    async def test_a_link_is_not_mistaken_for_a_cached_track(self, tmp_path):
+        """Even when the title happens to look like a cache key."""
+        cache = DiskCache(cache_dir=tmp_path, max_size_bytes=10**9)
+        link_dir = tmp_path / ".uploads" / "token"
+        link_dir.mkdir(parents=True)
+        (link_dir / "LooksLikeAnId.m4a").write_bytes(b"x")
+
+        assert await cache.exists("LooksLikeAnId") is False
+        assert await cache.get("LooksLikeAnId") is None
+
+
+class TestAnUploadLinkSurvivesTheSweep:
+    """A hardlink shares the original file's inode, and so its mtime.
+
+    A track cached a week ago therefore produces a link whose own mtime is a
+    week old. If the sweep judged by that, it would delete the link out from
+    under a long upload. What saves it is the fresh directory the link is
+    wrapped in, which _newest_mtime starts from. Putting the link directly in
+    .uploads/ would break long uploads silently, so pin the behaviour.
+    """
+
+    async def test_a_fresh_link_to_an_old_file_is_not_swept(self, tmp_path):
+        import os
+
+        from src.cache.disk import cleanup_stale_tmp
+
+        cached = tmp_path / "dQw4w9WgXcQ.m4a"
+        cached.write_bytes(b"audio")
+        week_ago = time.time() - 7 * 24 * 3600
+        os.utime(cached, (week_ago, week_ago))
+
+        uploads = tmp_path / ".uploads"
+        link_dir = uploads / "token"
+        link_dir.mkdir(parents=True)
+        link = link_dir / "Pretty Name.m4a"
+        link.hardlink_to(cached)
+        assert time.time() - link.stat().st_mtime > 3600  # the inode is old
+
+        removed = await cleanup_stale_tmp(uploads, max_age_seconds=3600)
+
+        assert removed == 0
+        assert link.exists(), "the sweep deleted a link an upload is using"
+
+    async def test_a_link_left_by_a_crash_is_swept(self, tmp_path):
+        import os
+
+        from src.cache.disk import cleanup_stale_tmp
+
+        uploads = tmp_path / ".uploads"
+        link_dir = uploads / "token"
+        link_dir.mkdir(parents=True)
+        (link_dir / "Pretty Name.m4a").write_bytes(b"audio")
+        old = time.time() - 7200
+        os.utime(link_dir / "Pretty Name.m4a", (old, old))
+        os.utime(link_dir, (old, old))
+
+        assert await cleanup_stale_tmp(uploads, max_age_seconds=3600) == 1
+        assert not link_dir.exists()
