@@ -1,0 +1,143 @@
+"""How yt-dlp failures are classified and turned into our errors."""
+
+from __future__ import annotations
+
+import pytest
+
+from src.downloader.failures import (
+    DownloadError,
+    FailureKind,
+    FileTooLargeError,
+    GeoBlockedError,
+    VideoUnavailableError,
+    classify,
+    failure_from,
+    unexpected_failure,
+)
+
+
+class TestClassify:
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "ERROR: [youtube] abc: The uploader has not made this video available "
+            "in your country",
+            "ERROR: Video not available in your country",
+            "This video is not available in your region",
+            "ERROR: geo-restricted content",
+        ],
+    )
+    def test_geo_block(self, message: str) -> None:
+        assert classify(message) is FailureKind.GEO_BLOCKED
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "ERROR: [youtube] abc: Private video. Sign in if you've been granted access",
+            "ERROR: Video unavailable. This video has been removed by the uploader",
+            "Sign in to confirm your age",
+            "This video is no longer available because the account has been terminated",
+        ],
+    )
+    def test_unavailable(self, message: str) -> None:
+        assert classify(message) is FailureKind.UNAVAILABLE
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+            "HTTP Error 429: Too Many Requests",
+            "Connection reset by peer",
+            "Read timed out",
+        ],
+    )
+    def test_transient(self, message: str) -> None:
+        assert classify(message) is FailureKind.TRANSIENT
+
+    def test_anything_else_is_permanent(self) -> None:
+        assert classify("ERROR: Unsupported URL: https://example.com") is (
+            FailureKind.PERMANENT
+        )
+
+    def test_matching_ignores_case(self) -> None:
+        assert classify("PRIVATE VIDEO") is FailureKind.UNAVAILABLE
+
+    def test_geo_block_wins_over_unavailable_wording(self) -> None:
+        # yt-dlp's geo message also reads as "video unavailable".
+        message = "Video unavailable. The uploader has not made this video available"
+        assert classify(message) is FailureKind.GEO_BLOCKED
+
+    def test_unavailable_wins_over_a_transient_status(self) -> None:
+        # A gone video is never retried, even when an HTTP status rides along.
+        assert classify("HTTP Error 403: Private video") is FailureKind.UNAVAILABLE
+
+
+class TestFailureFrom:
+    def test_geo_block_becomes_geo_blocked_error(self) -> None:
+        error = failure_from("not available in your country", context="Download failed")
+        assert type(error) is GeoBlockedError
+        assert error.kind is FailureKind.GEO_BLOCKED
+        assert str(error) == "not available in your country"
+
+    def test_geo_blocked_is_still_unavailable_for_existing_callers(self) -> None:
+        error = failure_from("geo-restricted", context="Download failed")
+        assert isinstance(error, VideoUnavailableError)
+
+    def test_unavailable_keeps_the_bare_message(self) -> None:
+        error = failure_from("Private video", context="Download failed")
+        assert type(error) is VideoUnavailableError
+        assert str(error) == "Private video"
+
+    def test_transient_is_a_plain_download_error_marked_transient(self) -> None:
+        error = failure_from("HTTP Error 503", context="Download failed")
+        assert type(error) is DownloadError
+        assert error.kind is FailureKind.TRANSIENT
+        assert str(error) == "Download failed: HTTP Error 503"
+
+    def test_permanent_is_a_plain_download_error(self) -> None:
+        error = failure_from("Unsupported URL", context="Failed to fetch metadata")
+        assert error.kind is FailureKind.PERMANENT
+        assert str(error) == "Failed to fetch metadata: Unsupported URL"
+
+
+class TestKindDefaults:
+    def test_a_bare_download_error_is_permanent(self) -> None:
+        assert DownloadError("boom").kind is FailureKind.PERMANENT
+
+    def test_an_oversized_file_is_permanent(self) -> None:
+        assert FileTooLargeError(10, 5).kind is FailureKind.PERMANENT
+
+    def test_kind_can_be_given(self) -> None:
+        error = DownloadError("x", kind=FailureKind.TRANSIENT)
+        assert error.kind is FailureKind.TRANSIENT
+
+
+class TestUnexpectedFailure:
+    """Exceptions yt-dlp did not raise are never read as unavailable or geo."""
+
+    def test_geo_wording_does_not_make_it_geo_blocked(self) -> None:
+        error = unexpected_failure(
+            "unexpected error: title 'not available in your country'",
+            context="Download failed",
+        )
+        assert type(error) is DownloadError
+        assert error.kind is FailureKind.PERMANENT
+
+    def test_unavailable_wording_does_not_make_it_unavailable(self) -> None:
+        error = unexpected_failure("unexpected error: private video", context="x")
+        assert type(error) is DownloadError
+        assert error.kind is FailureKind.PERMANENT
+
+    def test_a_quoted_private_title_does_not_hide_a_connection_reset(self) -> None:
+        # classify() would read "Private video" first; the real cause is the reset.
+        error = unexpected_failure(
+            "unexpected error: Connection reset by peer while fetching 'Private video'",
+            context="Download failed",
+        )
+        assert error.kind is FailureKind.TRANSIENT
+
+    def test_a_transient_cause_is_still_retried(self) -> None:
+        error = unexpected_failure(
+            "unexpected error: Connection reset by peer", context="Download failed"
+        )
+        assert error.kind is FailureKind.TRANSIENT
