@@ -22,6 +22,7 @@ ssh "$target_alias" "mkdir -p $(quote "$app_dir")/scripts $(quote "$app_dir")/ca
 scp docker-compose.yml "$target_alias:$(quote "$app_dir")/docker-compose.yml"
 scp .env.example "$target_alias:$(quote "$app_dir")/.env.example"
 scp scripts/smoke_test.py "$target_alias:$(quote "$app_dir")/scripts/smoke_test.py"
+scp scripts/verify_shared_cache.sh "$target_alias:$(quote "$app_dir")/scripts/verify_shared_cache.sh"
 
 if [[ -n "${GHCR_TOKEN:-}" ]]; then
   printf "%s" "$GHCR_TOKEN" | ssh "$target_alias" \
@@ -51,6 +52,10 @@ docker compose pull bot
 # Named explicitly, so the bot is started exactly once, by the line below:
 # each start drops pending updates, and two starts drop twice as many.
 docker compose up -d --remove-orphans telegram-bot-api
+# Before the bot switches to the new image, prove the sidecar can read what
+# that image writes into CACHE_DIR. If not, stop here: the old bot is still
+# running and still uploads the old way, so nothing is broken yet.
+bash scripts/verify_shared_cache.sh
 docker compose up -d --force-recreate bot
 docker image prune -af
 

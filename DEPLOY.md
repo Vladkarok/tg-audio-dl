@@ -122,9 +122,13 @@ python-telegram-bot reads an open file handle fully into RAM, and the bot
 container is capped at 512 MB.
 
 For that to work, **both containers mount the cache at the same path**
-(`/app/cache`), the Bot API server read-only. If you change the mount point in
-one service, change it in the other, or every upload fails with the server
-unable to find the file it was given.
+(`/app/cache`), the Bot API server read-only, and `CACHE_DIR` stays inside it.
+
+The deploy checks this itself. After the sidecar is updated and before the bot
+switches to the new image, `scripts/verify_shared_cache.sh` starts a one-off
+container of the new image, writes a probe file into `CACHE_DIR`, and requires
+the running sidecar to read it at the same path. If it cannot, the deploy stops
+with a message saying why, while the old bot is still serving.
 
 The filename the user gets when saving comes from the path, not from an
 upload parameter, so the bot hardlinks the track under its title in
