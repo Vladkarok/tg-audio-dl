@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator
 from pathlib import Path
 
 from telegram import Bot, Message, Update
@@ -39,6 +38,7 @@ from src.downloader.client import (
     VideoUnavailableError,
 )
 from src.downloader.url_parser import ParsedURL, URLType
+from src.utils.keyed_lock import KeyedLock
 from src.utils.sanitize import clean_title
 
 logger = logging.getLogger(__name__)
@@ -71,36 +71,12 @@ def _user_facing_error(exc: Exception) -> str:
 
 _chapter_page_edit_locks: dict[tuple[int, int], asyncio.Lock] = {}
 
-# Per-media download locks (lock, refcount). Serialize the whole cache-check →
-# download → cache-put sequence for one video so concurrent requests for the
-# same uncached URL don't each trigger a redundant download — the second waits,
-# then sees the entry the first just cached. Keyed by cache video_id; playlists
-# (no single video_id) are not deduplicated here. Dict mutations are synchronous
-# (no await between them) so no guard lock is needed.
-_media_download_locks: dict[str, tuple[asyncio.Lock, int]] = {}
-
-
-@contextlib.asynccontextmanager
-async def _media_download_lock(video_id: str) -> AsyncIterator[None]:
-    """Acquire the per-media download lock, refcounting so it's cleaned up."""
-    entry = _media_download_locks.get(video_id)
-    if entry is None:
-        lock = asyncio.Lock()
-        _media_download_locks[video_id] = (lock, 1)
-    else:
-        lock, count = entry
-        _media_download_locks[video_id] = (lock, count + 1)
-    try:
-        async with lock:
-            yield
-    finally:
-        current = _media_download_locks.get(video_id)
-        if current is not None:
-            existing_lock, count = current
-            if count <= 1:
-                _media_download_locks.pop(video_id, None)
-            else:
-                _media_download_locks[video_id] = (existing_lock, count - 1)
+# Serialises the whole cache-check → download → upload sequence for one track,
+# so two requests for the same uncached URL don't both download it: the second
+# waits and then finds the entry the first cached. Reentrant, so a handler that
+# already holds a track may call anything that takes it again. Playlists have no
+# single cache key and are not deduplicated.
+_media_locks = KeyedLock(reentrant=True)
 
 
 async def _evict_for_redownload(cache: CacheBackend, video_id: str) -> None:
@@ -227,18 +203,16 @@ async def handle_redownload(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     video_id = parsed_url.video_id
     async with request.progress("handle_redownload") as progress:
         if video_id:
-            # Evict + redownload under the per-media lock so the eviction is
-            # serialized against any in-flight same-id request — otherwise it
-            # could delete a cached file mid-upload for a concurrent resend.
-            # Call _process_url_locked directly (we already hold the lock).
-            async with _media_download_lock(video_id):
+            # Hold the track across evict + redownload, so the eviction cannot
+            # land between a concurrent request's cache check and its upload.
+            async with _media_locks.hold(video_id):
                 await _evict_for_redownload(cache, video_id)
-                await _process_url_locked(
+                await _process_url(
                     update, context, progress, parsed_url, force_redownload=True
                 )
         else:
-            # Playlists have no top-level cache key — nothing to evict, no dedup.
-            await _process_url_locked(
+            # Playlists have no top-level cache key: nothing to evict, no dedup.
+            await _process_url(
                 update, context, progress, parsed_url, force_redownload=True
             )
 
@@ -327,7 +301,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     # --- Clear mode -------------------------------------------------------
     if body.strip() == "" and first_line.strip().lower().endswith(" clear"):
-        async with _media_download_lock(video_id):
+        async with _media_locks.hold(video_id):
             removed = await chapters_of.clear_manual(video_id)
             # Fall back to whatever the uploader published, if anything.
             remaining = await chapters_of.upstream(video_id)
@@ -391,7 +365,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # The lock spans store → exists → resend: a concurrent /redownload evicting
     # in the middle would otherwise produce a message showing chapters that are
     # no longer stored, attached to audio that was just replaced.
-    async with _media_download_lock(video_id):
+    async with _media_locks.hold(video_id):
         try:
             await chapters_of.set_manual(video_id, chapters)
         except Exception:
@@ -444,9 +418,6 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 video_id=video_id,
                 display_title=display_title or video_id,
                 chapters=chapters,
-                # We hold the per-media lock; the download fallback would
-                # deadlock trying to take it again.
-                allow_download_fallback=False,
             )
 
 
@@ -515,7 +486,6 @@ async def _resend_cached_audio(
     video_id: str,
     display_title: str,
     chapters: tuple[tuple[int, str], ...] | None,
-    allow_download_fallback: bool = True,
 ) -> None:
     """Resend already-cached audio with a freshly built caption.
 
@@ -523,10 +493,8 @@ async def _resend_cached_audio(
     file, and falls through to a fresh download if the cache entry turns out to
     be gone. Drives *progress* to completion.
 
-    *allow_download_fallback* must be False when the caller already holds the
-    per-media lock: the fresh-download path takes that same non-reentrant lock
-    and would deadlock. Such callers get an error message instead, and may pass
-    *parsed_url* as None since only that path uses it.
+    A caller with no URL to fall back on (a reply to an audio message) passes
+    *parsed_url* as None and gets an error message instead of a fresh download.
     """
     if update.message is None:
         return
@@ -556,7 +524,7 @@ async def _resend_cached_audio(
         video_id,
     )
     await _reset_after_failed_send(progress)
-    if not allow_download_fallback or parsed_url is None:
+    if parsed_url is None:
         await progress.set_step(
             Step.UPLOADING,
             StepStatus.ERROR,
@@ -873,32 +841,33 @@ async def _process_url(
     through the upload keeps the dedup logic simple and guarantees the second
     request sees a fully durable cache entry (audio + file_id + chapters) rather
     than racing a half-written one.
+
+    When *force_redownload* is True the cache-hit short-circuit is skipped and
+    the download always runs. Callers that pass True are expected to have
+    evicted any cached entry already, so the fresh download replaces it.
     """
-    video_id = parsed_url.video_id
-    if video_id is None:
-        await _process_url_locked(
+    if update.message is None:
+        return
+    lock_key = parsed_url.video_id
+    if lock_key is None:  # a playlist: no single key to serialise on
+        await _process_url_inner(
             update, context, progress, parsed_url, force_redownload
         )
         return
-    async with _media_download_lock(video_id):
-        await _process_url_locked(
+    async with _media_locks.hold(lock_key):
+        await _process_url_inner(
             update, context, progress, parsed_url, force_redownload
         )
 
 
-async def _process_url_locked(
+async def _process_url_inner(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
     progress: ProgressManager,
     parsed_url: ParsedURL,
-    force_redownload: bool = False,
+    force_redownload: bool,
 ) -> None:
-    """Inner orchestration: cache check → download → upload.
-
-    When force_redownload is True, the cache-hit short-circuit is skipped —
-    download always runs. Callers that pass True are expected to have already
-    evicted any cached entry so the fresh download cleanly replaces it.
-    """
+    """Cache check → download → upload, with the track already locked."""
     if update.message is None:
         return
 
