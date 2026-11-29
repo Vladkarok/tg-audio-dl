@@ -40,8 +40,28 @@ docker compose run --rm --no-deps -T --user root \
   --entrypoint sh bot -c '
   set -eu
   cd /app/cache
-  find . ! -group "$1" -exec chgrp -h "$1" {} +
-  find . -type d ! -perm -g=rxs -exec chmod g+rxs {} +
-  find . -type f ! -perm -g=r -exec chmod g+r {} +
+  # The running bot keeps creating and deleting entries while this walks the
+  # tree (an upload link per send, a .dl-* dir per download, temp files for
+  # atomic writes). An entry that vanishes mid-walk is not an error here, so
+  # the fixing pass tolerates it; the checking pass afterwards is what decides.
+  fix() {
+    find . -ignore_readdir_race ! -group "$1" -exec chgrp -h "$1" {} + 2>/dev/null || :
+    find . -ignore_readdir_race -type d ! -perm -g=rxs -exec chmod g+rxs {} + 2>/dev/null || :
+    find . -ignore_readdir_race -type f ! -perm -g=r -exec chmod g+r {} + 2>/dev/null || :
+  }
+  wrong() {
+    find . -ignore_readdir_race \( ! -group "$1" -o -type d ! -perm -g=rxs \
+      -o -type f ! -perm -g=r \) -print 2>/dev/null | head -n 5
+  }
+  fix "$1"
+  # A second pass catches anything created in a directory before it got its
+  # setgid bit. What is still wrong after that is a real failure.
+  [ -z "$(wrong "$1")" ] || fix "$1"
+  left=$(wrong "$1")
+  if [ -n "$left" ]; then
+    echo "Could not give group $1 read access to, among others:" >&2
+    echo "$left" >&2
+    exit 1
+  fi
 ' _ "$gid" </dev/null
 echo "Shared cache: the Bot API server's group ($gid) can read it."

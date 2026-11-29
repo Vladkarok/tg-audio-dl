@@ -134,6 +134,11 @@ directory, so the files the bot writes later inherit that group. Everyone else
 stays shut out. The deploy runs it every time; it only touches entries that are
 not already right.
 
+On the host, the cache's group is whatever group has that id there (often a
+system group). Its members could read the cache if they can reach the app
+directory, so keep the app directory closed to other users (mode 750 or
+tighter on the home directory is enough).
+
 The deploy then checks all of this before it recreates anything.
 `scripts/verify_shared_cache.sh` starts a one-off container of the new bot
 image to write a probe file into `CACHE_DIR`, and a one-off container of the
