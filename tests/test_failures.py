@@ -51,6 +51,9 @@ class TestClassify:
             "HTTP Error 429: Too Many Requests",
             "Connection reset by peer",
             "Read timed out",
+            "ERROR: Got error: 1048576 bytes read, 2097152 more expected. "
+            "Giving up after 10 retries",
+            "IncompleteRead(1048576 bytes read, 2097152 more expected)",
         ],
     )
     def test_transient(self, message: str) -> None:
@@ -268,11 +271,15 @@ class TestRedactedCause:
             frames = exc.__traceback__
 
         assert type(cause) is UpstreamCause
-        assert str(cause) == (
-            "ValueError: outer <redacted>\n  from OSError: inner <redacted>"
-        )
-        # The frames survive, so a traceback still shows where it failed.
+        outer, inner_link = str(cause).split("\n  from ")
+        assert outer == "ValueError: outer <redacted>"
+        assert inner_link.startswith("OSError: inner <redacted>\n")
+        # The frames survive, so a traceback still shows where it failed: the
+        # outer's as the cause's own, the inner's in its text.
         assert cause.__traceback__ is frames
+        # Source lines are code, not runtime text: this one names "secret"
+        # only because the test's own source does.
+        assert 'raise OSError("inner secret")' in inner_link
 
     def test_a_suppressed_context_is_left_out_as_a_traceback_would(self) -> None:
         try:

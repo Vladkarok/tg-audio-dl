@@ -15,6 +15,8 @@ statuses are the exception, see :data:`_TRANSIENT_STATUS_RE`.
 from __future__ import annotations
 
 import re
+import textwrap
+import traceback
 from collections.abc import Callable
 from enum import Enum
 
@@ -74,6 +76,10 @@ _TRANSIENT_MARKERS = (
     "read timed out",
     "temporary failure",
     "incomplete read",
+    # A connection dropped mid-body. yt-dlp words its IncompleteRead as
+    # "N bytes read, M more expected", and http.client's repr names the class.
+    "more expected",
+    "incompleteread",
     "remote end closed",
 )
 
@@ -224,8 +230,11 @@ class UpstreamCause(Exception):
     error is never chained to yt-dlp's exception itself but to this stand-in:
     it keeps the original's frames, so the traceback still points at the line
     that failed, and the text of every exception in the original chain, each
-    redacted. Never raised on its own and never a :class:`DownloadError`, so no
-    caller can catch it by mistake.
+    redacted, followed by that exception's own frames. For a yt-dlp error the
+    original is the DownloadError raised in ``trouble()``; the frames that
+    explain it belong to the extractor and transport errors behind it. Never
+    raised on its own and never a :class:`DownloadError`, so no caller can
+    catch it by mistake.
     """
 
 
@@ -241,7 +250,13 @@ def redacted_cause(exc: BaseException, redact: Callable[[str], str]) -> Upstream
     link: BaseException | None = exc
     while link is not None and id(link) not in seen:
         seen.add(id(link))
-        links.append(f"{_qualified_name(link)}: {redact(str(link))}")
+        entry = f"{_qualified_name(link)}: {redact(str(link))}"
+        if link is not exc and link.__traceback__ is not None:
+            # File, line and source only: no exception text, which would
+            # bypass the redaction.
+            frames = "".join(traceback.format_tb(link.__traceback__)).rstrip()
+            entry += "\n" + textwrap.indent(frames, "  ")
+        links.append(entry)
         if link.__cause__ is not None:
             link = link.__cause__
         else:
