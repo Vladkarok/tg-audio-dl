@@ -763,7 +763,11 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         cache,
         chat_id=request.message.chat_id,
         track=Track(
-            video_id, title=display_title, artist=cached_artist, path=cached_path
+            video_id,
+            title=display_title,
+            artist=cached_artist,
+            path=cached_path,
+            path_looked_up=True,
         ),
         message=AudioMessage(caption=pages[0].caption, reply_markup=markup),
         progress=None,
@@ -906,7 +910,15 @@ async def _process_url_locked(
     # --- Cache check (single videos only) --------------------------------
     if not force_redownload and video_id and await cache.exists(video_id):
         await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
-        cached_path = await cache.get(video_id)
+        # A failed read must not cost the user a stored file_id that would
+        # have worked: send_track tries the file_id first and asks again.
+        cached_path: Path | None = None
+        looked_up = False
+        try:
+            cached_path = await cache.get(video_id)
+            looked_up = True
+        except Exception:
+            logger.warning("Cache read failed for %s", video_id, exc_info=True)
         tag_title, tag_artist = (
             _extract_audio_metadata(cached_path) if cached_path else (None, None)
         )
@@ -918,7 +930,13 @@ async def _process_url_locked(
             context.bot,
             cache,
             chat_id=update.message.chat_id,
-            track=Track(video_id, title=title, artist=tag_artist, path=cached_path),
+            track=Track(
+                video_id,
+                title=title,
+                artist=tag_artist,
+                path=cached_path,
+                path_looked_up=looked_up,
+            ),
             message=message,
             progress=progress,
         )

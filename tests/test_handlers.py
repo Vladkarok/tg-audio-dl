@@ -1,6 +1,7 @@
 """Tests for src/bot/handlers.py — written first (TDD RED phase)."""
 
 import asyncio
+import sys
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
@@ -44,9 +45,25 @@ from tests.fakes import spy_cache
 # ---------------------------------------------------------------------------
 
 
+# Where test "downloads" live: a real per-test directory, so the cache and the
+# upload see an existing file the way they do in production.
+_MEDIA_DIR = Path("/nonexistent")
+
+
+@pytest.fixture(autouse=True)
+def _media_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "_MEDIA_DIR", tmp_path)
+
+
+def _media_file(video_id: str) -> Path:
+    path = _MEDIA_DIR / f"{video_id}.m4a"
+    path.write_bytes(b"fake audio")
+    return path
+
+
 def make_download_result(video_id="dQw4w9WgXcQ", title="Test Song"):
     return DownloadResult(
-        file_path=Path(f"/tmp/{video_id}.m4a"),
+        file_path=_media_file(video_id),
         video_id=video_id,
         title=title,
         artist="Test Artist",
@@ -517,7 +534,7 @@ class TestHandleUrlChapterPagesOnDownload:
 
     def _result_with_chapters(self):
         return DownloadResult(
-            file_path=Path("/tmp/dQw4w9WgXcQ.m4a"),
+            file_path=_media_file("dQw4w9WgXcQ"),
             video_id="dQw4w9WgXcQ",
             title="Long Pod",
             artist=None,
@@ -2393,6 +2410,9 @@ class TestChaptersFileIdFallback:
 
         await handle_chapters(update, context)
 
+        # The stored file_id was tried first, as before the refactor.
+        context.bot.send_audio.assert_awaited_once()
+        assert context.bot.send_audio.await_args.kwargs["audio"] == "STALE"
         update.message.reply_text.assert_awaited_with("Cached audio file is missing.")
 
 
@@ -2424,3 +2444,17 @@ class TestCacheHitTitle:
         assert sent["title"] == _VID
         assert sent["caption"].startswith(f"🎵 {_VID}")
         assert "Unknown Title" not in sent["caption"]
+
+
+class TestCacheHitReadFailure:
+    async def test_a_failed_cache_read_still_resends_the_file_id(self, tmp_path):
+        """A transient read error must not cost a file_id send that works."""
+        cache = await _seeded_cache(tmp_path, file_id="GOOD_FILE_ID")
+        cache.get = AsyncMock(side_effect=OSError("utime failed"))
+        context = make_context(cache=cache)
+        context.bot.send_audio = AsyncMock(return_value=_uploaded())
+
+        await handle_url(make_update(text=_TS_URL), context)
+
+        context.bot.send_audio.assert_awaited_once()
+        assert context.bot.send_audio.await_args.kwargs["audio"] == "GOOD_FILE_ID"

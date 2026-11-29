@@ -50,8 +50,13 @@ class Track:
     # None: read from the file's tags if an upload happens.
     artist: str | None = None
     duration_seconds: int | None = None
-    # None: fetched from the cache, and only if an upload is needed.
+    # The local file to upload, if the caller already has it. None: fetched
+    # from the cache, and only if an upload is needed.
     path: Path | None = None
+    # True when *path* came from an earlier cache lookup. A None path then
+    # means "nothing cached" and the cache is not asked again; a path whose
+    # file has since gone is looked up once more.
+    path_looked_up: bool = False
 
 
 async def send_track(
@@ -77,7 +82,7 @@ async def send_track(
     if use_file_id:
         sent = await _send_by_file_id(bot, cache, chat_id, track, message, progress)
     if sent is None:
-        path = track.path or await cache.get(track.video_id)
+        path = await _upload_path(cache, track)
         if path is None:
             return None
         sent = await _upload(bot, chat_id, track, path, message, progress)
@@ -122,6 +127,20 @@ async def send_chapter_index(
                 chat_id,
                 exc_info=True,
             )
+
+
+async def _upload_path(cache: CacheBackend, track: Track) -> Path | None:
+    """The file to upload for *track*, or None if the cache has none."""
+    if not track.path_looked_up:
+        # The caller's own file (a fresh download), or not looked up yet.
+        return track.path or await cache.get(track.video_id)
+    if track.path is None:
+        return None  # the caller asked the cache and it had nothing
+    if track.path.exists():
+        return track.path
+    # Gone since the caller looked it up: LRU eviction by another track's put
+    # can land while a stale file_id send is timing out. Ask again.
+    return await cache.get(track.video_id)
 
 
 async def _send_by_file_id(

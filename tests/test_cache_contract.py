@@ -104,3 +104,13 @@ async def test_evict_clears_audio_and_every_sidecar(
 async def test_rejects_an_invalid_video_id(cache: CacheBackend) -> None:
     with pytest.raises(ValueError):
         await cache.exists("../etc/passwd")
+
+
+async def test_a_failed_put_keeps_the_existing_entry(
+    cache: CacheBackend, tmp_path: Path
+) -> None:
+    await cache.put(VID, _audio(tmp_path, b"good"))
+    with pytest.raises(OSError):
+        await cache.put(VID, tmp_path / "missing" / f"{VID}.m4a")
+    got = await cache.get(VID)
+    assert got is not None and got.read_bytes() == b"good"

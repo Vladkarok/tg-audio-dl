@@ -151,6 +151,73 @@ class TestFileIdOrUpload:
         assert bot.send_audio.await_args.kwargs["write_timeout"] == 300
 
 
+class TestWhichFileIsUploaded:
+    async def test_a_file_evicted_since_lookup_is_fetched_again(
+        self, tmp_path: Path
+    ) -> None:
+        # LRU can evict the file while a stale file_id send times out.
+        cache = InMemoryCache()
+        await cache.store_file_id(VID, "STALE")
+        current = tmp_path / "current" / f"{VID}.m4a"
+        current.parent.mkdir()
+        current.write_bytes(b"re-cached")
+        await cache.put(VID, current)
+        bot = _bot()
+        upload_result = bot.send_audio.return_value
+        bot.send_audio = AsyncMock(side_effect=[NetworkError("gone"), upload_result])
+
+        sent = await send_track(
+            bot,
+            cache,
+            chat_id=1,
+            track=Track(
+                VID,
+                title="Song",
+                path=tmp_path / "evicted.m4a",
+                path_looked_up=True,
+            ),
+            message=AudioMessage(caption="Song"),
+            progress=_progress(),
+        )
+
+        assert sent is upload_result
+        assert bot.send_audio.await_args_list[1].kwargs["filename"] == "Song.m4a"
+
+    async def test_an_evicted_file_with_nothing_cached_returns_none(
+        self, tmp_path: Path
+    ) -> None:
+        sent = await send_track(
+            _bot(),
+            InMemoryCache(),
+            chat_id=1,
+            track=Track(
+                VID,
+                title="Song",
+                path=tmp_path / "evicted.m4a",
+                path_looked_up=True,
+            ),
+            message=AudioMessage(caption="Song"),
+            progress=_progress(),
+        )
+        assert sent is None
+
+    async def test_a_lookup_that_found_nothing_is_not_repeated(self) -> None:
+        cache = InMemoryCache()
+        cache.get = AsyncMock(return_value=None)  # type: ignore[method-assign]
+
+        sent = await send_track(
+            _bot(),
+            cache,
+            chat_id=1,
+            track=Track(VID, title="Song", path=None, path_looked_up=True),
+            message=AudioMessage(caption="Song"),
+            progress=_progress(),
+        )
+
+        assert sent is None
+        cache.get.assert_not_called()
+
+
 class TestChapterIndexFollowUps:
     async def test_overflow_sends_the_index_as_a_reply(self, tmp_path: Path) -> None:
         bot = _bot(sent_id=42)
