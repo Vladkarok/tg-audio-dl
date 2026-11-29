@@ -12,6 +12,9 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 # below turns the raw string into a list.
 _UserIdList = Annotated[list[int], NoDecode]
 
+_MIB = 1024 * 1024
+_GIB = 1024 * _MIB
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -67,6 +70,40 @@ class Settings(BaseSettings):
     HEARTBEAT_INTERVAL_SECONDS: int = 30
     HEARTBEAT_PROBE_TIMEOUT_SECONDS: int = 20
     HEARTBEAT_MAX_FAILURES: int = 3
+
+    # Derived values. Settings holds what an operator writes in .env; the code
+    # wants bytes and directories. Converting here, once, means a call site
+    # cannot get a unit wrong and a new setting adds a property rather than
+    # another conversion at each place that reads it.
+
+    @property
+    def max_file_size_bytes(self) -> int:
+        """MAX_FILE_SIZE_MB in bytes, a megabyte being 1024 * 1024."""
+        return self.MAX_FILE_SIZE_MB * _MIB
+
+    @property
+    def cache_max_size_bytes(self) -> int:
+        """CACHE_MAX_SIZE_GB in bytes (GiB); truncated, since it is a budget."""
+        return int(self.CACHE_MAX_SIZE_GB * _GIB)
+
+    @property
+    def tmp_dir(self) -> Path:
+        """Where downloads are written before they are moved into the cache."""
+        return self.CACHE_DIR / "tmp"
+
+    @property
+    def s3_tmp_dir(self) -> Path:
+        """Where tracks fetched from S3 land before the disk cache adopts them."""
+        return self.CACHE_DIR / "s3_tmp"
+
+    @property
+    def upload_links_dir(self) -> Path:
+        """The per-send hardlinks bot/delivery.py makes (its _UPLOAD_LINK_DIR).
+
+        delivery builds the same directory from the track's parent, which is
+        CACHE_DIR; the name has to stay in step with it.
+        """
+        return self.CACHE_DIR / ".uploads"
 
     @field_validator(
         "TELEGRAM_LOCAL_SERVER_URL",

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from telegram.error import BadRequest, NetworkError, TimedOut
 
+from src.config import Settings
 from src.main import (
     _error_handler,
     _heartbeat_age,
@@ -37,20 +38,19 @@ def make_settings(
     cache_dir: Path = Path("/tmp/test_cache"),
     max_file_size_mb: int = 100,
     log_level: str = "INFO",
-):
-    settings = MagicMock()
-    settings.telegram_bot_token = token
-    settings.TELEGRAM_BOT_TOKEN = token
-    settings.telegram_local_server_url = local_server_url
-    settings.TELEGRAM_LOCAL_SERVER_URL = local_server_url
-    settings.cache_dir = cache_dir
-    settings.CACHE_DIR = cache_dir
-    settings.max_file_size_mb = max_file_size_mb
-    settings.MAX_FILE_SIZE_MB = max_file_size_mb
-    settings.log_level = log_level
-    settings.LOG_LEVEL = log_level
-    settings.TIMESTAMP_EDITOR_IDS = []
-    return settings
+    **overrides: object,
+) -> Settings:
+    """A real Settings, not a mock: the code under test reads derived
+    properties, and a MagicMock would answer any of them with another mock."""
+    return Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        TELEGRAM_BOT_TOKEN=token,
+        TELEGRAM_LOCAL_SERVER_URL=local_server_url,
+        CACHE_DIR=cache_dir,
+        MAX_FILE_SIZE_MB=max_file_size_mb,
+        LOG_LEVEL=log_level,
+        **overrides,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +276,7 @@ async def test_post_init_wires_dependencies(tmp_path):
     mock_downloader_cls.assert_called_once()
     call_kwargs = mock_downloader_cls.call_args[1]
     assert call_kwargs["download_dir"] == cache_dir / "tmp"
-    assert call_kwargs["max_file_size_bytes"] == settings.max_file_size_mb * 1024 * 1024
+    assert call_kwargs["max_file_size_bytes"] == 100 * 1024 * 1024
     assert mock_app.bot_data["downloader"] is fake_downloader
 
 

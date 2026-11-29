@@ -631,3 +631,40 @@ class TestHeartbeatAndPoolConfig:
         assert s.HEARTBEAT_INTERVAL_SECONDS == 15
         assert s.HEARTBEAT_PROBE_TIMEOUT_SECONDS == 10
         assert s.HEARTBEAT_MAX_FAILURES == 5
+
+
+class TestDerivedValues:
+    """The units and directories the code reads, computed from what .env says."""
+
+    @pytest.fixture(autouse=True)
+    def _set_token(self, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token-123")
+
+    def _settings(self, **values):
+        from src.config import Settings
+
+        return Settings(_env_file=None, **values)
+
+    def test_file_size_limit_in_bytes(self):
+        assert self._settings(MAX_FILE_SIZE_MB=2000).max_file_size_bytes == (
+            2000 * 1024 * 1024
+        )
+
+    def test_cache_budget_in_bytes_truncates_a_fractional_size(self):
+        s = self._settings(CACHE_MAX_SIZE_GB=0.5)
+        assert s.cache_max_size_bytes == 512 * 1024 * 1024
+        assert isinstance(s.cache_max_size_bytes, int)
+
+    def test_working_dirs_live_under_the_cache_dir(self, tmp_path):
+        s = self._settings(CACHE_DIR=tmp_path)
+        assert s.tmp_dir == tmp_path / "tmp"
+        assert s.s3_tmp_dir == tmp_path / "s3_tmp"
+        assert s.upload_links_dir == tmp_path / ".uploads"
+
+    def test_derived_values_follow_an_override(self, tmp_path):
+        """Properties, not fields frozen at load time."""
+        s = self._settings(CACHE_DIR=tmp_path, MAX_FILE_SIZE_MB=1)
+        s.CACHE_DIR = tmp_path / "elsewhere"
+        s.MAX_FILE_SIZE_MB = 2
+        assert s.tmp_dir == tmp_path / "elsewhere" / "tmp"
+        assert s.max_file_size_bytes == 2 * 1024 * 1024

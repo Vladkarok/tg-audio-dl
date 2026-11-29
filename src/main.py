@@ -249,7 +249,7 @@ async def _register_commands(
 
 async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> None:
     """Called after application is initialized. Wire dependencies into bot_data."""
-    settings = application.bot_data["settings"]
+    settings: Settings = application.bot_data["settings"]
 
     # Create cache dir
     settings.CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -272,24 +272,24 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
             raise
 
     application.bot_data["downloader"] = AudioDownloader(
-        download_dir=settings.CACHE_DIR / "tmp",
-        max_file_size_bytes=settings.MAX_FILE_SIZE_MB * 1024 * 1024,
+        download_dir=settings.tmp_dir,
+        max_file_size_bytes=settings.max_file_size_bytes,
         proxy_url=settings.PROXY_URL,
         cookies_file=settings.COOKIES_FILE,
         download_timeout=settings.DOWNLOAD_TIMEOUT_SECONDS,
     )
-    (settings.CACHE_DIR / "tmp").mkdir(parents=True, exist_ok=True)
+    settings.tmp_dir.mkdir(parents=True, exist_ok=True)
 
     # Schedule periodic cleanup of stale tmp files.
     # Always include s3_tmp so leftovers are removed even if S3 is later
     # disabled — cleanup_stale_tmp is a no-op when the directory is absent.
-    tmp_dirs = [settings.CACHE_DIR / "tmp", settings.CACHE_DIR / "s3_tmp"]
+    tmp_dirs = [settings.tmp_dir, settings.s3_tmp_dir]
     # Upload hardlinks. Swept only at startup, where nothing can be sending:
     # a send that outlives TMP_MAX_AGE_SECONDS, which a multi-gigabyte track
     # can, would otherwise have its link deleted out from under the Bot API
     # server. delivery removes each link itself when the send ends, so the
     # periodic sweep has nothing to do here anyway.
-    upload_links = settings.CACHE_DIR / ".uploads"
+    upload_links = settings.upload_links_dir
     max_age = settings.TMP_MAX_AGE_SECONDS
     interval = settings.TMP_CLEANUP_INTERVAL_SECONDS
 
