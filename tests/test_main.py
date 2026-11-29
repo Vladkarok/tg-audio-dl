@@ -829,6 +829,52 @@ async def test_post_init_skips_the_proxy_check_without_a_proxy(tmp_path):
     check.assert_not_awaited()
 
 
+class TestCookieJarStaysPrivate:
+    """The jar holds a logged-in session; the cache is readable by its group."""
+
+    def test_a_missing_jar_is_created_private_and_loadable(self, tmp_path):
+        from yt_dlp.cookies import YoutubeDLCookieJar
+
+        from src.main import _keep_cookie_jar_private
+
+        jar = tmp_path / "cookies.txt"
+        _keep_cookie_jar_private(jar)
+
+        assert jar.stat().st_mode & 0o777 == 0o600
+        YoutubeDLCookieJar(str(jar)).load()  # yt-dlp refuses a headerless jar
+
+    def test_a_group_readable_jar_is_tightened_and_kept(self, tmp_path):
+        from src.main import _keep_cookie_jar_private
+
+        jar = tmp_path / "cookies.txt"
+        jar.write_text("# Netscape HTTP Cookie File\nsession\n")
+        jar.chmod(0o640)
+
+        _keep_cookie_jar_private(jar)
+
+        assert jar.stat().st_mode & 0o777 == 0o600
+        assert "session" in jar.read_text()
+
+    def test_a_failure_only_warns(self, tmp_path, caplog):
+        from src.main import _keep_cookie_jar_private
+
+        with caplog.at_level(logging.WARNING):
+            _keep_cookie_jar_private(tmp_path / "missing-dir" / "cookies.txt")
+
+        assert "Could not create COOKIES_FILE" in caplog.text
+
+    async def test_post_init_makes_the_jar_private(self, tmp_path):
+        jar = tmp_path / "cookies.txt"
+        jar.write_text("# Netscape HTTP Cookie File\n")
+        jar.chmod(0o644)
+
+        await _post_init_with(
+            make_settings(cache_dir=tmp_path / "cache", COOKIES_FILE=str(jar))
+        )
+
+        assert jar.stat().st_mode & 0o777 == 0o600
+
+
 class TestConfigurationErrorAtStartup:
     def test_exits_with_a_config_code_naming_the_setting(
         self, tmp_path, monkeypatch, caplog
@@ -836,7 +882,9 @@ class TestConfigurationErrorAtStartup:
         from src import main as main_module
 
         def bad_settings():
-            return make_settings(COOKIES_FILE=str(tmp_path / "missing.txt"))
+            return make_settings(
+                COOKIES_FILE=str(tmp_path / "no-such-dir" / "cookies.txt")
+            )
 
         monkeypatch.setattr(main_module, "get_settings", bad_settings)
         build = MagicMock()

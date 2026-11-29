@@ -272,16 +272,27 @@ class Settings(BaseSettings):
         writes the jar back to that path when each call ends. Under the
         read-only container that write fails, so a typo here fails every
         download, forever, with an error that never names this setting.
+
+        A file that does not exist yet is fine when its directory is
+        writable: yt-dlp creates it on the first save.
         """
         if v is None:
             return v
         path = Path(v)
-        if not path.is_file():
-            raise ValueError(f"COOKIES_FILE {v} does not exist or is not a file")
-        if not os.access(path, os.R_OK | os.W_OK):
+        if path.exists():
+            if not path.is_file():
+                raise ValueError(f"COOKIES_FILE {v} is not a file")
+            if not os.access(path, os.R_OK | os.W_OK):
+                raise ValueError(
+                    f"COOKIES_FILE {v} must be readable and writable by the bot: "
+                    "yt-dlp rewrites it after every call"
+                )
+            return v
+        parent = path.parent
+        if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
             raise ValueError(
-                f"COOKIES_FILE {v} must be readable and writable by the bot: "
-                "yt-dlp rewrites it after every call"
+                f"COOKIES_FILE {v} does not exist, and the bot cannot create it "
+                f"in {parent}: yt-dlp writes the jar there after every call"
             )
         return v
 

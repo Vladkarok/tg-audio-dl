@@ -317,7 +317,7 @@ async def _check_proxy(
             "until it is",
             host,
             port,
-            exc or type(exc).__name__,
+            str(exc) or type(exc).__name__,
         )
         return False
     writer.close()
@@ -325,6 +325,42 @@ async def _check_proxy(
         await writer.wait_closed()
     log.info("Proxy %s:%d is reachable", host, port)
     return True
+
+
+_COOKIE_JAR_HEADER: Final = "# Netscape HTTP Cookie File\n"
+
+
+def _keep_cookie_jar_private(path: Path) -> None:
+    """Make COOKIES_FILE readable by the bot alone, creating it if missing.
+
+    The jar holds a logged-in session. If it sits in the cache, the cache's
+    group is the Bot API server's (see scripts/grant_sidecar_cache_access.sh),
+    and a file yt-dlp creates there would be readable by that group. yt-dlp
+    rewrites an existing jar in place, so the mode set here sticks. A missing
+    jar is created with just the header yt-dlp requires, rather than left for
+    yt-dlp to create with the default mode.
+
+    Best-effort: a failure is logged, since the validator already checked
+    that yt-dlp can use the path.
+    """
+    log = logging.getLogger(__name__)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    except OSError:
+        log.warning("Could not create COOKIES_FILE %s", path, exc_info=True)
+        return
+    else:
+        with os.fdopen(fd, "w", encoding="utf-8") as jar:
+            jar.write(_COOKIE_JAR_HEADER)
+        return
+    try:
+        if path.stat().st_mode & 0o077:
+            path.chmod(0o600)
+            log.info("COOKIES_FILE %s is now readable by the bot only", path)
+    except OSError:
+        log.warning("Could not make COOKIES_FILE %s private", path, exc_info=True)
 
 
 async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> None:
@@ -350,6 +386,9 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
                 "S3 access check failed — verify credentials and bucket name: %s", exc
             )
             raise
+
+    if settings.COOKIES_FILE is not None:
+        _keep_cookie_jar_private(Path(settings.COOKIES_FILE))
 
     # Unlike S3, a dead proxy only warns: see _check_proxy for why.
     if settings.PROXY_URL is not None:

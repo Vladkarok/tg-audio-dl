@@ -476,16 +476,41 @@ class TestCookiesFileValidation:
         s = Settings()
         assert s.COOKIES_FILE == str(cookies)
 
-    def test_a_missing_cookies_file_fails_naming_the_setting(
+    def test_a_cookies_file_yt_dlp_can_create_is_accepted(self, monkeypatch, tmp_path):
+        """yt-dlp creates a missing jar on its first save, so this works today."""
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("COOKIES_FILE", str(tmp_path / "cookies.txt"))
+        from src.config import Settings
+
+        assert Settings().COOKIES_FILE == str(tmp_path / "cookies.txt")
+
+    def test_a_missing_cookies_file_in_a_missing_dir_fails_naming_the_setting(
         self, monkeypatch, tmp_path
     ):
         """A typo used to reach yt-dlp, which skips the file without a word."""
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
-        monkeypatch.setenv("COOKIES_FILE", str(tmp_path / "cookeis.txt"))
+        monkeypatch.setenv("COOKIES_FILE", str(tmp_path / "cahce" / "cookies.txt"))
         from src.config import Settings
 
         with pytest.raises(ValidationError, match="COOKIES_FILE .* does not exist"):
             Settings()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can write anything")
+    def test_a_missing_cookies_file_in_a_read_only_dir_is_refused(
+        self, monkeypatch, tmp_path
+    ):
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        locked.chmod(0o500)
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("COOKIES_FILE", str(locked / "cookies.txt"))
+        from src.config import Settings
+
+        try:
+            with pytest.raises(ValidationError, match="cannot create it"):
+                Settings()
+        finally:
+            locked.chmod(0o700)
 
     def test_a_directory_is_not_a_cookies_file(self, monkeypatch, tmp_path):
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")

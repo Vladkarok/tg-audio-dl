@@ -54,7 +54,7 @@ Details in [DEPLOY.md](DEPLOY.md#automated-yt-dlp-releases).
 | `CHAPTER_PAGES_ENABLED` | `true` | Render overflowing chapter lists as paginated pages with inline nav buttons (and enable `/chapters`). Set `false` for the legacy multi-message chapter index |
 | `LOG_LEVEL` | `INFO` | Logging level (DEBUG/INFO/WARNING/ERROR/CRITICAL) |
 | `PROXY_URL` | `None` | SOCKS5/HTTP proxy for yt-dlp (required on datacenter IPs); see [DEPLOY.md](DEPLOY.md). Dialled once at startup: unreachable logs a warning, it does not stop the bot |
-| `COOKIES_FILE` | `None` | Netscape cookies file for yt-dlp, path inside the bot container. Startup fails unless it exists and is readable and writable (yt-dlp writes it back) |
+| `COOKIES_FILE` | `None` | Netscape cookies file for yt-dlp, path inside the bot container. yt-dlp writes it back, so startup fails unless it is readable and writable, or missing in a writable directory. The bot keeps it mode 0600 |
 | `HOST_DOCKER_INTERNAL` | `host-gateway` | What `host.docker.internal` resolves to in the bot container (read by docker-compose, not the bot). Set the host's LAN IP when the proxy listens only there |
 | `TELEGRAM_READ_TIMEOUT_SECONDS` | `300` | Bot API read timeout |
 | `TELEGRAM_WRITE_TIMEOUT_SECONDS` | `300` | Bot API write timeout |
