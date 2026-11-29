@@ -40,18 +40,27 @@ docker compose run --rm --no-deps -T --user root \
   --entrypoint sh bot -c '
   set -eu
   cd /app/cache
+  # The cookie jar (COOKIES_FILE, from the bot'"'"'s .env) holds a logged-in
+  # session and the server never sends it, so it stays the bot'"'"'s alone: the
+  # bot keeps it 0600 and this leaves it be. "-path" never matches an empty
+  # pattern, so with no jar in the cache nothing is skipped.
+  case ${COOKIES_FILE:-} in
+    /app/cache/*) skip="./${COOKIES_FILE#/app/cache/}" ;;
+    *) skip="" ;;
+  esac
   # The running bot keeps creating and deleting entries while this walks the
   # tree (an upload link per send, a .dl-* dir per download, temp files for
   # atomic writes). An entry that vanishes mid-walk is not an error here, so
   # the fixing pass tolerates it; the checking pass afterwards is what decides.
   fix() {
-    find . -ignore_readdir_race ! -group "$1" -exec chgrp -h "$1" {} + 2>/dev/null || :
+    find . -ignore_readdir_race ! -path "$skip" ! -group "$1" -exec chgrp -h "$1" {} + 2>/dev/null || :
     find . -ignore_readdir_race -type d ! -perm -g=rxs -exec chmod g+rxs {} + 2>/dev/null || :
-    find . -ignore_readdir_race -type f ! -perm -g=r -exec chmod g+r {} + 2>/dev/null || :
+    find . -ignore_readdir_race -type f ! -path "$skip" ! -perm -g=r -exec chmod g+r {} + 2>/dev/null || :
   }
   wrong() {
-    find . -ignore_readdir_race \( ! -group "$1" -o -type d ! -perm -g=rxs \
-      -o -type f ! -perm -g=r \) -print 2>/dev/null | head -n 5
+    find . -ignore_readdir_race ! -path "$skip" \( ! -group "$1" \
+      -o -type d ! -perm -g=rxs -o -type f ! -perm -g=r \) -print 2>/dev/null \
+      | head -n 5
   }
   fix "$1"
   # A second pass catches anything created in a directory before it got its

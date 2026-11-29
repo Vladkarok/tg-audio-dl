@@ -1,9 +1,10 @@
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any
 
-from pydantic import field_validator, model_validator
+from pydantic import ValidationError, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # The user-id list settings are comma-separated ("1,2"), not JSON. NoDecode
@@ -11,6 +12,9 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 # environment variables and the .env file alike); parse_allowed_user_ids
 # below turns the raw string into a list.
 _UserIdList = Annotated[list[int], NoDecode]
+
+_MIB = 1024 * 1024
+_GIB = 1024 * _MIB
 
 
 class Settings(BaseSettings):
@@ -56,6 +60,12 @@ class Settings(BaseSettings):
     # False to fall back to the legacy multi-message chapter index.
     CHAPTER_PAGES_ENABLED: bool = True
 
+    # Telegram Bot API HTTP timeouts: the defaults for every call the bot
+    # makes, next to the pool timeout below so all four live in one place.
+    # Sending audio overrides read/write with its own, in bot/delivery.py.
+    TELEGRAM_READ_TIMEOUT_SECONDS: float = 300.0
+    TELEGRAM_WRITE_TIMEOUT_SECONDS: float = 300.0
+    TELEGRAM_CONNECT_TIMEOUT_SECONDS: float = 30.0
     # Telegram HTTPX connection pool: how long a request waits for a free
     # connection before failing instead of blocking forever.
     POOL_TIMEOUT_SECONDS: float = 20.0
@@ -67,6 +77,40 @@ class Settings(BaseSettings):
     HEARTBEAT_INTERVAL_SECONDS: int = 30
     HEARTBEAT_PROBE_TIMEOUT_SECONDS: int = 20
     HEARTBEAT_MAX_FAILURES: int = 3
+
+    # Derived values. Settings holds what an operator writes in .env; the code
+    # wants bytes and directories. Converting here, once, means a call site
+    # cannot get a unit wrong and a new setting adds a property rather than
+    # another conversion at each place that reads it.
+
+    @property
+    def max_file_size_bytes(self) -> int:
+        """MAX_FILE_SIZE_MB in bytes, a megabyte being 1024 * 1024."""
+        return self.MAX_FILE_SIZE_MB * _MIB
+
+    @property
+    def cache_max_size_bytes(self) -> int:
+        """CACHE_MAX_SIZE_GB in bytes (GiB); truncated, since it is a budget."""
+        return int(self.CACHE_MAX_SIZE_GB * _GIB)
+
+    @property
+    def tmp_dir(self) -> Path:
+        """Where downloads are written before they are moved into the cache."""
+        return self.CACHE_DIR / "tmp"
+
+    @property
+    def s3_tmp_dir(self) -> Path:
+        """Where tracks fetched from S3 land before the disk cache adopts them."""
+        return self.CACHE_DIR / "s3_tmp"
+
+    @property
+    def upload_links_dir(self) -> Path:
+        """The per-send hardlinks bot/delivery.py makes (its _UPLOAD_LINK_DIR).
+
+        delivery builds the same directory from the track's parent, which is
+        CACHE_DIR; the name has to stay in step with it.
+        """
+        return self.CACHE_DIR / ".uploads"
 
     @field_validator(
         "TELEGRAM_LOCAL_SERVER_URL",
@@ -154,11 +198,16 @@ class Settings(BaseSettings):
             raise ValueError("TMP_CLEANUP_INTERVAL_SECONDS must be at least 60")
         return v
 
-    @field_validator("POOL_TIMEOUT_SECONDS")
+    @field_validator(
+        "TELEGRAM_READ_TIMEOUT_SECONDS",
+        "TELEGRAM_WRITE_TIMEOUT_SECONDS",
+        "TELEGRAM_CONNECT_TIMEOUT_SECONDS",
+        "POOL_TIMEOUT_SECONDS",
+    )
     @classmethod
-    def validate_pool_timeout(cls, v: float) -> float:
+    def validate_http_timeout(cls, v: float, info: ValidationInfo) -> float:
         if v <= 0:
-            raise ValueError("POOL_TIMEOUT_SECONDS must be positive")
+            raise ValueError(f"{info.field_name} must be positive")
         return v
 
     @field_validator("HEARTBEAT_INTERVAL_SECONDS")
@@ -214,6 +263,39 @@ class Settings(BaseSettings):
             )
         return v
 
+    @field_validator("COOKIES_FILE")
+    @classmethod
+    def validate_cookies_file(cls, v: str | None) -> str | None:
+        """Refuse to start on a cookies file yt-dlp cannot use.
+
+        yt-dlp skips a cookies file it cannot read without a word, then
+        writes the jar back to that path when each call ends. Under the
+        read-only container that write fails, so a typo here fails every
+        download, forever, with an error that never names this setting.
+
+        A file that does not exist yet is fine when its directory is
+        writable: yt-dlp creates it on the first save.
+        """
+        if v is None:
+            return v
+        path = Path(v)
+        if path.exists():
+            if not path.is_file():
+                raise ValueError(f"COOKIES_FILE {v} is not a file")
+            if not os.access(path, os.R_OK | os.W_OK):
+                raise ValueError(
+                    f"COOKIES_FILE {v} must be readable and writable by the bot: "
+                    "yt-dlp rewrites it after every call"
+                )
+            return v
+        parent = path.parent
+        if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+            raise ValueError(
+                f"COOKIES_FILE {v} does not exist, and the bot cannot create it "
+                f"in {parent}: yt-dlp writes the jar there after every call"
+            )
+        return v
+
     @field_validator("TELEGRAM_BOT_TOKEN")
     @classmethod
     def validate_bot_token(cls, v: str) -> str:
@@ -238,6 +320,21 @@ class Settings(BaseSettings):
                 "to avoid deleting files that are still being downloaded"
             )
         return self
+
+
+def describe_validation_error(exc: ValidationError) -> str:
+    """Name each invalid setting and what is wrong with it, on one line.
+
+    Not ``str(exc)``, which quotes every input value: PROXY_URL carries the
+    proxy's credentials, and a malformed token is still the token. Whatever
+    prints this (startup logs, the deploy smoke check) ends up in places
+    secrets should not.
+    """
+    problems = []
+    for error in exc.errors(include_url=False, include_input=False):
+        where = ".".join(str(part) for part in error["loc"]) or "settings"
+        problems.append(f"{where}: {error['msg']}")
+    return "; ".join(problems)
 
 
 @lru_cache(maxsize=1)
