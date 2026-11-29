@@ -24,8 +24,8 @@ from dataclasses import dataclass, field
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-from src.cache.base import validate_video_id
 from src.chapter_types import Chapter, Chapters
+from src.utils.media_files import validate_cache_key
 
 _CAPTION_MAX = 1024
 _MESSAGE_MAX = 4096
@@ -432,7 +432,7 @@ def parse_chapter_page_callback_data(data: str) -> tuple[str, int] | None:
     if page_index < 0:
         return None
     try:
-        validate_video_id(video_id)
+        validate_cache_key(video_id)
     except ValueError:
         return None
     return video_id, page_index

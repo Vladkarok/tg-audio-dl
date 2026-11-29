@@ -30,6 +30,7 @@ from src.bot.media import AudioTags, read_tags
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.bot.timestamps import TimestampParseError, parse_timestamps
 from src.cache.base import CacheBackend
+from src.chapter_types import Chapters
 from src.downloader.client import (
     DownloadError,
     DownloadProgress,
@@ -432,7 +433,7 @@ async def _apply_chapters_in_place(
     *,
     video_id: str,
     title: str,
-    chapters: tuple[tuple[int, str], ...] | None,
+    chapters: Chapters | None,
     paginate: bool,
 ) -> bool:
     """Rewrite an existing audio message's caption to show *chapters*.
@@ -485,7 +486,7 @@ async def _resend_cached_audio(
     parsed_url: ParsedURL | None,
     video_id: str,
     display_title: str,
-    chapters: tuple[tuple[int, str], ...] | None,
+    chapters: Chapters | None,
 ) -> None:
     """Resend already-cached audio with a freshly built caption.
 

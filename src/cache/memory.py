@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from src.cache.base import CacheBackend, Chapters, Eviction
+from src.cache.base import CacheBackend, Eviction
+from src.chapter_types import Chapters
 from src.utils.media_files import validate_audio_file, validate_cache_key
 
 

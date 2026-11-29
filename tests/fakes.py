@@ -6,8 +6,9 @@ import itertools
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from src.cache.base import CacheBackend, Chapters
+from src.cache.base import CacheBackend
 from src.cache.memory import InMemoryCache
+from src.chapter_types import Chapters
 
 _CACHE_METHODS = tuple(
     name

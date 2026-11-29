@@ -14,13 +14,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol
 
-from src.utils.media_files import validate_cache_key
-
-Chapters = tuple[tuple[int, str], ...]
-
-# The old name, still imported by src/bot/captions.py. One function, so the
-# check and its InvalidCacheKeyError are the same whichever name is used.
-validate_video_id = validate_cache_key
+from src.chapter_types import Chapters
 
 
 class EntryTooLargeError(Exception):

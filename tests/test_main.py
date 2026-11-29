@@ -32,6 +32,13 @@ from src.main import (
 # ---------------------------------------------------------------------------
 
 
+def _fake_cache() -> MagicMock:
+    """A cache whose startup probe passes, as a disk-only cache's does."""
+    cache = MagicMock()
+    cache.probe = AsyncMock()
+    return cache
+
+
 def make_settings(
     token: str = "123456:ABC-DEF",
     local_server_url: str | None = None,
@@ -237,7 +244,7 @@ async def test_post_init_creates_cache_dir(tmp_path):
     mock_app.bot.set_my_commands = AsyncMock()
 
     with (
-        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.create_cache", return_value=_fake_cache()),
         patch("src.main.AudioDownloader", return_value=MagicMock()),
         patch("src.main._start_heartbeat"),
     ):
@@ -256,7 +263,7 @@ async def test_post_init_wires_dependencies(tmp_path):
     mock_app.bot_data = {"settings": settings}
     mock_app.bot.set_my_commands = AsyncMock()
 
-    fake_cache = MagicMock()
+    fake_cache = _fake_cache()
     fake_downloader = MagicMock()
 
     with (
@@ -290,7 +297,7 @@ async def test_post_init_uses_settings_token_attribute(tmp_path):
     mock_app.bot.set_my_commands = AsyncMock()
 
     with (
-        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.create_cache", return_value=_fake_cache()),
         patch("src.main.AudioDownloader", return_value=MagicMock()),
         patch("src.main.get_settings") as mock_get_settings,
         patch("src.main._start_heartbeat"),
@@ -545,7 +552,7 @@ async def test_post_init_registers_the_menu(tmp_path):
     mock_app.bot.set_my_commands = AsyncMock()
 
     with (
-        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.create_cache", return_value=_fake_cache()),
         patch("src.main.AudioDownloader", return_value=MagicMock()),
         patch("src.main._start_heartbeat"),
     ):
@@ -583,7 +590,7 @@ async def test_post_init_schedules_the_sweep_and_runs_one_at_startup(tmp_path):
     mock_app.job_queue.run_repeating = MagicMock()
 
     with (
-        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.create_cache", return_value=_fake_cache()),
         patch("src.main.AudioDownloader", return_value=MagicMock()),
         patch("src.main._start_heartbeat"),
         patch("src.main.cleanup_stale_tmp", return_value=0) as sweep,
@@ -607,7 +614,7 @@ async def test_post_init_refuses_to_start_without_a_job_queue(tmp_path):
     mock_app.job_queue = None
 
     with (
-        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.create_cache", return_value=_fake_cache()),
         patch("src.main.AudioDownloader", return_value=MagicMock()),
         patch("src.main._start_heartbeat"),
         patch("src.main.cleanup_stale_tmp", return_value=0),
@@ -676,7 +683,7 @@ async def test_a_failing_startup_sweep_does_not_stop_the_bot(tmp_path):
     mock_app.bot.set_my_commands = AsyncMock()
 
     with (
-        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.create_cache", return_value=_fake_cache()),
         patch("src.main.AudioDownloader", return_value=MagicMock()),
         patch("src.main._start_heartbeat"),
         patch("src.main.cleanup_stale_tmp", side_effect=PermissionError("nope")),
@@ -701,7 +708,7 @@ class TestUploadLinksAreSweptOnlyAtStartup:
             return 0
 
         with (
-            patch("src.main.create_cache", return_value=MagicMock()),
+            patch("src.main.create_cache", return_value=_fake_cache()),
             patch("src.main.AudioDownloader", return_value=MagicMock()),
             patch("src.main._start_heartbeat"),
             patch("src.main.cleanup_stale_tmp", side_effect=record),
@@ -803,7 +810,7 @@ async def _post_init_with(settings):
     mock_app.bot_data = {"settings": settings}
     mock_app.bot.set_my_commands = AsyncMock()
     with (
-        patch("src.main.create_cache", return_value=MagicMock()),
+        patch("src.main.create_cache", return_value=_fake_cache()),
         patch("src.main.AudioDownloader", return_value=MagicMock()),
         patch("src.main._start_heartbeat"),
         patch("src.main._check_proxy", AsyncMock(return_value=False)) as check,
@@ -821,6 +828,38 @@ async def test_post_init_dials_the_proxy_and_starts_even_when_it_is_down(tmp_pat
 
     check.assert_awaited_once_with("socks5://proxy.invalid:1080")
     assert "downloader" in app.bot_data, "startup must carry on"
+
+
+async def test_post_init_probes_the_cache(tmp_path):
+    cache = _fake_cache()
+    mock_app = MagicMock()
+    mock_app.bot_data = {"settings": make_settings(cache_dir=tmp_path / "cache")}
+    mock_app.bot.set_my_commands = AsyncMock()
+    with (
+        patch("src.main.create_cache", return_value=cache),
+        patch("src.main.AudioDownloader", return_value=MagicMock()),
+        patch("src.main._start_heartbeat"),
+    ):
+        await post_init(mock_app)
+
+    cache.probe.assert_awaited_once_with()
+
+
+async def test_post_init_fails_when_the_cache_probe_fails(tmp_path, caplog):
+    """A bad bucket or credentials stop the boot instead of failing later."""
+    cache = _fake_cache()
+    cache.probe.side_effect = RuntimeError("AccessDenied")
+    mock_app = MagicMock()
+    mock_app.bot_data = {"settings": make_settings(cache_dir=tmp_path / "cache")}
+    with (
+        patch("src.main.create_cache", return_value=cache),
+        caplog.at_level(logging.ERROR),
+        pytest.raises(RuntimeError, match="AccessDenied"),
+    ):
+        await post_init(mock_app)
+
+    assert "Cache access check failed" in caplog.text
+    assert "downloader" not in mock_app.bot_data
 
 
 async def test_post_init_skips_the_proxy_check_without_a_proxy(tmp_path):

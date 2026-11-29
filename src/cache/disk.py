@@ -16,6 +16,7 @@ from pathlib import Path
 import aiofiles
 
 from src.cache.base import CacheBackend, EntryTooLargeError, Eviction
+from src.chapter_types import Chapters
 from src.utils.media_files import (
     AUDIO_EXTENSIONS,
     is_cache_key,
@@ -285,7 +286,7 @@ class DiskCache(CacheBackend):
             return None
         return matches[0] if matches else None
 
-    async def get_chapters(self, video_id: str) -> tuple[tuple[int, str], ...] | None:
+    async def get_chapters(self, video_id: str) -> Chapters | None:
         """Return cached chapters from JSON sidecar, or None."""
         validate_cache_key(video_id)
         path = self._chapters_path(video_id)
@@ -299,18 +300,14 @@ class DiskCache(CacheBackend):
             logger.debug("Could not read chapters for %s", video_id, exc_info=True)
             return None
 
-    async def store_chapters(
-        self, video_id: str, chapters: tuple[tuple[int, str], ...]
-    ) -> None:
+    async def store_chapters(self, video_id: str, chapters: Chapters) -> None:
         """Persist chapters as a JSON sidecar file."""
         validate_cache_key(video_id)
         self._ensure_cache_dir()
         data = json.dumps(list(chapters))
         self._atomic_write_text(self._chapters_path(video_id), data)
 
-    async def get_manual_chapters(
-        self, video_id: str
-    ) -> tuple[tuple[int, str], ...] | None:
+    async def get_manual_chapters(self, video_id: str) -> Chapters | None:
         """Return hand-entered chapters, or None when none are stored.
 
         An empty tuple is a valid stored value (an intentional "no chapters"
@@ -329,9 +326,7 @@ class DiskCache(CacheBackend):
             )
             return None
 
-    async def store_manual_chapters(
-        self, video_id: str, chapters: tuple[tuple[int, str], ...]
-    ) -> None:
+    async def store_manual_chapters(self, video_id: str, chapters: Chapters) -> None:
         """Persist hand-entered chapters, replacing any previous set."""
         validate_cache_key(video_id)
         self._ensure_cache_dir()

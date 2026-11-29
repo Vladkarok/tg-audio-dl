@@ -3,9 +3,10 @@
 import logging
 from pathlib import Path
 
-from src.cache.base import CacheBackend, Chapters, Eviction, RemoteTier
+from src.cache.base import CacheBackend, Eviction, RemoteTier
 from src.cache.disk import DiskCache
 from src.cache.s3 import S3Cache
+from src.chapter_types import Chapters
 from src.config import Settings
 from src.utils.keyed_lock import KeyedLock
 
@@ -224,7 +225,7 @@ def create_cache(settings: Settings) -> CacheBackend:
     """
     disk = DiskCache(
         cache_dir=settings.CACHE_DIR,
-        max_size_bytes=int(settings.CACHE_MAX_SIZE_GB * 1024**3),
+        max_size_bytes=settings.cache_max_size_bytes,
     )
 
     if not settings.S3_ENABLED:
@@ -232,11 +233,10 @@ def create_cache(settings: Settings) -> CacheBackend:
 
     if settings.S3_BUCKET is None:
         raise RuntimeError("S3_BUCKET must be set when S3_ENABLED=True")
-    s3_tmp_dir = settings.CACHE_DIR / "s3_tmp"
-    s3_tmp_dir.mkdir(parents=True, exist_ok=True)
+    settings.s3_tmp_dir.mkdir(parents=True, exist_ok=True)
     s3 = S3Cache(
         bucket=settings.S3_BUCKET,
         region=settings.AWS_REGION,
-        local_tmp_dir=s3_tmp_dir,
+        local_tmp_dir=settings.s3_tmp_dir,
     )
     return CompositeCache(disk=disk, s3=s3)

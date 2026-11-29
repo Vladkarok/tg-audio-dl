@@ -20,7 +20,7 @@ from pathlib import Path
 import boto3
 from botocore.exceptions import ClientError
 
-from src.cache.base import Chapters
+from src.chapter_types import Chapters
 from src.utils.media_files import AUDIO_EXTENSIONS, validate_cache_key
 
 logger = logging.getLogger(__name__)
