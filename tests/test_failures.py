@@ -12,6 +12,7 @@ from src.downloader.failures import (
     VideoUnavailableError,
     classify,
     failure_from,
+    unexpected_failure,
 )
 
 
@@ -108,4 +109,27 @@ class TestKindDefaults:
 
     def test_kind_can_be_given(self) -> None:
         error = DownloadError("x", kind=FailureKind.TRANSIENT)
+        assert error.kind is FailureKind.TRANSIENT
+
+
+class TestUnexpectedFailure:
+    """Exceptions yt-dlp did not raise are never read as unavailable or geo."""
+
+    def test_geo_wording_does_not_make_it_geo_blocked(self) -> None:
+        error = unexpected_failure(
+            "unexpected error: title 'not available in your country'",
+            context="Download failed",
+        )
+        assert type(error) is DownloadError
+        assert error.kind is FailureKind.PERMANENT
+
+    def test_unavailable_wording_does_not_make_it_unavailable(self) -> None:
+        error = unexpected_failure("unexpected error: private video", context="x")
+        assert type(error) is DownloadError
+        assert error.kind is FailureKind.PERMANENT
+
+    def test_a_transient_cause_is_still_retried(self) -> None:
+        error = unexpected_failure(
+            "unexpected error: Connection reset by peer", context="Download failed"
+        )
         assert error.kind is FailureKind.TRANSIENT

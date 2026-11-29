@@ -153,3 +153,17 @@ def failure_from(message: str, *, context: str) -> DownloadError:
     if kind is FailureKind.UNAVAILABLE:
         return VideoUnavailableError(message)
     return DownloadError(f"{context}: {message}", kind=kind)
+
+
+def unexpected_failure(message: str, *, context: str) -> DownloadError:
+    """Build the error for an exception yt-dlp did not raise itself.
+
+    Its text is not a yt-dlp report, so it is never read as "unavailable" or
+    "geo-blocked": a geo phrase quoted in some unrelated error must not send
+    the download through a fallback route. It can still be transient (a raw
+    connection reset that escaped yt-dlp's own handling is worth a retry).
+    """
+    kind = classify(message)
+    if kind is not FailureKind.TRANSIENT:
+        kind = FailureKind.PERMANENT
+    return DownloadError(f"{context}: {message}", kind=kind)

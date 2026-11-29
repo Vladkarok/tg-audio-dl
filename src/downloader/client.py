@@ -46,7 +46,7 @@ from src.downloader.failures import FailureKind as FailureKind
 from src.downloader.failures import FileTooLargeError as FileTooLargeError
 from src.downloader.failures import GeoBlockedError as GeoBlockedError
 from src.downloader.failures import VideoUnavailableError as VideoUnavailableError
-from src.downloader.failures import failure_from
+from src.downloader.failures import failure_from, unexpected_failure
 from src.downloader.url_parser import (
     ParsedURL,
     Platform,
@@ -796,7 +796,7 @@ class AudioDownloader:
         ) as exc:
             raise failure_from(self._sanitize_error(str(exc)), context=context) from exc
         except Exception as exc:
-            raise failure_from(
+            raise unexpected_failure(
                 self._sanitize_error(f"unexpected error: {exc}"), context=context
             ) from exc
 
@@ -918,10 +918,6 @@ class AudioDownloader:
         # rename — atomic and cheap.
         os.replace(located, canonical)
         return canonical
-
-    # ------------------------------------------------------------------
-    # yt-dlp options builder
-    # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------
     # Progress hook bridge: sync (yt-dlp) → async (caller)
