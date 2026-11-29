@@ -237,6 +237,34 @@ class TestS3CacheChapters:
 
             assert await cache.get_chapters("dQw4w9WgXcQ") is None
 
+    async def test_old_chapters_go_before_the_new_audio_arrives(
+        self, local_tmp: Path, source_file: Path
+    ) -> None:
+        """A crash between the two calls must leave no chapters, not stale ones."""
+        cache, mock_client = _make_cache_with_mock_client(local_tmp)
+
+        await cache.put("dQw4w9WgXcQ", source_file)
+
+        calls = [
+            (name, kwargs.get("Key"))
+            for name, _args, kwargs in mock_client.method_calls
+            if name in ("delete_object", "upload_file")
+        ]
+        chapters_delete = calls.index(
+            ("delete_object", "audio/dQw4w9WgXcQ.chapters.json")
+        )
+        assert chapters_delete < calls.index(("upload_file", None))
+
+    async def test_a_failed_chapters_delete_still_uploads_the_audio(
+        self, local_tmp: Path, source_file: Path
+    ) -> None:
+        cache, mock_client = _make_cache_with_mock_client(local_tmp)
+        mock_client.delete_object.side_effect = _make_client_error("500")
+
+        await cache.put("dQw4w9WgXcQ", source_file)
+
+        mock_client.upload_file.assert_called_once()
+
     async def test_a_failed_store_does_not_raise(self, local_tmp: Path) -> None:
         cache, mock_client = _make_cache_with_mock_client(local_tmp)
         mock_client.put_object.side_effect = _make_client_error("403")

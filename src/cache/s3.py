@@ -167,20 +167,30 @@ class S3Cache:
             # the old extension, not the new one (which has higher priority
             # and would shadow the old key in _find_s3_key).
             old_key = self._find_s3_key(video_id)
-            # Upload first, then delete — ensures there is always at least
-            # one valid object (no availability gap for concurrent get).
+            # New audio, so chapters stored for the old one no longer apply.
+            # A /redownload whose S3 delete failed leaves them behind, and a
+            # new download that reports no chapters would never overwrite
+            # them; a later restore would attach them to the new edit. They
+            # go before the upload, so a crash in between leaves "no
+            # chapters", which /refresh fetches again, rather than the old
+            # edit's. S3 answers a delete of a missing key with success, so
+            # a failure here is real; the audio is uploaded regardless.
+            try:
+                self._client.delete_object(
+                    Bucket=self._bucket, Key=_chapters_key(video_id)
+                )
+            except ClientError:
+                logger.warning(
+                    "S3Cache.put could not drop old chapters for %s",
+                    video_id,
+                    exc_info=True,
+                )
+            # Upload first, then delete the old variant: there is always at
+            # least one valid object (no availability gap for concurrent get).
             self._client.upload_file(str(file_path), self._bucket, key)
             if old_key is not None and old_key != key:
                 with contextlib.suppress(ClientError):
                     self._client.delete_object(Bucket=self._bucket, Key=old_key)
-            # New audio, so chapters stored for the old one no longer apply.
-            # A /redownload whose S3 delete failed leaves them behind, and a
-            # new download that reports no chapters would never overwrite
-            # them; a later restore would attach them to the new edit.
-            with contextlib.suppress(ClientError):
-                self._client.delete_object(
-                    Bucket=self._bucket, Key=_chapters_key(video_id)
-                )
 
         try:
             await _run_blocking(_upload)
