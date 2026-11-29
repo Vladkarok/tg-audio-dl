@@ -2,8 +2,9 @@
 
 ``CacheBackend`` is what ``create_cache`` returns and what handlers use.
 ``RemoteTier`` is the much smaller thing CompositeCache keeps behind the disk:
-audio only. Sidecars stay on disk, and a file_id belongs to one bot instance,
-so it could never be shared through a remote store anyway.
+the audio and its upstream chapters. A file_id belongs to one bot instance, so
+it is never shared through a remote store, and hand-entered chapters stay on
+disk (see CompositeCache).
 """
 
 from __future__ import annotations
@@ -140,7 +141,9 @@ class RemoteTier(Protocol):
 
     Narrower than CacheBackend on purpose: CompositeCache is the only caller,
     and it needs a delete that can tell "gone" from "could not reach the
-    store", which CacheBackend.exists cannot.
+    store", which CacheBackend.exists cannot. Upstream chapters are here
+    because LRU drops the disk sidecar with the audio, and audio restored from
+    the tier would otherwise come back without them.
     """
 
     async def probe(self) -> None:
@@ -156,9 +159,20 @@ class RemoteTier(Protocol):
         ...
 
     async def put(self, video_id: str, file_path: Path) -> None:
-        """Upload a copy of *file_path*, best effort. The file is not moved."""
+        """Upload a copy of *file_path*, best effort. The file is not moved.
+
+        New audio drops the chapters stored for the old one.
+        """
         ...
 
     async def delete(self, video_id: str) -> bool:
-        """Delete the audio. True only when it is *definitely* gone."""
+        """Delete the audio and its chapters. True only when *definitely* gone."""
+        ...
+
+    async def get_chapters(self, video_id: str) -> Chapters | None:
+        """The upstream chapters stored with the audio, or None."""
+        ...
+
+    async def store_chapters(self, video_id: str, chapters: Chapters) -> None:
+        """Store upstream chapters next to the audio, best effort."""
         ...

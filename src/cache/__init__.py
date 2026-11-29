@@ -31,7 +31,8 @@ class CompositeCache(CacheBackend):
     * evict  — both layers; hand-entered chapters only once S3 confirms.
     * probe — S3's, so a bad bucket or credentials fail the startup.
     * total_size_bytes — the disk tier, the one the size budget governs.
-    * sidecars — disk only.
+    * upstream chapters — disk, and a copy in S3 that a backfill restores.
+    * file_ids and hand-entered chapters — disk only.
 
     The second tier is still called ``s3`` because src/main.py reads
     ``cache.s3`` today.
@@ -67,8 +68,33 @@ class CompositeCache(CacheBackend):
                         video_id,
                         exc,
                     )
+                else:
+                    # Only next to audio that made it to disk: LRU walks audio
+                    # files, so a sidecar with nothing beside it stays forever.
+                    await self._restore_chapters(video_id)
 
         return path
+
+    async def _restore_chapters(self, video_id: str) -> None:
+        """Bring the upstream chapters back with audio restored from S3.
+
+        LRU dropped the disk sidecar together with the audio. A sidecar that
+        is still there is at least as new as the S3 copy (both are written
+        together, disk first), so it wins. Audio uploaded before chapters were
+        stored in S3 has none there, and comes back without them as before.
+        """
+        try:
+            if await self.disk.get_chapters(video_id) is not None:
+                return
+            chapters = await self.s3.get_chapters(video_id)
+            if chapters is not None:
+                await self.disk.store_chapters(video_id, chapters)
+        except Exception:
+            logger.warning(
+                "CompositeCache: could not restore chapters for %s",
+                video_id,
+                exc_info=True,
+            )
 
     async def put(self, video_id: str, file_path: Path) -> Path:
         # Always write to disk first — this is our authoritative return value.
@@ -127,15 +153,50 @@ class CompositeCache(CacheBackend):
         await self.disk.store_file_id(video_id, file_id)
 
     async def get_chapters(self, video_id: str) -> Chapters | None:
-        return await self.disk.get_chapters(video_id)
+        """The disk sidecar, or S3's copy while the audio is only in S3.
+
+        /chapters and /refresh read chapters without fetching the audio, so a
+        track LRU dropped from disk would otherwise read as having none. The S3
+        copy is not written to disk here (see get). With the audio on disk, a
+        missing sidecar means no chapters, and S3 is not asked.
+        """
+        chapters = await self.disk.get_chapters(video_id)
+        if chapters is not None or await self.disk.exists(video_id):
+            return chapters
+        try:
+            return await self.s3.get_chapters(video_id)
+        except Exception:
+            logger.warning(
+                "CompositeCache: could not read S3 chapters for %s",
+                video_id,
+                exc_info=True,
+            )
+            return None
 
     async def store_chapters(self, video_id: str, chapters: Chapters) -> None:
+        """Disk, then a copy in S3 for when LRU drops the disk sidecar.
+
+        The S3 copy is best effort: a failure costs the chapters only if the
+        audio is later evicted and restored from S3, which is what happened to
+        every track before the copy existed.
+        """
         await self.disk.store_chapters(video_id, chapters)
+        try:
+            await self.s3.store_chapters(video_id, chapters)
+        except Exception as exc:
+            logger.warning(
+                "CompositeCache: S3 chapters store failed for %s (non-fatal): %s",
+                video_id,
+                exc,
+            )
 
     async def find_by_file_id(self, file_id: str) -> str | None:
         """Delegate to disk cache (file_ids are local to this bot instance)."""
         return await self.disk.find_by_file_id(file_id)
 
+    # Hand-entered chapters stay on disk. LRU never drops them, so audio
+    # restored from S3 finds them where they were; a copy in S3 would only add
+    # a second place a partial reset has to reason about.
     async def get_manual_chapters(self, video_id: str) -> Chapters | None:
         return await self.disk.get_manual_chapters(video_id)
 

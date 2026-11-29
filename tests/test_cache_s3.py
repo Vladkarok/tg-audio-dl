@@ -11,6 +11,8 @@ import botocore.exceptions
 import pytest
 from moto import mock_aws
 
+from src.cache import CompositeCache
+from src.cache.disk import DiskCache
 from src.cache.s3 import S3Cache
 from src.utils.media_files import AUDIO_EXTENSIONS, InvalidCacheKeyError
 
@@ -141,6 +143,116 @@ class TestS3CachePutGetExistsEvict:
             _make_bucket()
             cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
             assert await cache.delete("missingVidX") is True
+
+
+class TestS3CacheChapters:
+    """Upstream chapters live next to the audio, so a restore can bring them back."""
+
+    CHAPTERS = ((0, "Intro"), (95, "Verse"))
+
+    async def test_round_trip(self, local_tmp: Path) -> None:
+        with mock_aws():
+            s3_client = _make_bucket()
+            cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
+
+            await cache.store_chapters("dQw4w9WgXcQ", self.CHAPTERS)
+
+            assert await cache.get_chapters("dQw4w9WgXcQ") == self.CHAPTERS
+            obj = s3_client.get_object(
+                Bucket=BUCKET, Key="audio/dQw4w9WgXcQ.chapters.json"
+            )
+            assert obj["ContentType"] == "application/json"
+
+    async def test_audio_stored_before_chapters_were_has_none(
+        self, local_tmp: Path, source_file: Path
+    ) -> None:
+        with mock_aws():
+            _make_bucket()
+            cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
+            await cache.put("dQw4w9WgXcQ", source_file)
+
+            assert await cache.get_chapters("dQw4w9WgXcQ") is None
+
+    async def test_an_unreadable_object_reads_as_none(self, local_tmp: Path) -> None:
+        with mock_aws():
+            s3_client = _make_bucket()
+            cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
+            s3_client.put_object(
+                Bucket=BUCKET, Key="audio/dQw4w9WgXcQ.chapters.json", Body=b"{trunc"
+            )
+
+            assert await cache.get_chapters("dQw4w9WgXcQ") is None
+
+    async def test_chapters_alone_are_not_audio(self, local_tmp: Path) -> None:
+        with mock_aws():
+            _make_bucket()
+            cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
+            await cache.store_chapters("dQw4w9WgXcQ", self.CHAPTERS)
+
+            assert await cache.exists("dQw4w9WgXcQ") is False
+            assert await cache.get("dQw4w9WgXcQ") is None
+
+    async def test_delete_removes_them_with_the_audio(
+        self, local_tmp: Path, source_file: Path
+    ) -> None:
+        with mock_aws():
+            _make_bucket()
+            cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
+            await cache.put("dQw4w9WgXcQ", source_file)
+            await cache.store_chapters("dQw4w9WgXcQ", self.CHAPTERS)
+
+            assert await cache.delete("dQw4w9WgXcQ") is True
+
+            assert await cache.get_chapters("dQw4w9WgXcQ") is None
+
+    async def test_composite_restores_them_through_real_s3(
+        self, local_tmp: Path, tmp_path: Path
+    ) -> None:
+        """End to end: store, lose the disk copy to LRU, restore from S3."""
+        with mock_aws():
+            _make_bucket()
+            s3 = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
+            disk = DiskCache(tmp_path / "disk", max_size_bytes=150)
+            cache = CompositeCache(disk=disk, s3=s3)
+            for vid in ("AAAAAAAAAAA", "BBBBBBBBBBB"):
+                src = tmp_path / f"{vid}.m4a"
+                src.write_bytes(b"X" * 100)
+                await cache.put(vid, src)
+                await cache.store_chapters(vid, self.CHAPTERS)
+            assert await disk.exists("AAAAAAAAAAA") is False
+
+            assert await cache.get("AAAAAAAAAAA") is not None
+            assert await cache.get_chapters("AAAAAAAAAAA") == self.CHAPTERS
+
+    async def test_new_audio_drops_the_old_chapters(
+        self, local_tmp: Path, source_file: Path
+    ) -> None:
+        with mock_aws():
+            _make_bucket()
+            cache = S3Cache(bucket=BUCKET, region=REGION, local_tmp_dir=local_tmp)
+            await cache.put("dQw4w9WgXcQ", source_file)
+            await cache.store_chapters("dQw4w9WgXcQ", self.CHAPTERS)
+
+            await cache.put("dQw4w9WgXcQ", source_file)
+
+            assert await cache.get_chapters("dQw4w9WgXcQ") is None
+
+    async def test_a_failed_store_does_not_raise(self, local_tmp: Path) -> None:
+        cache, mock_client = _make_cache_with_mock_client(local_tmp)
+        mock_client.put_object.side_effect = _make_client_error("403")
+        await cache.store_chapters("dQw4w9WgXcQ", self.CHAPTERS)  # must not raise
+
+    async def test_an_outage_reads_as_none(self, local_tmp: Path) -> None:
+        cache, mock_client = _make_cache_with_mock_client(local_tmp)
+        mock_client.get_object.side_effect = _make_client_error("503")
+        assert await cache.get_chapters("dQw4w9WgXcQ") is None
+
+    async def test_an_unconfirmed_chapters_delete_is_unconfirmed(
+        self, local_tmp: Path
+    ) -> None:
+        cache, mock_client = _make_cache_with_mock_client(local_tmp)
+        mock_client.delete_object.side_effect = [None, _make_client_error("500")]
+        assert await cache.delete("dQw4w9WgXcQ") is False
 
 
 # ---------------------------------------------------------------------------

@@ -1,9 +1,9 @@
 """The optional S3 tier behind the disk cache.
 
 A RemoteTier, not a CacheBackend: CompositeCache is its only user, and it
-stores audio only. Uses the synchronous ``boto3`` client wrapped in
-``asyncio.to_thread`` so that S3 I/O never blocks the event loop. This pattern
-is also fully compatible with ``moto`` in tests.
+stores the audio and its upstream chapters, nothing else. Uses the synchronous
+``boto3`` client wrapped in ``asyncio.to_thread`` so that S3 I/O never blocks
+the event loop. This pattern is also fully compatible with ``moto`` in tests.
 
 All S3 errors are caught and logged; operations degrade gracefully (get →
 None, put → nothing stored, exists → False, delete → False). Only probe raises.
@@ -11,6 +11,7 @@ None, put → nothing stored, exists → False, delete → False). Only probe ra
 
 import asyncio
 import contextlib
+import json
 import logging
 import uuid
 from collections.abc import Callable
@@ -19,6 +20,7 @@ from pathlib import Path
 import boto3
 from botocore.exceptions import ClientError
 
+from src.cache.base import Chapters
 from src.utils.media_files import AUDIO_EXTENSIONS, validate_cache_key
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,16 @@ _NOT_FOUND_CODES = frozenset({"404", "NoSuchKey"})
 
 def _s3_key(video_id: str, suffix: str = ".m4a") -> str:
     return f"{_S3_KEY_PREFIX}{video_id}{suffix}"
+
+
+def _chapters_key(video_id: str) -> str:
+    """Where the upstream chapters live: next to the audio, same prefix.
+
+    The same prefix keeps working under a bucket policy or lifecycle rule
+    scoped to ``audio/*``. It cannot be mistaken for audio: the audio lookup
+    only tries AUDIO_EXTENSIONS, and a cache key has no dots.
+    """
+    return _s3_key(video_id, ".chapters.json")
 
 
 async def _run_blocking[**P, T](
@@ -161,6 +173,14 @@ class S3Cache:
             if old_key is not None and old_key != key:
                 with contextlib.suppress(ClientError):
                     self._client.delete_object(Bucket=self._bucket, Key=old_key)
+            # New audio, so chapters stored for the old one no longer apply.
+            # A /redownload whose S3 delete failed leaves them behind, and a
+            # new download that reports no chapters would never overwrite
+            # them; a later restore would attach them to the new edit.
+            with contextlib.suppress(ClientError):
+                self._client.delete_object(
+                    Bucket=self._bucket, Key=_chapters_key(video_id)
+                )
 
         try:
             await _run_blocking(_upload)
@@ -191,7 +211,7 @@ class S3Cache:
             return False
 
     async def delete(self, video_id: str) -> bool:
-        """Delete the object and report whether it is *definitely* gone.
+        """Delete the audio and its chapters; True only if *definitely* gone.
 
         :meth:`exists` folds S3 errors into "does not exist". That is fine for
         the read paths, but a caller about to destroy irreplaceable local data
@@ -204,6 +224,8 @@ class S3Cache:
             key = self._find_s3_key(video_id)
             if key is not None:
                 self._client.delete_object(Bucket=self._bucket, Key=key)
+            # Deleting a key that is not there succeeds, so no lookup first.
+            self._client.delete_object(Bucket=self._bucket, Key=_chapters_key(video_id))
 
         try:
             await _run_blocking(_delete)
@@ -217,3 +239,71 @@ class S3Cache:
             logger.warning("S3Cache.delete failed for %s", video_id, exc_info=True)
             return False
         return True
+
+    async def get_chapters(self, video_id: str) -> Chapters | None:
+        """Return the upstream chapters stored with the audio, or None.
+
+        None for audio uploaded before chapters were stored here, as well as
+        for an unreadable object or an outage: the track is then sent without
+        chapters, exactly as it was before this was stored at all.
+        """
+        validate_cache_key(video_id)
+
+        def _download() -> bytes:
+            response = self._client.get_object(
+                Bucket=self._bucket, Key=_chapters_key(video_id)
+            )
+            body: bytes = response["Body"].read()
+            return body
+
+        try:
+            data = json.loads(await _run_blocking(_download))
+            return tuple((int(start), str(title)) for start, title in data)
+        except ClientError as exc:
+            code, msg = self._extract_error(exc)
+            if code not in _NOT_FOUND_CODES:
+                logger.warning(
+                    "S3Cache.get_chapters failed for %s: code=%s msg=%s",
+                    video_id,
+                    code,
+                    msg,
+                )
+            return None
+        except Exception:
+            logger.warning(
+                "S3Cache.get_chapters failed for %s", video_id, exc_info=True
+            )
+            return None
+
+    async def store_chapters(self, video_id: str, chapters: Chapters) -> None:
+        """Store upstream chapters next to the audio, best effort.
+
+        The same JSON as the disk sidecar. Upstream chapters are what yt-dlp
+        reported, the same for every bot instance, so unlike a file_id they
+        can be shared through the bucket.
+        """
+        validate_cache_key(video_id)
+        body = json.dumps(list(chapters)).encode()
+
+        def _upload() -> None:
+            self._client.put_object(
+                Bucket=self._bucket,
+                Key=_chapters_key(video_id),
+                Body=body,
+                ContentType="application/json",
+            )
+
+        try:
+            await _run_blocking(_upload)
+        except ClientError as exc:
+            code, msg = self._extract_error(exc)
+            logger.warning(
+                "S3Cache.store_chapters failed for %s: code=%s msg=%s",
+                video_id,
+                code,
+                msg,
+            )
+        except Exception:
+            logger.warning(
+                "S3Cache.store_chapters failed for %s", video_id, exc_info=True
+            )

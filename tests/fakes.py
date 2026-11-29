@@ -6,7 +6,7 @@ import itertools
 from pathlib import Path
 from unittest.mock import AsyncMock
 
-from src.cache.base import CacheBackend
+from src.cache.base import CacheBackend, Chapters
 from src.cache.memory import InMemoryCache
 
 _CACHE_METHODS = tuple(
@@ -41,6 +41,7 @@ class FakeRemoteTier:
     def __init__(self, tmp_dir: Path) -> None:
         self._tmp_dir = tmp_dir
         self._objects: dict[str, tuple[str, bytes]] = {}
+        self._chapters: dict[str, Chapters] = {}
         self._copies = itertools.count()
         self.reachable = True
 
@@ -63,9 +64,18 @@ class FakeRemoteTier:
     async def put(self, video_id: str, file_path: Path) -> None:
         if self.reachable:
             self._objects[video_id] = (file_path.suffix, file_path.read_bytes())
+            self._chapters.pop(video_id, None)
 
     async def delete(self, video_id: str) -> bool:
         if not self.reachable:
             return False
         self._objects.pop(video_id, None)
+        self._chapters.pop(video_id, None)
         return True
+
+    async def get_chapters(self, video_id: str) -> Chapters | None:
+        return self._chapters.get(video_id) if self.reachable else None
+
+    async def store_chapters(self, video_id: str, chapters: Chapters) -> None:
+        if self.reachable:
+            self._chapters[video_id] = tuple(chapters)

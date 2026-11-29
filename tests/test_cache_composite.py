@@ -339,3 +339,145 @@ class TestCompositeManualChapterEviction:
 
         assert await disk.get_manual_chapters("AAAAAAAAAAA") == ((0, "Intro"),)
         s3.exists.assert_not_called()
+
+
+class TestCompositeRestoresChapters:
+    """Audio restored from S3 comes back with its upstream chapters (#31)."""
+
+    CHAPTERS = ((0, "Intro"), (95, "Verse"))
+
+    @staticmethod
+    def _composite(tmp_path: Path, budget: int = 150):
+        disk = DiskCache(tmp_path / "disk", max_size_bytes=budget)
+        remote = FakeRemoteTier(tmp_path / "remote")
+        return CompositeCache(disk=disk, s3=remote), disk, remote
+
+    @staticmethod
+    def _audio(tmp_path: Path, vid: str) -> Path:
+        src = tmp_path / f"{vid}.m4a"
+        src.write_bytes(b"X" * 100)
+        return src
+
+    async def test_lru_then_restore_brings_the_chapters_back(
+        self, tmp_path: Path
+    ) -> None:
+        cache, disk, _remote = self._composite(tmp_path)
+        await cache.put("AAAAAAAAAAA", self._audio(tmp_path, "AAAAAAAAAAA"))
+        await cache.store_chapters("AAAAAAAAAAA", self.CHAPTERS)
+        # A second track pushes the first one out of the 150-byte disk budget.
+        await cache.put("BBBBBBBBBBB", self._audio(tmp_path, "BBBBBBBBBBB"))
+        assert await disk.exists("AAAAAAAAAAA") is False
+        assert await disk.get_chapters("AAAAAAAAAAA") is None
+
+        restored = await cache.get("AAAAAAAAAAA")
+
+        assert restored is not None and restored.exists()
+        assert await cache.get_chapters("AAAAAAAAAAA") == self.CHAPTERS
+
+    async def test_audio_uploaded_before_this_change_restores_without_them(
+        self, tmp_path: Path
+    ) -> None:
+        cache, _disk, remote = self._composite(tmp_path)
+        await remote.put("AAAAAAAAAAA", self._audio(tmp_path, "AAAAAAAAAAA"))
+
+        assert await cache.get("AAAAAAAAAAA") is not None
+        assert await cache.get_chapters("AAAAAAAAAAA") is None
+
+    async def test_a_disk_sidecar_that_survived_wins(self, tmp_path: Path) -> None:
+        cache, disk, remote = self._composite(tmp_path)
+        await remote.put("AAAAAAAAAAA", self._audio(tmp_path, "AAAAAAAAAAA"))
+        await remote.store_chapters("AAAAAAAAAAA", ((0, "Old"),))
+        await disk.store_chapters("AAAAAAAAAAA", self.CHAPTERS)
+
+        await cache.get("AAAAAAAAAAA")
+
+        assert await cache.get_chapters("AAAAAAAAAAA") == self.CHAPTERS
+
+    async def test_a_failed_s3_chapters_store_is_not_fatal(
+        self, tmp_path: Path
+    ) -> None:
+        disk = DiskCache(tmp_path / "disk", max_size_bytes=10**9)
+        s3 = _make_mock_s3()
+        s3.store_chapters.side_effect = Exception("S3 is down")
+        cache = CompositeCache(disk=disk, s3=s3)
+
+        await cache.store_chapters("AAAAAAAAAAA", self.CHAPTERS)
+
+        assert await cache.get_chapters("AAAAAAAAAAA") == self.CHAPTERS
+
+    async def test_a_failed_restore_still_returns_the_audio(
+        self, tmp_path: Path
+    ) -> None:
+        s3_copy = tmp_path / "s3_copy.m4a"
+        s3_copy.write_bytes(b"audio")
+        disk = DiskCache(tmp_path / "disk", max_size_bytes=10**9)
+        s3 = _make_mock_s3(get_return=s3_copy)
+        s3.get_chapters.side_effect = Exception("S3 is down")
+        cache = CompositeCache(disk=disk, s3=s3)
+
+        restored = await cache.get("AAAAAAAAAAA")
+
+        assert restored is not None and restored.exists()
+
+    async def test_hand_entered_chapters_never_go_to_s3(self, tmp_path: Path) -> None:
+        """LRU keeps them on disk; S3 only ever sees the upstream set."""
+        disk = DiskCache(tmp_path / "disk", max_size_bytes=10**9)
+        s3 = _make_mock_s3()
+        cache = CompositeCache(disk=disk, s3=s3)
+
+        await cache.store_manual_chapters("AAAAAAAAAAA", self.CHAPTERS)
+
+        s3.store_chapters.assert_not_called()
+
+    async def test_chapters_read_while_the_audio_is_only_in_s3(
+        self, tmp_path: Path
+    ) -> None:
+        """/chapters and /refresh read chapters without fetching the audio."""
+        cache, disk, remote = self._composite(tmp_path)
+        await remote.put("AAAAAAAAAAA", self._audio(tmp_path, "AAAAAAAAAAA"))
+        await remote.store_chapters("AAAAAAAAAAA", self.CHAPTERS)
+
+        assert await cache.get_chapters("AAAAAAAAAAA") == self.CHAPTERS
+        assert await disk.get_chapters("AAAAAAAAAAA") is None, "no orphan sidecar"
+
+    async def test_s3_is_not_asked_when_the_audio_is_on_disk(
+        self, tmp_path: Path
+    ) -> None:
+        """With the audio on disk, no sidecar means the track has no chapters."""
+        disk = DiskCache(tmp_path / "disk", max_size_bytes=10**9)
+        s3 = _make_mock_s3()
+        cache = CompositeCache(disk=disk, s3=s3)
+        await disk.put("AAAAAAAAAAA", self._audio(tmp_path, "AAAAAAAAAAA"))
+
+        assert await cache.get_chapters("AAAAAAAAAAA") is None
+        s3.get_chapters.assert_not_called()
+
+    async def test_a_refused_backfill_leaves_no_orphan_sidecar(
+        self, tmp_path: Path
+    ) -> None:
+        cache, disk, remote = self._composite(tmp_path, budget=50)
+        await remote.put("AAAAAAAAAAA", self._audio(tmp_path, "AAAAAAAAAAA"))
+        await remote.store_chapters("AAAAAAAAAAA", self.CHAPTERS)
+
+        assert await cache.get("AAAAAAAAAAA") is not None  # too large: S3 copy
+
+        assert not list((tmp_path / "disk").glob("*.chapters.json"))
+
+    async def test_new_audio_drops_the_old_chapters_from_s3(
+        self, tmp_path: Path
+    ) -> None:
+        """A /redownload whose S3 delete failed must not let the old edit's
+        chapters come back with the new audio when it reports none."""
+        cache, disk, remote = self._composite(tmp_path, budget=10**9)
+        await cache.put("AAAAAAAAAAA", self._audio(tmp_path, "AAAAAAAAAAA"))
+        await cache.store_chapters("AAAAAAAAAAA", ((0, "Old edit"),))
+        remote.reachable = False
+        assert await cache.evict("AAAAAAAAAAA") is Eviction.PARTIAL
+        remote.reachable = True
+
+        # The new download reports no chapters, so nothing is stored for it.
+        await cache.put("AAAAAAAAAAA", self._audio(tmp_path, "AAAAAAAAAAA"))
+        await disk.evict_audio("AAAAAAAAAAA")  # LRU, days later
+
+        assert await cache.get("AAAAAAAAAAA") is not None
+        assert await cache.get_chapters("AAAAAAAAAAA") is None
