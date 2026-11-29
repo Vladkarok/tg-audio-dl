@@ -25,10 +25,12 @@ from src.bot.captions import format_timestamp
 from src.chapter_types import Chapter, Chapters
 
 # Limits. Total volume is bounded by MAX_INPUT_CHARS and MAX_CHAPTERS; the
-# per-title cap exists so a hand-entered title is always shown whole. A chapter
-# page body holds 970 characters including the timestamp prefix, and an entry
-# longer than that is cut with an ellipsis: fine for an uploader's title, but a
-# curator typed this one and should see it as typed. 300 leaves room for three
+# per-title cap exists so a hand-entered title is shown whole. A chapter page
+# body holds up to 970 characters including the timestamp prefix, less when
+# the track title in the page header is long, and an entry longer than the body
+# is cut with an ellipsis: fine for an uploader's title, but a curator typed
+# this one and should see it as typed. 300 fits beside any track title up to
+# about 650 characters, and YouTube caps titles at 100. 300 leaves room for three
 # entries per page while still accepting the most verbose real tracklist
 # entries ("Artist feat. Someone - Title (Extended Club Mix) [Label 2019]").
 MAX_CHAPTERS = 300

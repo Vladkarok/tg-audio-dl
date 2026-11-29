@@ -725,7 +725,10 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     pages = build_chapter_pages(display_title, chapters)
     if not pages:
-        await request.reply("Chapter titles are too long for paginated captions.")
+        await request.reply(
+            "These chapters do not fit in pages: the titles are too long or "
+            "there are too many."
+        )
         return
 
     markup = build_chapter_pages_markup(video_id, pages)

@@ -9,6 +9,8 @@ reads back, and the tier boundaries, which are defined by caption length.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from src.bot.captions import (
@@ -58,7 +60,9 @@ def _assert_every_timestamp_shown(message: AudioMessage, chapters: Chapters) -> 
     """Every chapter's start time is somewhere the user can read it."""
     shown = "\n".join((message.caption, *message.index_messages))
     for start, _ in normalize_chapters(chapters):
-        assert format_timestamp(start) in shown, start
+        # Delimited, so "1:00" is not found inside "11:00".
+        stamp = re.escape(format_timestamp(start))
+        assert re.search(rf"(?<![\d:]){stamp}(?![\d:])", shown), start
 
 
 def _numbered_length(chapters: Chapters) -> int:
