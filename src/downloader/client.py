@@ -32,7 +32,7 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -307,24 +307,86 @@ def _ydl_options(
     return opts
 
 
-# Total attempts per download, and the wait before each retry.
-#
-# The first values here were 2s and 5s, tuned for the stale-signature theory
-# where re-extracting immediately gets a freshly signed URL. Production said
-# otherwise: three attempts inside eleven seconds all returned 403, and the
-# same video downloaded fine minutes later. Whatever the block is, it outlives
-# an eleven-second window, so the retries have to as well. The caller is shown
-# a "retrying" state so the gap does not read as a hang.
-_DOWNLOAD_ATTEMPTS = 3
-_RETRY_DELAYS_SECONDS = (5.0, 30.0)
+Sleep = Callable[[float], Awaitable[None]]
 
-# Playlists multiply the backoff by the track count: 50 tracks that all fail
-# would sleep 50 x 35s = 29 minutes while holding one of the concurrency
-# permits, queueing everyone else behind a playlist that is already doomed. A
-# transient failure that survives its retries is almost never track-specific —
-# the block is on us, not on that video — so once this many tracks have burned
-# their full budget, the rest of the playlist fails fast.
-_PLAYLIST_RETRY_GIVEUP = 2
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """How a download retries a failure classified as transient.
+
+    The defaults are production's. Tests pass a policy that does not wait,
+    rather than patching these values, and pin the defaults separately.
+    """
+
+    # The wait before each retry, so a download makes ``len(delays) + 1``
+    # attempts. The count is derived rather than stated, so the two cannot
+    # disagree.
+    #
+    # The first values here were 2s and 5s, tuned for the stale-signature
+    # theory where re-extracting immediately gets a freshly signed URL.
+    # Production said otherwise: three attempts inside eleven seconds all
+    # returned 403, and the same video downloaded fine minutes later. Whatever
+    # the block is, it outlives an eleven-second window, so the retries have to
+    # as well. The caller is shown a "retrying" state so the gap does not read
+    # as a hang.
+    delays: tuple[float, ...] = (5.0, 30.0)
+
+    # Playlists multiply the backoff by the track count: 50 tracks that all
+    # fail would sleep 50 x 35s = 29 minutes while holding one of the
+    # concurrency permits, queueing everyone else behind a playlist that is
+    # already doomed. A transient failure that survives its retries is almost
+    # never track-specific (the block is on us, not on that video), so once
+    # this many tracks have spent every retry, the rest of the playlist gets
+    # one attempt each.
+    playlist_giveup: int = 2
+
+    # How the wait is spent. asyncio.sleep in production.
+    sleep: Sleep = asyncio.sleep
+
+    def __post_init__(self) -> None:
+        if any(delay < 0 for delay in self.delays):
+            raise ValueError(f"retry delays cannot be negative: {self.delays}")
+        if self.playlist_giveup < 1:
+            raise ValueError(
+                f"playlist_giveup must be at least 1: {self.playlist_giveup}"
+            )
+
+    @property
+    def attempts(self) -> int:
+        """Total attempts per download, the first one included."""
+        return len(self.delays) + 1
+
+
+_PRODUCTION_RETRY = RetryPolicy()
+
+
+class _PlaylistRetries:
+    """The retry budget one playlist download shares across its tracks.
+
+    Each track asks for its delays before it starts and the retry loop reports
+    a track that spent them all, so the playlist never works out from the
+    attempt count whether a failure was retried. See
+    :attr:`RetryPolicy.playlist_giveup`.
+    """
+
+    def __init__(self, policy: RetryPolicy) -> None:
+        self._policy = policy
+        self._spent = 0
+
+    def delays(self) -> tuple[float, ...]:
+        """The waits the next track gets: the policy's, or none once spent."""
+        if self._spent >= self._policy.playlist_giveup:
+            return ()
+        return self._policy.delays
+
+    def track_spent_its_retries(self) -> None:
+        self._spent += 1
+        if self._spent == self._policy.playlist_giveup:
+            logger.warning(
+                "%d playlist tracks exhausted their retries; "
+                "remaining tracks will fail fast",
+                self._spent,
+            )
 
 
 def _parse_chapters(info: dict[str, Any]) -> tuple[Chapter, ...] | None:
@@ -364,6 +426,7 @@ class AudioDownloader:
         cookies_file: str | None = None,
         max_concurrent_downloads: int = 3,
         download_timeout: int = 1800,
+        retry_policy: RetryPolicy = _PRODUCTION_RETRY,
     ) -> None:
         self._download_dir = download_dir
         self._max_file_size_bytes = max_file_size_bytes
@@ -371,6 +434,7 @@ class AudioDownloader:
         self._cookies_file = cookies_file
         self._semaphore = asyncio.Semaphore(max_concurrent_downloads)
         self._download_timeout = download_timeout
+        self._retry = retry_policy
         # One in-flight request per media key, so two callers asking for the
         # same track share one yt-dlp run instead of racing each other.
         self._inflight = KeyedLock()
@@ -503,6 +567,7 @@ class AudioDownloader:
             cache_id=cache_id,
             progress_callback=progress_callback,
             loop=loop,
+            delays=self._retry.delays,
         )
         return [result]
 
@@ -543,7 +608,9 @@ class AudioDownloader:
         cache_id: str | None,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
-        max_attempts: int = _DOWNLOAD_ATTEMPTS,
+        *,
+        delays: tuple[float, ...],
+        on_retries_spent: Callable[[], None] | None = None,
     ) -> DownloadResult:
         """Run yt-dlp for a single URL and return a DownloadResult.
 
@@ -551,6 +618,7 @@ class AudioDownloader:
                    None for SoundCloud where the numeric ID is unknown pre-download.
         cache_id — override for the result's video_id (our cache key).
                    None means use whatever yt-dlp returns as info['id'].
+        delays, on_retries_spent — see :meth:`_extract_with_retry`.
 
         Writes into a private per-download directory so a lingering timed-out
         yt-dlp thread can never clobber a concurrent request for the same id.
@@ -560,7 +628,8 @@ class AudioDownloader:
             yt_id=yt_id,
             progress_callback=progress_callback,
             loop=loop,
-            max_attempts=max_attempts,
+            delays=delays,
+            on_retries_spent=on_retries_spent,
         )
 
         try:
@@ -577,7 +646,9 @@ class AudioDownloader:
         yt_id: str | None,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
-        max_attempts: int = _DOWNLOAD_ATTEMPTS,
+        *,
+        delays: tuple[float, ...],
+        on_retries_spent: Callable[[], None] | None = None,
     ) -> tuple[dict[str, Any], Path]:
         """Run yt-dlp until it succeeds or a non-transient failure occurs.
 
@@ -587,10 +658,17 @@ class AudioDownloader:
         audio, and a fresh extraction so YouTube re-signs the media URL —
         that signature is what a transient 403 usually means has gone stale.
 
+        *delays* is the wait before each retry, so there are
+        ``len(delays) + 1`` attempts. *on_retries_spent* is called when a
+        transient failure outlasted at least one retry, which is what the
+        playlist budget counts.
+
         Timeouts are not retried: the caller already waited the full
         ``download_timeout``, and a second wait would double that budget.
         """
-        for attempt in range(1, max_attempts + 1):
+        # The wait after each attempt: one per retry, then None for the last.
+        waits: tuple[float | None, ...] = (*delays, None)
+        for attempt, delay in enumerate(waits, start=1):
             # Isolate this attempt in its own subdir, keyed by a uuid token, so
             # the flat ``{id}.{ext}`` output path is never shared with another
             # (possibly lingering) download of the same video id.
@@ -626,18 +704,21 @@ class AudioDownloader:
                 # regardless of how the failure was classified.
                 self._cleanup_partials(yt_id)
                 self._cleanup_download_dir(dl_dir)
-                if attempt == max_attempts or exc.kind is not FailureKind.TRANSIENT:
+                if exc.kind is not FailureKind.TRANSIENT:
                     raise
-                delay = _RETRY_DELAYS_SECONDS[attempt - 1]
+                if delay is None:
+                    if attempt > 1 and on_retries_spent is not None:
+                        on_retries_spent()
+                    raise
                 logger.warning(
                     "Transient download failure (attempt %d/%d), retrying in %.0fs: %s",
                     attempt,
-                    max_attempts,
+                    len(waits),
                     delay,
                     exc,
                 )
                 await self._notify_retry(progress_callback, attempt, delay)
-                await asyncio.sleep(delay)
+                await self._retry.sleep(delay)
             else:
                 return info, dl_dir
 
@@ -724,9 +805,7 @@ class AudioDownloader:
 
         total = len(entries)
         results: list[DownloadResult] = []
-        # Tracks that used their whole retry budget and still failed. See
-        # _PLAYLIST_RETRY_GIVEUP: past that point retrying is just sleeping.
-        exhausted = 0
+        retries = _PlaylistRetries(self._retry)
 
         for idx, (track_ref, title) in enumerate(entries, start=1):
             if track_start_callback is not None:
@@ -751,7 +830,6 @@ class AudioDownloader:
                 yt_id = track_ref
                 cache_id = None
 
-            attempts = 1 if exhausted >= _PLAYLIST_RETRY_GIVEUP else _DOWNLOAD_ATTEMPTS
             try:
                 result = await self._download_one(
                     url=track_url,
@@ -759,23 +837,13 @@ class AudioDownloader:
                     cache_id=cache_id,
                     progress_callback=progress_callback,
                     loop=loop,
-                    max_attempts=attempts,
+                    delays=retries.delays(),
+                    on_retries_spent=retries.track_spent_its_retries,
                 )
             except FileTooLargeError as exc:
                 logger.warning("Skipping playlist track %s: %s", track_ref, exc)
                 continue
-            except DownloadError as exc:
-                # A transient failure only escapes the retry loop once every
-                # attempt is spent. Anything else (a private or removed track)
-                # failed on its first attempt and says nothing about a block.
-                if attempts > 1 and exc.kind is FailureKind.TRANSIENT:
-                    exhausted += 1
-                    if exhausted == _PLAYLIST_RETRY_GIVEUP:
-                        logger.warning(
-                            "%d playlist tracks exhausted their retries; "
-                            "remaining tracks will fail fast",
-                            exhausted,
-                        )
+            except DownloadError:
                 logger.warning("Skipping failed playlist track %s", track_ref)
                 continue
 

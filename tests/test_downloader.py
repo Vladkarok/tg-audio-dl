@@ -6,6 +6,7 @@ All yt-dlp I/O is mocked; no real network calls are made.
 from __future__ import annotations
 
 import asyncio
+import inspect
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -18,6 +19,7 @@ from src.downloader.client import (
     DownloadResult,
     FileTooLargeError,
     GeoBlockedError,
+    RetryPolicy,
     VideoUnavailableError,
     _js_runtimes,
 )
@@ -664,10 +666,12 @@ class TestDownloadErrorClassification:
         return fake_ydl_cls
 
     async def test_transient_error_is_generic_download_error(
-        self, tmp_path: Path
+        self, tmp_path: Path, no_real_retry_delays
     ) -> None:
         downloader = AudioDownloader(
-            download_dir=tmp_path, max_file_size_bytes=10 * 1024 * 1024
+            download_dir=tmp_path,
+            max_file_size_bytes=10 * 1024 * 1024,
+            retry_policy=no_real_retry_delays,
         )
         fake_cls = self._fake_ydl_cls_raising(
             "Unable to download webpage: HTTP Error 503: Service Unavailable"
@@ -692,11 +696,15 @@ class TestDownloadErrorClassification:
         ):
             await downloader.download(_make_parsed_single())
 
-    async def test_transient_error_still_cleans_partials(self, tmp_path: Path) -> None:
+    async def test_transient_error_still_cleans_partials(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
         partial = tmp_path / f"{VIDEO_ID}.m4a"
         partial.write_bytes(b"partial")
         downloader = AudioDownloader(
-            download_dir=tmp_path, max_file_size_bytes=10 * 1024 * 1024
+            download_dir=tmp_path,
+            max_file_size_bytes=10 * 1024 * 1024,
+            retry_policy=no_real_retry_delays,
         )
         fake_cls = self._fake_ydl_cls_raising("Connection reset by peer")
         with (
@@ -1558,6 +1566,7 @@ class TestDownloadIsolation:
                         cache_id=None,
                         progress_callback=None,
                         loop=loop,
+                        delays=(),
                     )
                 )
                 for _ in range(2)
@@ -1677,24 +1686,27 @@ class TestTransientRetry:
 
         return factory
 
-    async def test_403_is_retried_and_succeeds(self, tmp_path: Path) -> None:
+    async def test_403_is_retried_and_succeeds(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
         """The observed production failure: HTTP 403 on the media URL."""
         import yt_dlp
 
         captured_dirs: list[Path] = []
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        downloader = AudioDownloader(
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=no_real_retry_delays,
+        )
         errors = [
             yt_dlp.utils.DownloadError(
                 "ERROR: unable to download video data: HTTP Error 403: Forbidden"
             )
         ]
 
-        with (
-            patch("src.downloader.client._RETRY_DELAYS_SECONDS", (0.0, 0.0)),
-            patch(
-                "src.downloader.client.yt_dlp.YoutubeDL",
-                side_effect=self._failing_then_writing_cls(errors, captured_dirs),
-            ),
+        with patch(
+            "src.downloader.client.yt_dlp.YoutubeDL",
+            side_effect=self._failing_then_writing_cls(errors, captured_dirs),
         ):
             results = await downloader.download(_make_parsed_single())
 
@@ -1704,19 +1716,24 @@ class TestTransientRetry:
         assert results[0].file_path == tmp_path / f"{VIDEO_ID}.m4a"
         assert not any(p.name.startswith(".dl-") for p in tmp_path.iterdir())
 
-    async def test_retries_are_exhausted(self, tmp_path: Path) -> None:
+    async def test_retries_are_exhausted(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
         """After the attempt budget is spent the error reaches the caller."""
         import yt_dlp
 
         captured_dirs: list[Path] = []
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        downloader = AudioDownloader(
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=no_real_retry_delays,
+        )
         errors = [
             yt_dlp.utils.DownloadError("ERROR: HTTP Error 403: Forbidden")
             for _ in range(3)
         ]
 
         with (
-            patch("src.downloader.client._RETRY_DELAYS_SECONDS", (0.0, 0.0)),
             patch(
                 "src.downloader.client.yt_dlp.YoutubeDL",
                 side_effect=self._failing_then_writing_cls(errors, captured_dirs),
@@ -1728,7 +1745,9 @@ class TestTransientRetry:
         assert len(captured_dirs) == 3
         assert not any(p.name.startswith(".dl-") for p in tmp_path.iterdir())
 
-    async def test_retry_notifies_the_progress_callback(self, tmp_path: Path) -> None:
+    async def test_retry_notifies_the_progress_callback(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
         """Otherwise the wait looks like a hung download."""
         import yt_dlp
 
@@ -1737,7 +1756,11 @@ class TestTransientRetry:
         async def on_progress(dp: DownloadProgress) -> None:
             seen.append(dp)
 
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        downloader = AudioDownloader(
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=no_real_retry_delays,
+        )
         errors = [yt_dlp.utils.DownloadError("ERROR: HTTP Error 403: Forbidden")]
         captured: list[Path] = []
 
@@ -2143,11 +2166,12 @@ class TestRetryBackoffValues:
     making every other test wait for them (see conftest.no_real_retry_delays).
     """
 
-    def test_one_delay_per_retry(self):
-        """A short delays tuple would IndexError on the last retry."""
-        from src.downloader import client
+    def test_the_downloader_defaults_to_the_production_policy(self):
+        default = inspect.signature(AudioDownloader).parameters["retry_policy"]
+        assert default.default == RetryPolicy()
 
-        assert len(client._RETRY_DELAYS_SECONDS) == client._DOWNLOAD_ATTEMPTS - 1
+    def test_three_attempts(self):
+        assert RetryPolicy().attempts == 3
 
     def test_delays_outlast_a_brief_block(self):
         """Production hit three 403s inside 11s and recovered minutes later,
@@ -2155,9 +2179,60 @@ class TestRetryBackoffValues:
 
         Pinned exactly: a total of 30s split as (30, 0) would satisfy a sum
         check while making the first retry useless."""
-        from src.downloader import client
+        assert RetryPolicy().delays == (5.0, 30.0)
 
-        assert client._RETRY_DELAYS_SECONDS == (5.0, 30.0)
+    def test_two_spent_tracks_end_retrying_for_a_playlist(self):
+        assert RetryPolicy().playlist_giveup == 2
+
+    def test_production_waits_with_asyncio_sleep(self):
+        assert RetryPolicy().sleep is asyncio.sleep
+
+    def test_there_is_one_attempt_per_delay_plus_the_first(self):
+        """The count is derived, so a delays tuple cannot fall out of step."""
+        assert RetryPolicy(delays=()).attempts == 1
+        assert RetryPolicy(delays=(1.0, 2.0, 3.0)).attempts == 4
+
+    @pytest.mark.parametrize(
+        "kwargs", [{"delays": (5.0, -1.0)}, {"playlist_giveup": 0}]
+    )
+    def test_a_nonsensical_policy_is_rejected(self, kwargs):
+        with pytest.raises(ValueError):
+            RetryPolicy(**kwargs)
+
+    async def test_the_downloader_waits_each_delay_in_order(
+        self, tmp_path: Path
+    ) -> None:
+        """The policy's delays and sleep are what the retry loop really uses."""
+        import yt_dlp
+
+        waited: list[float] = []
+
+        async def record(delay: float) -> None:
+            waited.append(delay)
+
+        downloader = AudioDownloader(
+            tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=RetryPolicy(delays=(7.0, 11.0, 13.0), sleep=record),
+        )
+        errors = [
+            yt_dlp.utils.DownloadError("ERROR: HTTP Error 403: Forbidden")
+            for _ in range(4)
+        ]
+        captured: list[Path] = []
+        with (
+            patch(
+                "src.downloader.client.yt_dlp.YoutubeDL",
+                side_effect=TestTransientRetry._failing_then_writing_cls(
+                    errors, captured
+                ),
+            ),
+            pytest.raises(DownloadError),
+        ):
+            await downloader.download(_make_parsed_single())
+
+        assert waited == [7.0, 11.0, 13.0]
+        assert len(captured) == 4
 
 
 class TestPlaylistRetryBudget:
@@ -2180,13 +2255,13 @@ class TestPlaylistRetryBudget:
 
         return factory
 
-    async def test_later_tracks_stop_retrying(self, tmp_path: Path) -> None:
-        from src.downloader.client import (
-            _DOWNLOAD_ATTEMPTS,
-            _PLAYLIST_RETRY_GIVEUP,
+    async def test_later_tracks_stop_retrying(
+        self, tmp_path: Path, no_real_retry_delays: RetryPolicy
+    ) -> None:
+        policy = no_real_retry_delays
+        downloader = AudioDownloader(
+            download_dir=tmp_path, max_file_size_bytes=10**9, retry_policy=policy
         )
-
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
         attempts: list[str] = []
         entries = [(f"vid{i:07d}", f"Track {i}") for i in range(6)]
 
@@ -2203,15 +2278,15 @@ class TestPlaylistRetryBudget:
             await downloader.download(_make_parsed_playlist())
 
         # The first tracks burn the full budget; the rest get one attempt each.
-        expected = _PLAYLIST_RETRY_GIVEUP * _DOWNLOAD_ATTEMPTS + (
-            len(entries) - _PLAYLIST_RETRY_GIVEUP
+        expected = policy.playlist_giveup * policy.attempts + (
+            len(entries) - policy.playlist_giveup
         )
         assert len(attempts) == expected
         # Without the budget every track would have retried.
-        assert len(attempts) < len(entries) * _DOWNLOAD_ATTEMPTS
+        assert len(attempts) < len(entries) * policy.attempts
 
     async def test_tracks_that_were_never_retried_do_not_spend_the_budget(
-        self, tmp_path: Path
+        self, tmp_path: Path, no_real_retry_delays: RetryPolicy
     ) -> None:
         """A private track fails on its first attempt and burns no retries.
 
@@ -2220,8 +2295,7 @@ class TestPlaylistRetryBudget:
         """
         import yt_dlp
 
-        from src.downloader.client import _DOWNLOAD_ATTEMPTS
-
+        policy = no_real_retry_delays
         attempts: list[str] = []
 
         def factory(opts):
@@ -2238,7 +2312,9 @@ class TestPlaylistRetryBudget:
             mock_ydl.extract_info.side_effect = extract_info
             return mock_ydl
 
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        downloader = AudioDownloader(
+            download_dir=tmp_path, max_file_size_bytes=10**9, retry_policy=policy
+        )
         entries = [
             ("privaaaaaaa", "Gone 1"),
             ("privbbbbbbb", "Gone 2"),
@@ -2254,7 +2330,7 @@ class TestPlaylistRetryBudget:
             await downloader.download(_make_parsed_playlist())
 
         live_attempts = [url for url in attempts if "okccccccccc" in url]
-        assert len(live_attempts) == _DOWNLOAD_ATTEMPTS
+        assert len(live_attempts) == policy.attempts
 
 
 # ---------------------------------------------------------------------------
@@ -2323,8 +2399,14 @@ class TestGeoBlockIsItsOwnKind:
         ):
             await downloader.download(_make_parsed_playlist())
 
-    async def test_transient_failure_is_marked_transient(self, tmp_path: Path) -> None:
-        downloader = AudioDownloader(tmp_path, max_file_size_bytes=10**9)
+    async def test_transient_failure_is_marked_transient(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
+        downloader = AudioDownloader(
+            tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=no_real_retry_delays,
+        )
         with (
             patch(
                 "src.downloader.client.yt_dlp.YoutubeDL",
