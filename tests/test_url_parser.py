@@ -97,11 +97,6 @@ class TestSingleWatchURL:
         result = parse_youtube_url(f"https://www.youtube.com/watch?v={VIDEO_ID}")
         assert result.canonical_url == canonical_single(VIDEO_ID)
 
-    def test_original_url_preserved(self):
-        raw = f"https://www.youtube.com/watch?v={VIDEO_ID}"
-        result = parse_youtube_url(raw)
-        assert result.original_url == raw
-
 
 # ===========================================================================
 # SINGLE — youtu.be short links
@@ -131,10 +126,9 @@ class TestSingleYouTuBe:
         result = parse_youtube_url(f"https://youtu.be/{VIDEO_ID}?si=abc123tracking")
         assert result.canonical_url == canonical_single(VIDEO_ID)
 
-    def test_youtu_be_original_url_preserved(self):
-        raw = f"https://youtu.be/{VIDEO_ID}?si=abc123"
-        result = parse_youtube_url(raw)
-        assert result.original_url == raw
+    def test_youtu_be_short_si_value_stripped_from_canonical(self):
+        result = parse_youtube_url(f"https://youtu.be/{VIDEO_ID}?si=abc123")
+        assert result.canonical_url == canonical_single(VIDEO_ID)
 
 
 # ===========================================================================
@@ -537,6 +531,13 @@ class TestPlaylist:
         )
         assert result.canonical_url == canonical_playlist(PLAYLIST_ID)
 
+    def test_rd_list_on_the_playlist_path_is_not_a_playlist(self):
+        """A mix id is read as a radio mix first, which needs a video id."""
+        assert (
+            parse_youtube_url(f"https://www.youtube.com/playlist?list={RADIO_ID}")
+            is None
+        )
+
 
 # ===========================================================================
 # SINGLE — video within a playlist (cases 11–12)
@@ -636,16 +637,14 @@ class TestParsedURLDataclass:
         with pytest.raises((AttributeError, TypeError)):
             result.video_id = "different_id"  # type: ignore[misc]
 
-    def test_parsed_url_has_original_url_field(self):
-        raw = f"https://youtu.be/{VIDEO_ID}?si=tracking"
-        result = parse_youtube_url(raw)
-        assert result.original_url == raw
-
-    def test_canonical_differs_from_original_when_tracking_params_present(self):
-        raw = f"https://youtu.be/{VIDEO_ID}?si=tracking123"
-        result = parse_youtube_url(raw)
-        assert result.canonical_url != result.original_url
-        assert result.canonical_url == canonical_single(VIDEO_ID)
+    def test_canonical_drops_the_tracking_params(self):
+        for raw in (
+            f"https://youtu.be/{VIDEO_ID}?si=tracking",
+            f"https://youtu.be/{VIDEO_ID}?si=tracking123",
+        ):
+            result = parse_youtube_url(raw)
+            assert result.canonical_url != raw
+            assert result.canonical_url == canonical_single(VIDEO_ID)
 
 
 # ===========================================================================

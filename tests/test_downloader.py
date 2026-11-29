@@ -102,7 +102,6 @@ def _make_parsed_single(video_id: str = VIDEO_ID) -> ParsedURL:
         video_id=video_id,
         playlist_id=None,
         canonical_url=f"https://www.youtube.com/watch?v={video_id}",
-        original_url=f"https://www.youtube.com/watch?v={video_id}",
     )
 
 
@@ -112,7 +111,6 @@ def _make_parsed_radio_mix(video_id: str = VIDEO_ID) -> ParsedURL:
         video_id=video_id,
         playlist_id=None,
         canonical_url=f"https://www.youtube.com/watch?v={video_id}",
-        original_url=f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}",
     )
 
 
@@ -122,7 +120,6 @@ def _make_parsed_playlist(playlist_id: str = PLAYLIST_ID) -> ParsedURL:
         video_id=None,
         playlist_id=playlist_id,
         canonical_url=f"https://www.youtube.com/playlist?list={playlist_id}",
-        original_url=f"https://www.youtube.com/playlist?list={playlist_id}",
     )
 
 
@@ -332,7 +329,6 @@ class TestDownloadSoundCloudPlaylistUsesTrackUrls:
             video_id=None,
             playlist_id="artist/sets/myset",
             canonical_url="https://soundcloud.com/artist/sets/myset",
-            original_url="https://soundcloud.com/artist/sets/myset",
             platform=Platform.SOUNDCLOUD,
         )
 
