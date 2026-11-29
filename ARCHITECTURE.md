@@ -45,6 +45,7 @@ person would describe.
 | `bot/captions.py` | What the message says. Caption tiers and chapter pages. |
 | `bot/progress.py` | The live status message. One edit at a time, debounced. |
 | `bot/timestamps.py` | Parsing a pasted timestamp list. |
+| `bot/commands.py` | The slash commands, listed once: the "/" menu and the /help text are both built from it. |
 | `bot/media.py` | Reading tags and cover art from a file. |
 
 ### Downloading

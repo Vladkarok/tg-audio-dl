@@ -4,39 +4,17 @@ import asyncio
 
 import pytest
 
+from src.config import Settings
+
 
 @pytest.fixture(autouse=True)
 def clear_env_vars(monkeypatch):
-    """Remove any real environment variables that could interfere with config tests."""
-    vars_to_clear = [
-        "TELEGRAM_BOT_TOKEN",
-        "TELEGRAM_LOCAL_SERVER_URL",
-        "CACHE_DIR",
-        "CACHE_MAX_SIZE_GB",
-        "S3_ENABLED",
-        "S3_BUCKET",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_REGION",
-        "MAX_FILE_SIZE_MB",
-        "ALLOWED_USER_IDS",
-        "LOG_LEVEL",
-        "PLAYLIST_MAX_TRACKS",
-        "RATE_LIMIT_PER_MINUTE",
-        "PROXY_URL",
-        "DOWNLOAD_TIMEOUT_SECONDS",
-        "TMP_MAX_AGE_SECONDS",
-        "TMP_CLEANUP_INTERVAL_SECONDS",
-        "POOL_TIMEOUT_SECONDS",
-        "HEARTBEAT_INTERVAL_SECONDS",
-        "HEARTBEAT_PROBE_TIMEOUT_SECONDS",
-        "HEARTBEAT_MAX_FAILURES",
-        "COOKIES_FILE",
-        "TELEGRAM_READ_TIMEOUT_SECONDS",
-        "TELEGRAM_WRITE_TIMEOUT_SECONDS",
-        "TELEGRAM_CONNECT_TIMEOUT_SECONDS",
-    ]
-    for var in vars_to_clear:
+    """Remove any real environment variables that could interfere with config tests.
+
+    Every Settings field, read from the model itself: a hand-kept list fell
+    behind each time a setting was added.
+    """
+    for var in Settings.model_fields:
         monkeypatch.delenv(var, raising=False)
 
 

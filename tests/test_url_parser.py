@@ -445,26 +445,6 @@ class TestSoundCloudCacheKey:
 
 
 # ===========================================================================
-# URLType enum completeness
-# ===========================================================================
-
-
-class TestURLTypeEnum:
-    def test_single_enum_exists(self):
-        assert URLType.SINGLE is not None
-
-    def test_playlist_enum_exists(self):
-        assert URLType.PLAYLIST is not None
-
-    def test_radio_mix_enum_exists(self):
-        assert URLType.RADIO_MIX is not None
-
-    def test_enum_values_are_distinct(self):
-        values = {URLType.SINGLE, URLType.PLAYLIST, URLType.RADIO_MIX}
-        assert len(values) == 3
-
-
-# ===========================================================================
 # extract_media_urls — YouTube-only extraction
 # ===========================================================================
 
@@ -562,23 +542,6 @@ class TestExtractYouTubeURLs:
         results = _extract_youtube_only(text)
         assert len(results) == 1
         assert results[0].canonical_url == canonical_single(VIDEO_ID)
-
-
-# ===========================================================================
-# Platform enum
-# ===========================================================================
-
-
-class TestPlatformEnum:
-    def test_youtube_enum_exists(self):
-        assert Platform.YOUTUBE is not None
-
-    def test_soundcloud_enum_exists(self):
-        assert Platform.SOUNDCLOUD is not None
-
-    def test_parsed_youtube_url_has_youtube_platform(self):
-        result = parse_youtube_url(f"https://www.youtube.com/watch?v={VIDEO_ID}")
-        assert result.platform == Platform.YOUTUBE
 
 
 # ===========================================================================

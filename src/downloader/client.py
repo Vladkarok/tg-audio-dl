@@ -57,6 +57,7 @@ from src.downloader.url_parser import (
     Platform,
     URLType,
     parse_platform_url,
+    youtube_watch_url,
 )
 from src.utils.keyed_lock import KeyedLock
 from src.utils.media_files import AUDIO_EXTENSIONS, is_cache_key
@@ -836,7 +837,7 @@ class AudioDownloader:
             if track_ref.startswith(("http://", "https://")):
                 track_url = track_ref
             else:
-                track_url = f"https://www.youtube.com/watch?v={track_ref}"
+                track_url = youtube_watch_url(track_ref)
             # Keyed exactly like the same track sent on its own, so the two
             # share one cache entry. A URL the parser rejects has no key, and
             # its result falls back to yt-dlp's id.
