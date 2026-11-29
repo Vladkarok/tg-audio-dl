@@ -483,3 +483,22 @@ class TestCloseKeepsTheLastWord:
         # The message is going away; one more edit would only cost a request.
         assert bot.edit_message_text.await_count == edits_before
         bot.delete_message.assert_awaited_once()
+
+
+class TestCloseLeavesNothingRunning:
+    async def test_no_flush_is_scheduled_after_close(self):
+        bot = MagicMock()
+        bot.send_message = AsyncMock(return_value=MagicMock(message_id=1))
+        bot.edit_message_text = AsyncMock()
+
+        progress = await ProgressManager(bot, chat_id=1, reply_to_message_id=1).create()
+        await progress.start_animation(Step.PROCESSING)
+        await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE, "40%")
+        await progress.close()
+        edits_after_close = bot.edit_message_text.await_count
+
+        await asyncio.sleep(1.5)  # longer than the debounce and an animation tick
+
+        assert progress._deferred_flush_task is None
+        assert not progress._animation_tasks
+        assert bot.edit_message_text.await_count == edits_after_close

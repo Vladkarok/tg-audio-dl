@@ -242,11 +242,16 @@ class ProgressManager:
             await self._flush_edit()
 
     async def _stop_background(self) -> bool:
-        """Cancel animations and the deferred flush; say if one was pending."""
-        had_pending = self._deferred_flush_task is not None
-        await self._cancel_deferred_flush()
+        """Cancel animations and the deferred flush; say if one was pending.
+
+        Animations go first: cancelling the flush awaits it, and a still
+        running animation tick could schedule a fresh one in that gap, which
+        would then outlive close().
+        """
         for step in list(self._animation_tasks):
             await self._stop_animation(step)
+        had_pending = self._deferred_flush_task is not None
+        await self._cancel_deferred_flush()
         return had_pending
 
     async def delete(self) -> None:

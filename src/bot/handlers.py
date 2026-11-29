@@ -953,11 +953,9 @@ async def _process_url_inner(
         failed_ids: list[str] = []
 
         async def upload(result: DownloadResult) -> None:
-            if result.video_id in sent_ids or result.video_id in failed_ids:
-                return  # streamed already; the final loop must not retry it
             try:
                 await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
-                await _cache_and_upload_one(
+                sent = await _cache_and_upload_one(
                     bot=context.bot,
                     chat_id=chat_id,
                     result=result,
@@ -967,9 +965,11 @@ async def _process_url_inner(
                 )
             except Exception:
                 logger.exception("Could not send %s", result.video_id)
-                failed_ids.append(result.video_id)
-            else:
+                sent = False
+            if sent:
                 sent_ids.add(result.video_id)
+            else:
+                failed_ids.append(result.video_id)
 
         async def on_track_start(idx: int, total: int, title: str) -> None:
             await progress.set_playlist_context(
@@ -1007,9 +1007,13 @@ async def _process_url_inner(
     await progress.set_step(Step.DOWNLOADING, StepStatus.DONE)
 
     # Upload whatever was not already streamed (a single track, or a playlist
-    # track whose callback never ran).
+    # track whose callback never ran). A track streamed and failed is not
+    # retried here; a playlist that lists one video twice still sends it twice,
+    # because each streamed callback uploads.
+    seen = sent_ids | set(failed_ids)
     for result in results:
-        await upload(result)
+        if result.video_id not in seen:
+            await upload(result)
 
     if failed_ids:
         attempted = len(sent_ids) + len(failed_ids)
@@ -1045,8 +1049,12 @@ async def _cache_and_upload_one(
     cache: CacheBackend,
     *,
     paginate: bool,
-) -> None:
-    """Cache a DownloadResult then upload it to Telegram."""
+) -> bool:
+    """Cache a DownloadResult then upload it to Telegram.
+
+    Returns False when nothing could be sent: send_track found no file, which
+    happens when the cache evicted the track while storing it.
+    """
     stored_path: Path | None = None
     try:
         stored_path = await cache.put(result.video_id, result.file_path)
@@ -1062,7 +1070,7 @@ async def _cache_and_upload_one(
     message = _build_audio_message(
         title, display_chapters, result.video_id, paginate=paginate and pageable
     )
-    await send_track(
+    sent = await send_track(
         bot,
         cache,
         chat_id=chat_id,
@@ -1077,6 +1085,7 @@ async def _cache_and_upload_one(
         progress=progress,
         use_file_id=False,
     )
+    return sent is not None
 
 
 async def _edit_error(bot: Bot, progress: ProgressManager, text: str) -> None:

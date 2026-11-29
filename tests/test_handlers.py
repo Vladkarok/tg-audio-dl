@@ -2619,3 +2619,62 @@ class TestChaptersRespectsAnEmptyOverride:
         context.bot.send_audio.assert_not_called()
         # The upstream sidecar was not overwritten either.
         assert await cache.get_chapters(_VID) == ((0, "Upstream"), (60, "Hidden"))
+
+
+class TestPlaylistCountsANoneSendAsAFailure:
+    async def test_a_track_with_nothing_to_send_is_reported(self):
+        """send_track returns None when the cache evicted the file it stored."""
+        results = [
+            make_download_result(video_id=f"vid{i:09d}", title=f"Track {i}")
+            for i in range(2)
+        ]
+        context = make_context(
+            downloader=TestPlaylistReportsTracksThatFailedToSend._downloader_like_the_real_one(
+                results
+            )
+        )
+        sent = MagicMock(message_id=9)
+        sent.audio.file_id = "FID"
+        context.bot.send_audio = AsyncMock(return_value=sent)
+        update = make_update(
+            text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
+        )
+        real_send_track = handlers_module.send_track
+        calls = 0
+
+        async def nothing_the_second_time(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return None if calls == 2 else await real_send_track(*args, **kwargs)
+
+        with (
+            patch("src.bot.delivery._extract_thumbnail", return_value=None),
+            patch.object(
+                handlers_module, "send_track", side_effect=nothing_the_second_time
+            ),
+        ):
+            await handle_url(update, context)
+
+        last = context.bot.edit_message_text.await_args.kwargs["text"]
+        assert "1 of 2 tracks could not be sent" in last
+
+    async def test_a_playlist_listing_a_video_twice_sends_it_twice(self):
+        twice = make_download_result(video_id="vidrepeated1", title="Again")
+        results = [twice, twice]
+        context = make_context(
+            downloader=TestPlaylistReportsTracksThatFailedToSend._downloader_like_the_real_one(
+                results
+            )
+        )
+        sent = MagicMock(message_id=9)
+        sent.audio.file_id = "FID"
+        context.bot.send_audio = AsyncMock(return_value=sent)
+        update = make_update(
+            text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
+        )
+
+        with patch("src.bot.delivery._extract_thumbnail", return_value=None):
+            await handle_url(update, context)
+
+        # As before the fix: each streamed callback uploads.
+        assert context.bot.send_audio.await_count == 2
