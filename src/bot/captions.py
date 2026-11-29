@@ -178,6 +178,8 @@ def _build_caption_result(
 
 
 _CHAPTER_PAGE_CALLBACK_PREFIX = "cp"
+# What main.py routes to the page callback; built from the prefix above.
+CHAPTER_PAGE_CALLBACK_PATTERN = rf"^{_CHAPTER_PAGE_CALLBACK_PREFIX}:"
 _CHAPTER_PAGE_BODY_MAX = 970
 
 

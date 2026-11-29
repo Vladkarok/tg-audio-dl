@@ -17,22 +17,13 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
 from src.bot.captions import (
-    _CAPTION_MAX as _CAPTION_MAX,  # re-exported for tests
-)
-from src.bot.captions import (
     _build_audio_message,
     _build_chapter_pages,
     _build_chapter_pages_markup,
     _extract_chapter_page_title,
-    _normalize_chapters,
     _parse_chapter_page_callback_data,
 )
-from src.bot.captions import (
-    _build_caption_result as _build_caption_result,  # re-exported for tests
-)
-from src.bot.captions import (
-    _format_timestamp as _format_timestamp,  # re-exported for tests
-)
+from src.bot.chapters import TrackChapters
 from src.bot.deps import deps
 from src.bot.guard import admit, is_allowed
 from src.bot.media import _extract_audio_metadata, _extract_thumbnail
@@ -289,6 +280,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     settings = request.settings
     first_line, _, body = request.text.partition("\n")
     cache = request.deps.cache
+    chapters_of = request.deps.chapters
     downloader = request.deps.downloader
 
     # Two ways in: name the track by URL, or reply to an audio message the bot
@@ -335,9 +327,9 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # --- Clear mode -------------------------------------------------------
     if body.strip() == "" and first_line.strip().lower().endswith(" clear"):
         async with _media_download_lock(video_id):
-            removed = await cache.delete_manual_chapters(video_id)
+            removed = await chapters_of.clear_manual(video_id)
             # Fall back to whatever the uploader published, if anything.
-            remaining = await cache.get_chapters(video_id)
+            remaining = await chapters_of.upstream(video_id)
             if removed and replied is not None and parsed_url is None:
                 # The message is still showing the list we just deleted.
                 await _apply_chapters_in_place(
@@ -400,7 +392,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # no longer stored, attached to audio that was just replaced.
     async with _media_download_lock(video_id):
         try:
-            await cache.store_manual_chapters(video_id, chapters)
+            await chapters_of.set_manual(video_id, chapters)
         except Exception:
             logger.exception("Failed to store manual chapters for %s", video_id)
             await request.reply("❌ Could not save the timestamps. Please try again.")
@@ -511,44 +503,6 @@ async def _apply_chapters_in_place(
             audio_message.index_messages,
         )
     return True
-
-
-async def _manual_chapters(
-    cache: CacheBackend, video_id: str
-) -> tuple[tuple[int, str], ...] | None:
-    """Read hand-entered chapters, treating a read failure as "none stored".
-
-    Returns None when nothing is stored, which is distinct from an empty tuple
-    (a deliberate "this track has no chapters" override).
-    """
-    try:
-        return await cache.get_manual_chapters(video_id)
-    except Exception:
-        logger.warning("Failed to read manual chapters for %s", video_id, exc_info=True)
-        return None
-
-
-async def _effective_chapters(
-    cache: CacheBackend,
-    video_id: str,
-    upstream: tuple[tuple[int, str], ...] | None = None,
-) -> tuple[tuple[int, str], ...] | None:
-    """Return the chapters to display for *video_id*.
-
-    Hand-entered chapters (/timestamps) win over whatever yt-dlp reported,
-    including when the stored override is empty — that is a deliberate "this
-    track has no chapters", not an absent value.
-
-    *upstream* is the already-known yt-dlp chapter set; when omitted it is read
-    from the cache. Callers that need to compare upstream against upstream
-    (/refresh) must read ``cache.get_chapters`` directly instead of this.
-    """
-    manual = await _manual_chapters(cache, video_id)
-    if manual is not None:
-        return manual or None
-    if upstream is not None:
-        return upstream
-    return await cache.get_chapters(video_id)
 
 
 async def _resend_cached_audio(
@@ -744,33 +698,15 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _edit_error(context.bot, progress, f"❌ {_user_facing_error(exc)}")
             return
 
-        old_chapters = await cache.get_chapters(video_id)
-        old_norm = _normalize_chapters(old_chapters or ())
-
-        if metadata.chapters is None:
-            # Transient extractor miss — keep good data.
-            final_chapters = old_chapters
-        else:
-            new_norm = _normalize_chapters(metadata.chapters)
-            if new_norm != old_norm:
-                try:
-                    await cache.store_chapters(video_id, metadata.chapters)
-                except Exception:
-                    logger.warning(
-                        "Failed to store refreshed chapters for %s",
-                        video_id,
-                        exc_info=True,
-                    )
-                final_chapters = metadata.chapters
-            else:
-                final_chapters = old_chapters
+        chapters_of = request.deps.chapters
+        final_chapters = await chapters_of.refresh_upstream(video_id, metadata.chapters)
 
         await progress.set_step(Step.PROCESSING, StepStatus.DONE)
 
         display_title = clean_title(metadata.title) or video_id
         # Upstream chapters were refreshed above, but a hand-entered set still
         # wins for display — /refresh must not undo /timestamps.
-        display_chapters = await _effective_chapters(cache, video_id, final_chapters)
+        display_chapters = await chapters_of.displayed(video_id, final_chapters)
         await _resend_cached_audio(
             update,
             context,
@@ -823,7 +759,7 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    chapters = await _effective_chapters(cache, video_id)
+    chapters = await request.deps.chapters.displayed(video_id)
     display_title = video_id
     metadata_checked = False
     if not chapters:
@@ -837,14 +773,7 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         display_title = _usable_track_title(metadata.title, video_id) or video_id
         chapters = metadata.chapters
         if chapters:
-            try:
-                await cache.store_chapters(video_id, chapters)
-            except Exception:
-                logger.warning(
-                    "Failed to store chapters for %s from /chapters",
-                    video_id,
-                    exc_info=True,
-                )
+            await request.deps.chapters.store_upstream(video_id, chapters)
         with contextlib.suppress(Exception):
             await status.delete()
 
@@ -961,8 +890,7 @@ async def handle_chapter_page_callback(
     try:
         await query.answer()
 
-        cache = deps(context).cache
-        chapters = await _effective_chapters(cache, video_id)
+        chapters = await deps(context).chapters.displayed(video_id)
         title = (
             _extract_chapter_page_title(getattr(query.message, "caption", None))
             or video_id
@@ -1069,7 +997,7 @@ async def _process_url_locked(
                 await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
                 await progress.start_upload_animation()
                 # Build caption with chapters for file_id resend
-                fid_chapters = await _effective_chapters(cache, video_id)
+                fid_chapters = await deps(context).chapters.displayed(video_id)
                 fid_path = await cache.get(video_id)
                 fid_title = video_id
                 if fid_path:
@@ -1113,7 +1041,7 @@ async def _process_url_locked(
             logger.warning("Cache exists() but get() returned None for %s", video_id)
         else:
             cached_title, cached_artist = _extract_audio_metadata(cached_path)
-            cached_chapters = await _effective_chapters(cache, video_id)
+            cached_chapters = await deps(context).chapters.displayed(video_id)
             result = DownloadResult(
                 file_path=cached_path,
                 video_id=video_id,
@@ -1279,29 +1207,10 @@ async def _cache_and_upload_one(
     except Exception:
         logger.exception("Cache put failed for video_id=%s", result.video_id)
 
-    # Persist chapters BEFORE sending so the page-navigation callback can always
-    # rebuild pages from the cache. If the store fails, fall back to a non-paginated
-    # message rather than shipping buttons whose callback would find no chapters.
-    chapters_stored = False
-    if result.chapters:
-        try:
-            await cache.store_chapters(result.video_id, result.chapters)
-            chapters_stored = True
-        except Exception:
-            logger.warning(
-                "Failed to store chapters for %s", result.video_id, exc_info=True
-            )
-
-    # Hand-entered chapters outlive the audio they describe (they survive LRU
-    # eviction), so a track downloaded again still shows the curated list.
-    manual = await _manual_chapters(cache, result.video_id)
-    if manual is not None:
-        display_chapters = manual or None
-        # The override lives in its own sidecar, so page callbacks can rebuild
-        # from it whether or not the upstream chapter store succeeded.
-        chapters_stored = True
-    else:
-        display_chapters = result.chapters
+    # Store chapters BEFORE sending: page buttons rebuild from the cache.
+    display_chapters, pageable = await TrackChapters(cache).record_download(
+        result.video_id, result.chapters
+    )
 
     send_result = dataclasses.replace(
         result,
@@ -1309,7 +1218,7 @@ async def _cache_and_upload_one(
         chapters=display_chapters,
     )
     msg = await _send_audio(
-        bot, chat_id, send_result, progress, paginate=paginate and chapters_stored
+        bot, chat_id, send_result, progress, paginate=paginate and pageable
     )
     if msg.audio:
         try:

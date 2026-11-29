@@ -8,16 +8,19 @@ from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 import pytest
 from telegram.error import BadRequest
 
+import src.bot.captions as captions_module
 import src.bot.guard as guard_module
 import src.bot.handlers as handlers_module
-from src.bot.guard import _RATE_LIMIT_CLEANUP_INTERVAL, _user_request_times
-from src.bot.handlers import (
+from src.bot.captions import (
     _build_audio_message,
     _build_caption_result,
     _build_chapter_pages,
     _extract_chapter_page_title,
     _format_timestamp,
     _normalize_chapters,
+)
+from src.bot.guard import _RATE_LIMIT_CLEANUP_INTERVAL, _user_request_times
+from src.bot.handlers import (
     handle_chapter_page_callback,
     handle_chapters,
     handle_help,
@@ -1651,7 +1654,7 @@ class TestHandleChapters:
         assert long_name in pages[0].caption
         assert "1:00 - Next" in pages[1].caption
         assert long_name not in pages[1].caption
-        assert all(len(page.caption) <= handlers_module._CAPTION_MAX for page in pages)
+        assert all(len(page.caption) <= captions_module._CAPTION_MAX for page in pages)
 
     def test_chapter_pages_reject_single_entry_that_cannot_fit(self):
         too_long_name = "A" * 970
@@ -2297,31 +2300,6 @@ class TestManualChaptersPrecedence:
         caption = context.bot.send_audio.await_args.kwargs["caption"]
         assert "Closer" in caption
         assert "Upstream" not in caption
-
-    async def test_empty_manual_override_suppresses_upstream_chapters(self):
-        context = make_context()
-        cache = context.bot_data["cache"]
-        cache.get_chapters = AsyncMock(return_value=((0, "Upstream"),))
-        cache.get_manual_chapters = AsyncMock(return_value=())
-
-        assert await handlers_module._effective_chapters(cache, "dQw4w9WgXcQ") is None
-
-    async def test_upstream_used_when_no_manual_set(self):
-        context = make_context()
-        cache = context.bot_data["cache"]
-        cache.get_chapters = AsyncMock(return_value=((0, "Upstream"),))
-
-        result = await handlers_module._effective_chapters(cache, "dQw4w9WgXcQ")
-        assert result == ((0, "Upstream"),)
-
-    async def test_manual_read_failure_falls_back_to_upstream(self):
-        context = make_context()
-        cache = context.bot_data["cache"]
-        cache.get_chapters = AsyncMock(return_value=((0, "Upstream"),))
-        cache.get_manual_chapters = AsyncMock(side_effect=OSError("gone"))
-
-        result = await handlers_module._effective_chapters(cache, "dQw4w9WgXcQ")
-        assert result == ((0, "Upstream"),)
 
 
 class TestTimestampsByReply:

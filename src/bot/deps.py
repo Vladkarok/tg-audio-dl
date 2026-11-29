@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from telegram.ext import ContextTypes
 
+from src.bot.chapters import TrackChapters
 from src.cache.base import CacheBackend
 from src.config import Settings
 from src.downloader.client import AudioDownloader
@@ -22,6 +23,10 @@ class BotDeps:
     settings: Settings
     cache: CacheBackend
     downloader: AudioDownloader
+
+    @property
+    def chapters(self) -> TrackChapters:
+        return TrackChapters(self.cache)
 
 
 def deps(context: ContextTypes.DEFAULT_TYPE) -> BotDeps:
