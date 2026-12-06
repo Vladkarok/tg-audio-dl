@@ -167,7 +167,7 @@ class TestDeliveryRecordsTheSendPath:
                 progress=None,
             )
 
-        assert event.fields["send"] == "file_id"
+        assert event.fields["sent_by_file_id"] == 1
         assert "send_file_id" in event.phases
         assert "upload" not in event.phases
 
@@ -185,7 +185,7 @@ class TestDeliveryRecordsTheSendPath:
                 use_file_id=False,
             )
 
-        assert event.fields["send"] == "upload"
+        assert event.fields["sent_by_upload"] == 1
         assert event.fields["uploaded_bytes"] == 10
         assert "upload" in event.phases
 
@@ -216,3 +216,13 @@ class TestHandleUrlLogsOneEvent:
 
         [event] = events()
         assert event["outcome"] == "download_error:unavailable"
+
+    async def test_a_download_that_returns_nothing_is_not_ok(self, events) -> None:
+        downloader = MagicMock()
+        downloader.download = AsyncMock(return_value=[])
+
+        await handle_url(make_update(), make_context(downloader=downloader))
+
+        [event] = events()
+        assert event["outcome"] == "no_tracks"
+        assert event["tracks_sent"] == 0

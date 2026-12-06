@@ -58,8 +58,11 @@ if ((build)); then
   echo "Building $image and shipping it to $host…" >&2
   docker build -q -t "$image" . >&2
   docker save "$image" | gzip -1 | ssh -o BatchMode=yes "$host" 'gunzip | docker load -q' >&2
-elif git rev-parse -q --verify "refs/tags/$prod_tag" >/dev/null \
-  && ! git diff --quiet "$prod_tag" HEAD -- uv.lock pyproject.toml Dockerfile; then
+elif ! git rev-parse -q --verify "refs/tags/$prod_tag" >/dev/null; then
+  echo "The running image's tag ($prod_tag) is not a git tag here, so its" \
+    "dependencies cannot be compared; rerun with --build." >&2
+  exit 1
+elif ! git diff --quiet "$prod_tag" HEAD -- uv.lock pyproject.toml Dockerfile; then
   echo "Dependencies differ from the running image ($prod_tag); rerun with --build." >&2
   exit 1
 fi
@@ -67,25 +70,36 @@ fi
 # The checkout's code, shipped next to the app. Mounted read-only; the image's
 # own src/ and scripts/ are hidden under it.
 remote_src="$app_dir/.bench-src/$sha-$$"
-tar -c src scripts | ssh -o BatchMode=yes "$host" \
-  "mkdir -p '$remote_src' && tar -x -C '$remote_src' && chmod -R a+rX '$remote_src'"
-cleanup() {
-  ssh_ "rm -rf '$remote_src'; rmdir '$app_dir/.bench-src' 2>/dev/null" || true
-  if ((build)); then ssh_ "docker rmi -f '$image' >/dev/null" || true; fi
-}
-trap cleanup EXIT
-
 mkdir -p bench/results
 out="bench/results/$(date -u +%Y%m%dT%H%M%SZ)-${label//\//_}-${sha}.json"
 
-quoted_urls=$(printf "'%s' " "${urls[@]}")
-echo "Benchmarking ${#urls[@]} URL(s) x $runs run(s) on $host ($image)…" >&2
-ssh_ "cd '$app_dir' && \
-  chat='$chat'; [ -n \"\$chat\" ] || chat=\$(sed -n 's/^TIMESTAMP_EDITOR_IDS=//p' .env | grep -oE '[0-9]+' | head -1); \
-  [ -n \"\$chat\" ] || { echo 'No --chat and no TIMESTAMP_EDITOR_IDS in .env' >&2; exit 1; }; \
-  GHCR_IMAGE='$image' docker compose run --rm --no-deps -T \
-    -v '$remote_src/src:/app/src:ro' -v '$remote_src/scripts:/app/scripts:ro' \
-    -e BENCH_GIT_SHA='$sha' --entrypoint python bot \
-    -m scripts.bench --chat \"\$chat\" --runs '$runs' --label '$label' $quoted_urls" >"$out"
+tar -c src scripts | ssh -o BatchMode=yes "$host" \
+  "mkdir -p ${remote_src@Q} && tar -x -C ${remote_src@Q} && chmod -R a+rX ${remote_src@Q}"
+cleanup() {
+  rm -f "$out.part"
+  ssh_ "rm -rf ${remote_src@Q}; rmdir ${app_dir@Q}/.bench-src 2>/dev/null" || true
+  if ((build)); then ssh_ "docker rmi -f ${image@Q} >/dev/null" || true; fi
+}
+trap cleanup EXIT
 
+echo "Benchmarking ${#urls[@]} URL(s) x $runs run(s) on $host ($image)…" >&2
+# Every value crosses to the remote shell as a quoted argument, never as text
+# spliced into the script.
+remote_args=("$app_dir" "$remote_src" "$image" "$sha" "$chat" "$runs" "$label" "${urls[@]}")
+ssh -o BatchMode=yes "$host" "bash -s -- ${remote_args[*]@Q}" >"$out.part" <<'REMOTE'
+set -euo pipefail
+app_dir=$1 remote_src=$2 image=$3 sha=$4 chat=$5 runs=$6 label=$7
+shift 7
+cd "$app_dir"
+if [[ -z $chat ]]; then
+  chat=$(sed -n 's/^TIMESTAMP_EDITOR_IDS=//p' .env | grep -oE '[0-9]+' | head -1 || true)
+fi
+[[ -n $chat ]] || { echo "No --chat and no TIMESTAMP_EDITOR_IDS in .env" >&2; exit 1; }
+# stdin is this script: keep docker from reading the rest of it.
+GHCR_IMAGE=$image docker compose run --rm --no-deps -T \
+  -v "$remote_src/src:/app/src:ro" -v "$remote_src/scripts:/app/scripts:ro" \
+  -e BENCH_GIT_SHA="$sha" --entrypoint python bot \
+  -m scripts.bench --chat "$chat" --runs "$runs" --label "$label" "$@" </dev/null
+REMOTE
+mv "$out.part" "$out"
 echo "$out"

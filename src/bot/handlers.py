@@ -890,7 +890,8 @@ async def _process_url_inner(
 
     # --- Cache check (single videos only) --------------------------------
     cache_hit = bool(not force_redownload and video_id and await cache.exists(video_id))
-    telemetry.note("cache", "hit" if cache_hit else "miss")
+    if video_id is not None:  # a playlist never checks the cache
+        telemetry.note("cache", "hit" if cache_hit else "miss")
     if cache_hit and video_id is not None:
         await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
         # A failed read must not cost the user a stored file_id that would
@@ -960,8 +961,13 @@ async def _process_url_inner(
         # success for a track the user never got.
         sent_ids: set[str] = set()
         failed_ids: list[str] = []
+        # A playlist uploads each track from inside the download call; that
+        # time is the upload's, not the download's.
+        streamed_upload_s = 0.0
 
         async def upload(result: DownloadResult) -> None:
+            nonlocal streamed_upload_s
+            started = time.monotonic()
             try:
                 await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
                 sent = await _cache_and_upload_one(
@@ -975,6 +981,7 @@ async def _process_url_inner(
             except Exception:
                 logger.exception("Could not send %s", result.video_id)
                 sent = False
+            streamed_upload_s += time.monotonic() - started
             if sent:
                 sent_ids.add(result.video_id)
             else:
@@ -986,13 +993,19 @@ async def _process_url_inner(
             )
             await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE)
 
-        with telemetry.timed("download"):
+        download_started = time.monotonic()
+        try:
             results = await downloader.download(
                 parsed_url,
                 progress_callback=on_progress,
                 max_tracks=settings.PLAYLIST_MAX_TRACKS,
                 track_start_callback=on_track_start if is_playlist else None,
                 track_ready_callback=upload if is_playlist else None,
+            )
+        finally:
+            telemetry.record(
+                "download",
+                time.monotonic() - download_started - streamed_upload_s,
             )
     except FileTooLargeError as exc:
         telemetry.note("outcome", "too_large")
@@ -1026,6 +1039,8 @@ async def _process_url_inner(
             await upload(result)
 
     telemetry.note("tracks_sent", len(sent_ids))
+    if not results:
+        telemetry.note("outcome", "no_tracks")
     telemetry.note("downloaded_bytes", sum(r.file_size_bytes for r in results))
     telemetry.note("audio_s", sum(r.duration_seconds or 0 for r in results) or None)
     if failed_ids:

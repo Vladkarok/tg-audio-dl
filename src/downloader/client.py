@@ -790,6 +790,11 @@ class AudioDownloader:
                 telemetry.add("retries", 1)
                 with telemetry.timed("retry_wait"):
                     await self._retry.sleep(delay)
+            except BaseException:
+                # Cancelled, or something yt-dlp's errors do not cover: still
+                # count the time this attempt spent.
+                clock.report()
+                raise
             else:
                 clock.report()
                 return info, dl_dir
