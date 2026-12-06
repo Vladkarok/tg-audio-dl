@@ -2958,6 +2958,7 @@ class TestPlayerJsFallback:
 
         assert [self._skips_js(o) for o in seen] == [True, False]
         assert event.fields["retries"] == 1
+        assert "403" in event.fields["retry_reason"]
         assert "player_js_fallback" not in event.fields
         # A 403 says nothing about the route: the next download skips again.
         seen, _ = await self._download(downloader, [None])

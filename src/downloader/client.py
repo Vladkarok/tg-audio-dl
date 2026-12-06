@@ -882,6 +882,8 @@ class AudioDownloader:
                 )
                 await self._notify_retry(progress_callback, attempt, delay)
                 telemetry.add("retries", 1)
+                # Already redacted of proxy credentials, like the log line.
+                telemetry.note("retry_reason", str(exc)[:200])
                 with telemetry.timed("retry_wait"):
                     await self._retry.sleep(delay)
 
