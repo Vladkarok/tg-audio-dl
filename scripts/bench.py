@@ -155,6 +155,7 @@ async def _one_case(
         proxy_url=settings.PROXY_URL,
         cookies_file=settings.COOKIES_FILE,
         download_timeout=settings.DOWNLOAD_TIMEOUT_SECONDS,
+        skip_player_js=settings.YOUTUBE_SKIP_PLAYER_JS,
     )
     (work / "tmp").mkdir()
     rows: list[dict[str, Any]] = []

@@ -383,6 +383,7 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
         proxy_url=settings.PROXY_URL,
         cookies_file=settings.COOKIES_FILE,
         download_timeout=settings.DOWNLOAD_TIMEOUT_SECONDS,
+        skip_player_js=settings.YOUTUBE_SKIP_PLAYER_JS,
     )
     settings.tmp_dir.mkdir(parents=True, exist_ok=True)
 

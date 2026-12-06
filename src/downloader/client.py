@@ -296,9 +296,9 @@ def _ydl_options(
     if skip_player_js:
         # Take formats only from YouTube clients that need no player JS. That
         # skips downloading the player and solving its challenge in deno,
-        # about 3.5 s of CPU per track, and on 2026-12-07 still gave the same
-        # m4a formats for every track tried. When it stops working the caller
-        # retries without it.
+        # about 3.5 s of CPU per track, and on 2026-12-06 still gave the same
+        # m4a format 140 for every track tried. When it stops working the
+        # caller retries without it.
         opts["extractor_args"] = {"youtube": {"player_skip": ["js"]}}
 
     if purpose is _Purpose.DOWNLOAD:
@@ -322,6 +322,12 @@ def _ydl_options(
                 "progress_hooks": [progress_hook] if progress_hook is not None else [],
             }
         )
+        if skip_player_js:
+            # Nothing worse than the full route would pick: without a
+            # 100 kbps m4a here the request fails as "format not available"
+            # and the caller falls back, rather than quietly sending a
+            # 48 kbps or differently encoded track.
+            opts["format"] = _NO_JS_FORMAT
     elif purpose is _Purpose.METADATA:
         opts.update({"skip_download": True, "noplaylist": True})
     else:  # _Purpose.PLAYLIST_PROBE
@@ -458,6 +464,14 @@ def _parse_chapters(info: dict[str, Any]) -> tuple[Chapter, ...] | None:
 # ---------------------------------------------------------------------------
 
 
+_NO_JS_FORMAT = "bestaudio[ext=m4a][abr>=100]"
+
+# How long the no-JS route is left alone after it failed where the full route
+# then worked: long enough that a playlist does not try it on every track,
+# short enough that a YouTube hiccup does not cost the speed-up for the day.
+_NO_JS_PAUSE_SECONDS = 3600.0
+
+
 @dataclass
 class _Route:
     """Whether a download still tries without YouTube's player JS."""
@@ -465,15 +479,23 @@ class _Route:
     skip_player_js: bool
 
 
-def _player_js_might_help(exc: DownloadError) -> bool:
-    """Whether a failure without the player JS is worth one try with it.
+def _is_youtube(url: str) -> bool:
+    host = (_urlparse(url).hostname or "").lower()
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
 
-    Not for a video that is gone or geo-blocked (no client changes that), a
-    file too large, or a timeout, which would double the wait.
+
+def _retry_with_player_js_now(exc: DownloadError) -> bool:
+    """Whether a failure without the player JS earns an immediate retry with it.
+
+    Errors about formats and extraction, and "unavailable", which a client
+    can report for an age-gated video that the full route with cookies can
+    fetch. Not a geo block (the IP decides that), a file too large, or a
+    timeout, which would double the wait. A transient failure (403, 429)
+    is retried too, but after the usual backoff, not at once.
     """
     if isinstance(exc, FileTooLargeError) or isinstance(exc.__cause__, TimeoutError):
         return False
-    return exc.kind in (FailureKind.TRANSIENT, FailureKind.PERMANENT)
+    return exc.kind in (FailureKind.PERMANENT, FailureKind.UNAVAILABLE)
 
 
 class _PhaseClock:
@@ -547,6 +569,7 @@ class AudioDownloader:
         self._download_dir = download_dir
         # Try YouTube without its player JS first; see _ydl_options.
         self._skip_player_js = skip_player_js
+        self._no_js_paused_until = 0.0
         self._max_file_size_bytes = max_file_size_bytes
         self._proxy_url = proxy_url
         self._cookies_file = cookies_file
@@ -601,15 +624,18 @@ class AudioDownloader:
         Raises :class:`DownloadError` (or subclass) on failure.
         """
         async with self._inflight.hold(_inflight_key(parsed_url)), self._semaphore:
+            route = self._route_for(parsed_url.canonical_url)
             try:
-                info = await self._fetch_info(parsed_url, self._skip_player_js)
+                info = await self._fetch_info(parsed_url, route.skip_player_js)
             except DownloadError as exc:
-                if not (self._skip_player_js and _player_js_might_help(exc)):
+                if not (route.skip_player_js and _retry_with_player_js_now(exc)):
                     raise
                 logger.warning(
                     "Metadata without the player JS failed, retrying with it: %s", exc
                 )
+                telemetry.note("player_js_fallback", True)
                 info = await self._fetch_info(parsed_url, skip_player_js=False)
+                self._pause_no_js_route()
 
         ydl_id = info.get("id", "")
         if not is_cache_key(ydl_id):
@@ -653,6 +679,21 @@ class AudioDownloader:
             raise DownloadError(
                 f"Metadata fetch timed out after {self._download_timeout}s"
             ) from exc
+
+    def _route_for(self, url: str) -> _Route:
+        return _Route(
+            skip_player_js=self._skip_player_js
+            and _is_youtube(url)
+            and time.monotonic() >= self._no_js_paused_until
+        )
+
+    def _pause_no_js_route(self) -> None:
+        self._no_js_paused_until = time.monotonic() + _NO_JS_PAUSE_SECONDS
+        logger.warning(
+            "YouTube without the player JS failed where the full route worked; "
+            "using the full route for the next %.0f min",
+            _NO_JS_PAUSE_SECONDS / 60,
+        )
 
     async def _download_inner(
         self,
@@ -784,7 +825,7 @@ class AudioDownloader:
         """
         # The wait after each attempt: one per retry, then None for the last.
         waits: tuple[float | None, ...] = (*delays, None)
-        route = _Route(skip_player_js=self._skip_player_js)
+        route = self._route_for(url)
         for attempt, delay in enumerate(waits, start=1):
             try:
                 return await self._attempt_on_route(
@@ -820,27 +861,31 @@ class AudioDownloader:
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
     ) -> tuple[dict[str, Any], Path]:
-        """One download attempt, falling back to the player JS route once.
+        """One download attempt, falling back to the player JS route.
 
-        The first try skips YouTube's player JS (see :func:`_ydl_options`).
-        When that fails for a reason the player JS could change (anything but
-        a video that is gone or geo-blocked, a timeout, or a file too large),
-        the same attempt runs again with it, and *route* remembers that for
-        the attempts after this one.
+        A YouTube download first skips the player JS (see :func:`_ydl_options`).
+        If that fails, *route* keeps the player JS for every later attempt of
+        this download. A format or extraction failure, or "unavailable", is
+        retried with it at once, in this same attempt; if that works, the
+        no-JS route is paused for every download for a while. A transient
+        failure goes back to the caller's backoff instead.
         """
+        skip = route.skip_player_js
         try:
-            return await self._attempt(
-                url, cache_key, progress_callback, loop, route.skip_player_js
-            )
+            return await self._attempt(url, cache_key, progress_callback, loop, skip)
         except DownloadError as exc:
-            if not (route.skip_player_js and _player_js_might_help(exc)):
+            if not skip:
                 raise
             route.skip_player_js = False
-            telemetry.note("player_js", "fallback")
+            if not _retry_with_player_js_now(exc):
+                raise
+            telemetry.note("player_js_fallback", True)
             logger.warning(
-                "Download without the player JS failed, retrying with it: %s", exc
+                "Download without the player JS failed, retrying with it now: %s", exc
             )
-            return await self._attempt(url, cache_key, progress_callback, loop, False)
+            result = await self._attempt(url, cache_key, progress_callback, loop, False)
+            self._pause_no_js_route()
+            return result
 
     async def _attempt(
         self,
@@ -897,6 +942,10 @@ class AudioDownloader:
             clock.report()
             raise
         clock.report()
+        # So a drift in what the route picks shows in the stats.
+        telemetry.note("format", info.get("format_id"))
+        telemetry.note("abr", info.get("abr"))
+        telemetry.note("player_js", "skipped" if skip_player_js else "used")
         return info, dl_dir
 
     async def _fetch_playlist_metadata(
