@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -2857,8 +2857,12 @@ class TestPlayerJsFallback:
     """YouTube is tried without its player JS first, and with it when that fails."""
 
     @staticmethod
-    def _ydl_cls(errors: list[Exception | None], seen: list[dict]):
-        """YoutubeDL factory: call N raises errors[N], or writes the audio."""
+    def _ydl_cls(errors: list[Exception | dict | None], seen: list[dict]):
+        """YoutubeDL factory: call N raises errors[N], or writes the audio.
+
+        A dict in *errors* is not an error: that call succeeds and reports
+        the dict's fields on top of the usual info.
+        """
         pending = iter(errors)
 
         def factory(opts):
@@ -2867,12 +2871,12 @@ class TestPlayerJsFallback:
             error = next(pending, None)
 
             def extract(url, download=True):  # noqa: FBT002
-                if error is not None:
+                if isinstance(error, Exception):
                     raise error
                 out_dir = Path(opts["outtmpl"]).parent
                 out_dir.mkdir(parents=True, exist_ok=True)
                 (out_dir / f"{VIDEO_ID}.m4a").write_bytes(b"x" * 1024)
-                return FAKE_SINGLE_INFO
+                return {**FAKE_SINGLE_INFO, **(error or {})}
 
             mock_ydl.extract_info.side_effect = extract
             return mock_ydl
@@ -2912,7 +2916,7 @@ class TestPlayerJsFallback:
 
         return yt_dlp.utils.DownloadError(message)
 
-    async def test_the_first_try_skips_the_player_js_and_settles_for_no_less(
+    async def test_the_first_try_skips_the_player_js(
         self, tmp_path: Path, no_real_retry_delays
     ) -> None:
         seen, event = await self._download(
@@ -2921,7 +2925,7 @@ class TestPlayerJsFallback:
 
         assert len(seen) == 1
         assert self._skips_js(seen[0])
-        assert seen[0]["format"] == "bestaudio[ext=m4a][abr>=100]"
+        assert seen[0]["format"] == "bestaudio[ext=m4a]"
         assert event.fields["player_js"] == "skipped"
         assert "player_js_fallback" not in event.fields
 
@@ -2958,6 +2962,45 @@ class TestPlayerJsFallback:
         # A 403 says nothing about the route: the next download skips again.
         seen, _ = await self._download(downloader, [None])
         assert [self._skips_js(o) for o in seen] == [True]
+
+    async def test_a_low_bitrate_pick_goes_to_the_full_route(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
+        seen, event = await self._download(
+            self._downloader(tmp_path, no_real_retry_delays),
+            [{"abr": 48.0}, {"abr": 129.5}],
+        )
+
+        assert [self._skips_js(o) for o in seen] == [True, False]
+        assert event.fields["abr"] == 129.5
+        assert event.fields["player_js_fallback"] is True
+
+    async def test_with_no_retry_left_a_transient_failure_falls_back_at_once(
+        self, tmp_path: Path
+    ) -> None:
+        """A playlist out of retry budget gives each track one attempt."""
+        downloader = self._downloader(
+            tmp_path, RetryPolicy(delays=(), sleep=AsyncMock())
+        )
+        forbidden = self._error("ERROR: unable to download video data: HTTP Error 403")
+
+        seen, event = await self._download(downloader, [forbidden, None])
+
+        assert [self._skips_js(o) for o in seen] == [True, False]
+        assert "raised" not in event.fields
+
+    async def test_a_socket_timeout_does_not_fall_back(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
+        timed_out = self._error(
+            "ERROR: Unable to download webpage: The read operation timed out"
+        )
+
+        seen, _ = await self._download(
+            self._downloader(tmp_path, no_real_retry_delays), [timed_out]
+        )
+
+        assert len(seen) == 1
 
     async def test_unavailable_is_checked_with_the_player_js_once(
         self, tmp_path: Path, no_real_retry_delays
@@ -3014,9 +3057,17 @@ class TestPlayerJsFallback:
 
         assert not self._skips_js(seen[0])
 
-    async def test_metadata_falls_back_too(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "ERROR: Requested format is not available",
+            # No backoff loop around metadata: a 403 gets its chance at once.
+            "ERROR: unable to download video data: HTTP Error 403",
+        ],
+    )
+    async def test_metadata_falls_back_too(self, tmp_path: Path, message: str) -> None:
         seen: list[dict] = []
-        calls = iter([self._error("ERROR: Requested format is not available"), None])
+        calls = iter([self._error(message), None])
 
         def factory(opts):
             seen.append(opts)
