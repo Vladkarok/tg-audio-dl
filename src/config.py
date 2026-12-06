@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     # inline navigation buttons, and the /chapters command is available. Set to
     # False to fall back to the legacy multi-message chapter index.
     CHAPTER_PAGES_ENABLED: bool = True
+    # Try YouTube without its player JS first: about 3.5 s faster per new
+    # track. Falls back on its own; false turns the shortcut off entirely.
+    YOUTUBE_SKIP_PLAYER_JS: bool = True
 
     # Telegram Bot API HTTP timeouts: the defaults for every call the bot
     # makes, next to the pool timeout below so all four live in one place.

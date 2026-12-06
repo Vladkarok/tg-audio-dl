@@ -71,3 +71,32 @@ def test_request_lines_are_found_in_a_docker_log() -> None:
 
     assert events == [event]
     assert "cache: hit 1" in render_stats(events)
+
+
+def test_the_youtube_route_and_retries_are_summarised() -> None:
+    events = [
+        {
+            "command": "url",
+            "outcome": "ok",
+            "cache": "miss",
+            "total_s": 5,
+            "player_js": "skipped",
+            "format": "140",
+            "abr": 129.5,
+        },
+        {
+            "command": "url",
+            "outcome": "ok",
+            "cache": "miss",
+            "total_s": 9,
+            "player_js": "used",
+            "player_js_fallback": True,
+            "retry_reason": "HTTP Error 403: Forbidden",
+        },
+    ]
+
+    text = render_stats(events)
+
+    assert "YouTube player JS: skipped 1, used 1; fell back 1" in text
+    assert "formats: 140@130k 1" in text
+    assert "retried 1x: HTTP Error 403" in text
