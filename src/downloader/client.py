@@ -264,6 +264,7 @@ def _ydl_options(
     proxy_url: str | None,
     cookies_file: str | None,
     socket_timeout: int,
+    skip_player_js: bool = False,
     output_dir: Path | None = None,
     progress_hook: Callable[[dict[str, Any]], None] | None = None,
     playlistend: int | None = None,
@@ -292,6 +293,13 @@ def _ydl_options(
         opts["proxy"] = proxy_url
     if cookies_file is not None:
         opts["cookiefile"] = cookies_file
+    if skip_player_js:
+        # Take formats only from YouTube clients that need no player JS. That
+        # skips downloading the player and solving its challenge in deno,
+        # about 3.5 s of CPU per track, and on 2026-12-07 still gave the same
+        # m4a formats for every track tried. When it stops working the caller
+        # retries without it.
+        opts["extractor_args"] = {"youtube": {"player_skip": ["js"]}}
 
     if purpose is _Purpose.DOWNLOAD:
         if output_dir is None:
@@ -450,6 +458,24 @@ def _parse_chapters(info: dict[str, Any]) -> tuple[Chapter, ...] | None:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _Route:
+    """Whether a download still tries without YouTube's player JS."""
+
+    skip_player_js: bool
+
+
+def _player_js_might_help(exc: DownloadError) -> bool:
+    """Whether a failure without the player JS is worth one try with it.
+
+    Not for a video that is gone or geo-blocked (no client changes that), a
+    file too large, or a timeout, which would double the wait.
+    """
+    if isinstance(exc, FileTooLargeError) or isinstance(exc.__cause__, TimeoutError):
+        return False
+    return exc.kind in (FailureKind.TRANSIENT, FailureKind.PERMANENT)
+
+
 class _PhaseClock:
     """Where one yt-dlp download attempt spent its time.
 
@@ -516,8 +542,11 @@ class AudioDownloader:
         max_concurrent_downloads: int = 3,
         download_timeout: int = 1800,
         retry_policy: RetryPolicy = _PRODUCTION_RETRY,
+        skip_player_js: bool = True,
     ) -> None:
         self._download_dir = download_dir
+        # Try YouTube without its player JS first; see _ydl_options.
+        self._skip_player_js = skip_player_js
         self._max_file_size_bytes = max_file_size_bytes
         self._proxy_url = proxy_url
         self._cookies_file = cookies_file
@@ -571,29 +600,16 @@ class AudioDownloader:
 
         Raises :class:`DownloadError` (or subclass) on failure.
         """
-        opts = _ydl_options(
-            _Purpose.METADATA,
-            proxy_url=self._proxy_url,
-            cookies_file=self._cookies_file,
-            socket_timeout=self._download_timeout,
-        )
-
         async with self._inflight.hold(_inflight_key(parsed_url)), self._semaphore:
             try:
-                info = await asyncio.wait_for(
-                    _run_blocking(
-                        self._run_ydl,
-                        opts,
-                        parsed_url.canonical_url,
-                        download=False,
-                        context="Failed to fetch metadata",
-                    ),
-                    timeout=self._download_timeout,
+                info = await self._fetch_info(parsed_url, self._skip_player_js)
+            except DownloadError as exc:
+                if not (self._skip_player_js and _player_js_might_help(exc)):
+                    raise
+                logger.warning(
+                    "Metadata without the player JS failed, retrying with it: %s", exc
                 )
-            except TimeoutError as exc:
-                raise DownloadError(
-                    f"Metadata fetch timed out after {self._download_timeout}s"
-                ) from exc
+                info = await self._fetch_info(parsed_url, skip_player_js=False)
 
         ydl_id = info.get("id", "")
         if not is_cache_key(ydl_id):
@@ -611,6 +627,32 @@ class AudioDownloader:
             chapters=_parse_chapters(info),
             duration_seconds=duration,
         )
+
+    async def _fetch_info(
+        self, parsed_url: ParsedURL, skip_player_js: bool
+    ) -> dict[str, Any]:
+        opts = _ydl_options(
+            _Purpose.METADATA,
+            proxy_url=self._proxy_url,
+            cookies_file=self._cookies_file,
+            socket_timeout=self._download_timeout,
+            skip_player_js=skip_player_js,
+        )
+        try:
+            return await asyncio.wait_for(
+                _run_blocking(
+                    self._run_ydl,
+                    opts,
+                    parsed_url.canonical_url,
+                    download=False,
+                    context="Failed to fetch metadata",
+                ),
+                timeout=self._download_timeout,
+            )
+        except TimeoutError as exc:
+            raise DownloadError(
+                f"Metadata fetch timed out after {self._download_timeout}s"
+            ) from exc
 
     async def _download_inner(
         self,
@@ -742,47 +784,13 @@ class AudioDownloader:
         """
         # The wait after each attempt: one per retry, then None for the last.
         waits: tuple[float | None, ...] = (*delays, None)
+        route = _Route(skip_player_js=self._skip_player_js)
         for attempt, delay in enumerate(waits, start=1):
-            # Isolate this attempt in its own subdir, keyed by a uuid token, so
-            # the flat ``{id}.{ext}`` output path is never shared with another
-            # (possibly lingering) download of the same video id.
-            dl_dir = self._download_dir / f".dl-{uuid.uuid4().hex}"
-            dl_dir.mkdir(parents=True, exist_ok=True)
-
-            clock = _PhaseClock()
-            ydl_opts = _ydl_options(
-                _Purpose.DOWNLOAD,
-                proxy_url=self._proxy_url,
-                cookies_file=self._cookies_file,
-                socket_timeout=self._download_timeout,
-                output_dir=dl_dir,
-                progress_hook=self._make_sync_progress_hook(
-                    progress_callback, loop, clock
-                ),
-            )
-
             try:
-                info = await asyncio.wait_for(
-                    _run_blocking(self._run_ydl, ydl_opts, url),
-                    timeout=self._download_timeout,
+                return await self._attempt_on_route(
+                    route, url, cache_key, progress_callback, loop
                 )
-            except TimeoutError as exc:
-                clock.report()
-                # Remove this download's dir; a lingering worker thread that
-                # later recreates files in its own orphaned copy is reaped by
-                # the periodic stale-tmp job. Flat-path cleanup is
-                # defence-in-depth.
-                self._cleanup_partials(cache_key)
-                self._cleanup_download_dir(dl_dir)
-                raise DownloadError(
-                    f"Download timed out after {self._download_timeout}s"
-                ) from exc
             except DownloadError as exc:
-                clock.report()
-                # Covers VideoUnavailableError too — partials must not linger
-                # regardless of how the failure was classified.
-                self._cleanup_partials(cache_key)
-                self._cleanup_download_dir(dl_dir)
                 if exc.kind is not FailureKind.TRANSIENT:
                     raise
                 if delay is None:
@@ -800,17 +808,96 @@ class AudioDownloader:
                 telemetry.add("retries", 1)
                 with telemetry.timed("retry_wait"):
                     await self._retry.sleep(delay)
-            except BaseException:
-                # Cancelled, or something yt-dlp's errors do not cover: still
-                # count the time this attempt spent.
-                clock.report()
-                raise
-            else:
-                clock.report()
-                return info, dl_dir
 
         # Unreachable: the final attempt either returns or re-raises above.
         raise DownloadError("Download failed after all attempts")
+
+    async def _attempt_on_route(
+        self,
+        route: _Route,
+        url: str,
+        cache_key: str | None,
+        progress_callback: ProgressCallback | None,
+        loop: asyncio.AbstractEventLoop,
+    ) -> tuple[dict[str, Any], Path]:
+        """One download attempt, falling back to the player JS route once.
+
+        The first try skips YouTube's player JS (see :func:`_ydl_options`).
+        When that fails for a reason the player JS could change (anything but
+        a video that is gone or geo-blocked, a timeout, or a file too large),
+        the same attempt runs again with it, and *route* remembers that for
+        the attempts after this one.
+        """
+        try:
+            return await self._attempt(
+                url, cache_key, progress_callback, loop, route.skip_player_js
+            )
+        except DownloadError as exc:
+            if not (route.skip_player_js and _player_js_might_help(exc)):
+                raise
+            route.skip_player_js = False
+            telemetry.note("player_js", "fallback")
+            logger.warning(
+                "Download without the player JS failed, retrying with it: %s", exc
+            )
+            return await self._attempt(url, cache_key, progress_callback, loop, False)
+
+    async def _attempt(
+        self,
+        url: str,
+        cache_key: str | None,
+        progress_callback: ProgressCallback | None,
+        loop: asyncio.AbstractEventLoop,
+        skip_player_js: bool,
+    ) -> tuple[dict[str, Any], Path]:
+        """Run yt-dlp once in a fresh isolation dir. Cleans up when it fails."""
+        # Isolate this attempt in its own subdir, keyed by a uuid token, so
+        # the flat ``{id}.{ext}`` output path is never shared with another
+        # (possibly lingering) download of the same video id.
+        dl_dir = self._download_dir / f".dl-{uuid.uuid4().hex}"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+
+        clock = _PhaseClock()
+        ydl_opts = _ydl_options(
+            _Purpose.DOWNLOAD,
+            proxy_url=self._proxy_url,
+            cookies_file=self._cookies_file,
+            socket_timeout=self._download_timeout,
+            skip_player_js=skip_player_js,
+            output_dir=dl_dir,
+            progress_hook=self._make_sync_progress_hook(progress_callback, loop, clock),
+        )
+
+        try:
+            info = await asyncio.wait_for(
+                _run_blocking(self._run_ydl, ydl_opts, url),
+                timeout=self._download_timeout,
+            )
+        except TimeoutError as exc:
+            clock.report()
+            # Remove this download's dir; a lingering worker thread that
+            # later recreates files in its own orphaned copy is reaped by
+            # the periodic stale-tmp job. Flat-path cleanup is
+            # defence-in-depth.
+            self._cleanup_partials(cache_key)
+            self._cleanup_download_dir(dl_dir)
+            raise DownloadError(
+                f"Download timed out after {self._download_timeout}s"
+            ) from exc
+        except DownloadError:
+            clock.report()
+            # Covers VideoUnavailableError too — partials must not linger
+            # regardless of how the failure was classified.
+            self._cleanup_partials(cache_key)
+            self._cleanup_download_dir(dl_dir)
+            raise
+        except BaseException:
+            # Cancelled, or something yt-dlp's errors do not cover: still
+            # count the time this attempt spent.
+            clock.report()
+            raise
+        clock.report()
+        return info, dl_dir
 
     async def _fetch_playlist_metadata(
         self,

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from src import telemetry
 from src.downloader.client import (
     AudioDownloader,
     DownloadError,
@@ -1692,6 +1693,7 @@ class TestTransientRetry:
             download_dir=tmp_path,
             max_file_size_bytes=10**9,
             retry_policy=no_real_retry_delays,
+            skip_player_js=False,  # retries, not the JS fallback
         )
         errors = [
             yt_dlp.utils.DownloadError(
@@ -1722,6 +1724,7 @@ class TestTransientRetry:
             download_dir=tmp_path,
             max_file_size_bytes=10**9,
             retry_policy=no_real_retry_delays,
+            skip_player_js=False,  # retries, not the JS fallback
         )
         errors = [
             yt_dlp.utils.DownloadError("ERROR: HTTP Error 403: Forbidden")
@@ -1755,6 +1758,7 @@ class TestTransientRetry:
             download_dir=tmp_path,
             max_file_size_bytes=10**9,
             retry_policy=no_real_retry_delays,
+            skip_player_js=False,  # retries, not the JS fallback
         )
         errors = [yt_dlp.utils.DownloadError("ERROR: HTTP Error 403: Forbidden")]
         captured: list[Path] = []
@@ -1776,7 +1780,9 @@ class TestTransientRetry:
         import yt_dlp
 
         captured_dirs: list[Path] = []
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        downloader = AudioDownloader(
+            download_dir=tmp_path, max_file_size_bytes=10**9, skip_player_js=False
+        )
         errors = [yt_dlp.utils.UnsupportedError("https://example.com/nope")]
 
         with (
@@ -1795,7 +1801,9 @@ class TestTransientRetry:
         import yt_dlp
 
         captured_dirs: list[Path] = []
-        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        downloader = AudioDownloader(
+            download_dir=tmp_path, max_file_size_bytes=10**9, skip_player_js=False
+        )
         errors = [yt_dlp.utils.DownloadError("ERROR: Private video. Sign in ...")]
 
         with (
@@ -2209,6 +2217,7 @@ class TestRetryBackoffValues:
             tmp_path,
             max_file_size_bytes=10**9,
             retry_policy=RetryPolicy(delays=(7.0, 11.0, 13.0), sleep=record),
+            skip_player_js=False,  # retries, not the JS fallback
         )
         errors = [
             yt_dlp.utils.DownloadError("ERROR: HTTP Error 403: Forbidden")
@@ -2255,7 +2264,10 @@ class TestPlaylistRetryBudget:
     ) -> None:
         policy = no_real_retry_delays
         downloader = AudioDownloader(
-            download_dir=tmp_path, max_file_size_bytes=10**9, retry_policy=policy
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=policy,
+            skip_player_js=False,  # retries, not the JS fallback
         )
         attempts: list[str] = []
         entries = [(f"vid{i:07d}", f"Track {i}") for i in range(6)]
@@ -2308,7 +2320,10 @@ class TestPlaylistRetryBudget:
             return mock_ydl
 
         downloader = AudioDownloader(
-            download_dir=tmp_path, max_file_size_bytes=10**9, retry_policy=policy
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=policy,
+            skip_player_js=False,  # retries, not the JS fallback
         )
         entries = [
             ("privaaaaaaa", "Gone 1"),
@@ -2522,7 +2537,10 @@ class TestProxyCredentialsAreRedacted:
 
     def _downloader(self, tmp_path: Path, proxy: str | None = None) -> AudioDownloader:
         return AudioDownloader(
-            tmp_path, max_file_size_bytes=10**9, proxy_url=proxy or self.PROXY
+            tmp_path,
+            max_file_size_bytes=10**9,
+            proxy_url=proxy or self.PROXY,
+            skip_player_js=False,  # retries, not the JS fallback
         )
 
     def _ydl_raising(self, outer: type[Exception], message: str):
@@ -2662,6 +2680,7 @@ class TestProxyCredentialsAreRedacted:
             max_file_size_bytes=10**9,
             proxy_url=proxy,
             retry_policy=no_real_retry_delays,
+            skip_player_js=False,  # retries, not the JS fallback
         )
         with (
             patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory),
@@ -2832,3 +2851,131 @@ class TestCacheKey:
             )
 
         assert call_order == ["enter", "exit", "enter", "exit"]
+
+
+class TestPlayerJsFallback:
+    """YouTube is tried without its player JS first, and with it when that fails."""
+
+    @staticmethod
+    def _ydl_cls(errors: list[Exception | None], seen: list[dict]):
+        """YoutubeDL factory: call N raises errors[N], or writes the audio."""
+        pending = iter(errors)
+
+        def factory(opts):
+            seen.append(opts)
+            mock_ydl = _make_ydl_mock(FAKE_SINGLE_INFO)
+            error = next(pending, None)
+
+            def extract(url, download=True):  # noqa: FBT002
+                if error is not None:
+                    raise error
+                out_dir = Path(opts["outtmpl"]).parent
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / f"{VIDEO_ID}.m4a").write_bytes(b"x" * 1024)
+                return FAKE_SINGLE_INFO
+
+            mock_ydl.extract_info.side_effect = extract
+            return mock_ydl
+
+        return factory
+
+    @staticmethod
+    def _skips_js(opts: dict) -> bool:
+        return opts.get("extractor_args") == {"youtube": {"player_skip": ["js"]}}
+
+    async def _download(self, tmp_path, policy, errors) -> tuple[list[dict], object]:
+        seen: list[dict] = []
+        downloader = AudioDownloader(
+            download_dir=tmp_path, max_file_size_bytes=10**9, retry_policy=policy
+        )
+        with (
+            patch(
+                "src.downloader.client.yt_dlp.YoutubeDL",
+                side_effect=self._ydl_cls(errors, seen),
+            ),
+            telemetry.request("test") as event,
+        ):
+            try:
+                await downloader.download(_make_parsed_single())
+            except DownloadError as exc:
+                event.note("raised", exc.kind.value)
+        return seen, event
+
+    async def test_the_first_try_skips_the_player_js(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
+        seen, event = await self._download(tmp_path, no_real_retry_delays, [None])
+
+        assert len(seen) == 1
+        assert self._skips_js(seen[0])
+        assert "player_js" not in event.fields
+
+    async def test_no_formats_without_it_falls_back_at_once(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
+        import yt_dlp
+
+        no_formats = yt_dlp.utils.DownloadError(
+            "ERROR: [youtube] x: Requested format is not available"
+        )
+        seen, event = await self._download(
+            tmp_path, no_real_retry_delays, [no_formats, None]
+        )
+
+        assert [self._skips_js(o) for o in seen] == [True, False]
+        assert event.fields["player_js"] == "fallback"
+        assert "retries" not in event.fields  # not a retry: no wait spent
+
+    async def test_after_falling_back_the_retries_keep_the_player_js(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
+        import yt_dlp
+
+        def forbidden():
+            return yt_dlp.utils.DownloadError(
+                "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+            )
+
+        seen, event = await self._download(
+            tmp_path, no_real_retry_delays, [forbidden(), forbidden(), None]
+        )
+
+        assert [self._skips_js(o) for o in seen] == [True, False, False]
+        assert event.fields["retries"] == 1
+
+    async def test_a_video_that_is_gone_is_not_tried_again(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
+        import yt_dlp
+
+        gone = yt_dlp.utils.DownloadError("ERROR: Private video. Sign in ...")
+        seen, event = await self._download(tmp_path, no_real_retry_delays, [gone])
+
+        assert len(seen) == 1
+        assert event.fields["raised"] == "unavailable"
+
+    async def test_metadata_falls_back_too(self, tmp_path: Path) -> None:
+        import yt_dlp
+
+        seen: list[dict] = []
+        calls = iter(
+            [
+                yt_dlp.utils.DownloadError("ERROR: Requested format is not available"),
+                None,
+            ]
+        )
+
+        def factory(opts):
+            seen.append(opts)
+            mock_ydl = _make_ydl_mock(FAKE_SINGLE_INFO)
+            error = next(calls)
+            if error is not None:
+                mock_ydl.extract_info.side_effect = error
+            return mock_ydl
+
+        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory):
+            meta = await downloader.fetch_metadata(_make_parsed_single())
+
+        assert meta.video_id == VIDEO_ID
+        assert [self._skips_js(o) for o in seen] == [True, False]
