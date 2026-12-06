@@ -113,6 +113,14 @@ containers therefore mount the cache at the same path.
 **Merging to `master` does not deploy.** Deployment is a `v*` tag. The yt-dlp
 updater tags on its own only when `master` holds nothing else unreleased.
 
+## Measuring
+
+Every request logs one `request {json}` line with where its time and
+resources went (`src/telemetry.py`). Handlers open the event; the downloader
+and delivery add their phases to it through a context variable, so no
+interface carries it. [docs/LOOP.md](docs/LOOP.md) covers the benchmark that
+runs a checkout on the production host and how a change is judged.
+
 ## Tests
 
 `pytest`, about a thousand of them, with the coverage gate at 80%. Two conventions worth
