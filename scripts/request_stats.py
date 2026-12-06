@@ -47,6 +47,24 @@ def render(events: list[dict[str, Any]]) -> str:
     )
     caches = Counter(e.get("cache", "?") for e in events)
     out.append("cache: " + ", ".join(f"{k} {v}" for k, v in caches.items()))
+    routes = Counter(e["player_js"] for e in events if "player_js" in e)
+    if routes:
+        fallbacks = sum(1 for e in events if e.get("player_js_fallback"))
+        out.append(
+            "YouTube player JS: "
+            + ", ".join(f"{k} {v}" for k, v in routes.items())
+            + f"; fell back {fallbacks}"
+        )
+    formats = Counter(
+        f"{e['format']}@{round(e['abr'])}k"
+        for e in events
+        if e.get("format") and isinstance(e.get("abr"), int | float)
+    )
+    if formats:
+        out.append("formats: " + ", ".join(f"{k} {v}" for k, v in formats.items()))
+    reasons = Counter(e["retry_reason"][:80] for e in events if e.get("retry_reason"))
+    for reason, count in reasons.most_common(5):
+        out.append(f"retried {count}x: {reason}")
     for cache in ("miss", "hit"):
         group = [e for e in events if e.get("cache") == cache and e["outcome"] == "ok"]
         if not group:
