@@ -31,6 +31,7 @@ import logging
 import os
 import re
 import shutil
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ from urllib.parse import urlparse as _urlparse
 
 import yt_dlp
 
+from src import telemetry
 from src.downloader.failures import DownloadError as DownloadError
 from src.downloader.failures import FailureKind as FailureKind
 from src.downloader.failures import FileTooLargeError as FileTooLargeError
@@ -448,6 +450,50 @@ def _parse_chapters(info: dict[str, Any]) -> tuple[Chapter, ...] | None:
 # ---------------------------------------------------------------------------
 
 
+class _PhaseClock:
+    """Where one yt-dlp download attempt spent its time.
+
+    yt-dlp reports progress only for the media transfer itself. Everything
+    before the first progress event is extraction (the watch page, the player
+    script, the JS challenge); everything after the "finished" event is
+    post-processing (ffmpeg, the cover art). Reported to the current request's
+    telemetry as ``extract``, ``fetch`` and ``postprocess``.
+
+    The hook writes from yt-dlp's worker thread; :meth:`report` reads after
+    that thread has finished, or on a timeout, when a late write is harmless.
+    """
+
+    def __init__(self) -> None:
+        self.start = time.monotonic()
+        self.first_progress: float | None = None
+        self.finished: float | None = None
+        self.fetched_bytes = 0
+
+    def saw(self, d: dict[str, Any]) -> None:
+        now = time.monotonic()
+        if self.first_progress is None:
+            self.first_progress = now
+        if d.get("status") == "finished":
+            self.finished = now
+            size = d.get("total_bytes") or d.get("downloaded_bytes")
+            if isinstance(size, int):
+                self.fetched_bytes += size
+
+    def report(self) -> None:
+        end = time.monotonic()
+        if self.first_progress is None:
+            # Never got to the transfer: all of it was extraction.
+            telemetry.record("extract", end - self.start)
+            return
+        telemetry.record("extract", self.first_progress - self.start)
+        fetch_end = self.finished if self.finished is not None else end
+        telemetry.record("fetch", fetch_end - self.first_progress)
+        if self.finished is not None:
+            telemetry.record("postprocess", end - self.finished)
+        if self.fetched_bytes:
+            telemetry.add("fetched_bytes", self.fetched_bytes)
+
+
 class AudioDownloader:
     """Async wrapper around yt-dlp for downloading YouTube and SoundCloud audio."""
 
@@ -693,13 +739,16 @@ class AudioDownloader:
             dl_dir = self._download_dir / f".dl-{uuid.uuid4().hex}"
             dl_dir.mkdir(parents=True, exist_ok=True)
 
+            clock = _PhaseClock()
             ydl_opts = _ydl_options(
                 _Purpose.DOWNLOAD,
                 proxy_url=self._proxy_url,
                 cookies_file=self._cookies_file,
                 socket_timeout=self._download_timeout,
                 output_dir=dl_dir,
-                progress_hook=self._make_sync_progress_hook(progress_callback, loop),
+                progress_hook=self._make_sync_progress_hook(
+                    progress_callback, loop, clock
+                ),
             )
 
             try:
@@ -708,6 +757,7 @@ class AudioDownloader:
                     timeout=self._download_timeout,
                 )
             except TimeoutError as exc:
+                clock.report()
                 # Remove this download's dir; a lingering worker thread that
                 # later recreates files in its own orphaned copy is reaped by
                 # the periodic stale-tmp job. Flat-path cleanup is
@@ -718,6 +768,7 @@ class AudioDownloader:
                     f"Download timed out after {self._download_timeout}s"
                 ) from exc
             except DownloadError as exc:
+                clock.report()
                 # Covers VideoUnavailableError too — partials must not linger
                 # regardless of how the failure was classified.
                 self._cleanup_partials(cache_key)
@@ -736,8 +787,11 @@ class AudioDownloader:
                     exc,
                 )
                 await self._notify_retry(progress_callback, attempt, delay)
-                await self._retry.sleep(delay)
+                telemetry.add("retries", 1)
+                with telemetry.timed("retry_wait"):
+                    await self._retry.sleep(delay)
             else:
+                clock.report()
                 return info, dl_dir
 
         # Unreachable: the final attempt either returns or re-raises above.
@@ -1047,10 +1101,16 @@ class AudioDownloader:
     def _make_sync_progress_hook(
         callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
+        clock: _PhaseClock | None = None,
     ) -> Callable[[dict[str, Any]], None]:
-        """Return a sync hook that dispatches to *callback* on *loop*."""
+        """Return a sync hook that dispatches to *callback* on *loop*.
+
+        *clock*, when given, is told about every event first, callback or not.
+        """
 
         def hook(d: dict[str, Any]) -> None:
+            if clock is not None:
+                clock.saw(d)
             if callback is None:
                 return
 

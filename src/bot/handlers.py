@@ -8,12 +8,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from pathlib import Path
 
 from telegram import Bot, Message, Update
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
+from src import telemetry
 from src.bot.captions import (
     AudioMessage,
     build_audio_message,
@@ -849,16 +851,25 @@ async def _process_url(
     """
     if update.message is None:
         return
-    lock_key = parsed_url.video_id
-    if lock_key is None:  # a playlist: no single key to serialise on
-        await _process_url_inner(
-            update, context, progress, parsed_url, force_redownload
-        )
-        return
-    async with _media_locks.hold(lock_key):
-        await _process_url_inner(
-            update, context, progress, parsed_url, force_redownload
-        )
+    with telemetry.request(
+        "redownload" if force_redownload else "url",
+        platform=parsed_url.platform.value,
+        url_type=parsed_url.url_type.name.lower(),
+        video_id=parsed_url.video_id,
+    ):
+        lock_key = parsed_url.video_id
+        if lock_key is None:  # a playlist: no single key to serialise on
+            await _process_url_inner(
+                update, context, progress, parsed_url, force_redownload
+            )
+            return
+        waiting_since = time.monotonic()
+        async with _media_locks.hold(lock_key):
+            # Another request for the same track holds it while it downloads.
+            telemetry.record("lock_wait", time.monotonic() - waiting_since)
+            await _process_url_inner(
+                update, context, progress, parsed_url, force_redownload
+            )
 
 
 async def _process_url_inner(
@@ -878,7 +889,9 @@ async def _process_url_inner(
     paginate = settings.CHAPTER_PAGES_ENABLED
 
     # --- Cache check (single videos only) --------------------------------
-    if not force_redownload and video_id and await cache.exists(video_id):
+    cache_hit = bool(not force_redownload and video_id and await cache.exists(video_id))
+    telemetry.note("cache", "hit" if cache_hit else "miss")
+    if cache_hit and video_id is not None:
         await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
         # A failed read must not cost the user a stored file_id that would
         # have worked: send_track tries the file_id first and asks again.
@@ -910,12 +923,14 @@ async def _process_url_inner(
             progress=progress,
         )
         if sent is not None:
+            telemetry.note("tracks_sent", 1)
             await finish(progress)
             return
         # Cache metadata said "exists" but there is no audio and no usable
         # file_id (S3 error, race eviction, ...). Fall through to a fresh
         # download instead of leaving a stale progress message.
         logger.warning("Cache exists() but nothing to send for %s", video_id)
+        telemetry.note("cache", "stale")
         await _reset_after_failed_send(progress)
 
     # --- Download ---------------------------------------------------------
@@ -971,14 +986,16 @@ async def _process_url_inner(
             )
             await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE)
 
-        results = await downloader.download(
-            parsed_url,
-            progress_callback=on_progress,
-            max_tracks=settings.PLAYLIST_MAX_TRACKS,
-            track_start_callback=on_track_start if is_playlist else None,
-            track_ready_callback=upload if is_playlist else None,
-        )
+        with telemetry.timed("download"):
+            results = await downloader.download(
+                parsed_url,
+                progress_callback=on_progress,
+                max_tracks=settings.PLAYLIST_MAX_TRACKS,
+                track_start_callback=on_track_start if is_playlist else None,
+                track_ready_callback=upload if is_playlist else None,
+            )
     except FileTooLargeError as exc:
+        telemetry.note("outcome", "too_large")
         logger.exception("File too large for user download")
         await progress.set_step(Step.UPLOADING, StepStatus.ERROR, "File too large")
         await _edit_error(
@@ -987,6 +1004,7 @@ async def _process_url_inner(
         )
         return
     except DownloadError as exc:
+        telemetry.note("outcome", f"download_error:{exc.kind.value}")
         logger.exception("Download error")
         await progress.set_step(Step.DOWNLOADING, StepStatus.ERROR)
         await _edit_error(
@@ -1007,7 +1025,11 @@ async def _process_url_inner(
         if result.video_id not in seen:
             await upload(result)
 
+    telemetry.note("tracks_sent", len(sent_ids))
+    telemetry.note("downloaded_bytes", sum(r.file_size_bytes for r in results))
+    telemetry.note("audio_s", sum(r.duration_seconds or 0 for r in results) or None)
     if failed_ids:
+        telemetry.note("outcome", f"send_failed:{len(failed_ids)}")
         attempted = len(sent_ids) + len(failed_ids)
         await progress.set_step(
             Step.UPLOADING,

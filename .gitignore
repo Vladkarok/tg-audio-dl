@@ -46,3 +46,8 @@ coverage.xml
 # OS
 .DS_Store
 Thumbs.db
+
+# Benchmark: results and the personal corpus stay local
+bench/results/
+bench/corpus.local.txt
+.bench-src/

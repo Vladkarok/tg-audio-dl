@@ -28,6 +28,7 @@ from typing import Any
 
 from telegram import Bot, InputFile, Message
 
+from src import telemetry
 from src.bot.captions import AudioMessage
 from src.bot.media import read_tags
 from src.bot.progress import ProgressManager, Step, StepStatus
@@ -89,12 +90,19 @@ async def send_track(
     """
     sent: Message | None = None
     if use_file_id:
-        sent = await _send_by_file_id(bot, cache, chat_id, track, message, progress)
+        with telemetry.timed("send_file_id"):
+            sent = await _send_by_file_id(bot, cache, chat_id, track, message, progress)
+        if sent is not None:
+            telemetry.note("send", "file_id")
     if sent is None:
         path = await _upload_path(cache, track)
         if path is None:
             return None
-        sent = await _upload(bot, chat_id, track, path, message, progress)
+        with contextlib.suppress(OSError):
+            telemetry.add("uploaded_bytes", path.stat().st_size)
+        with telemetry.timed("upload"):
+            sent = await _upload(bot, chat_id, track, path, message, progress)
+        telemetry.note("send", "upload")
         if sent.audio:
             try:
                 await cache.store_file_id(track.video_id, sent.audio.file_id)
