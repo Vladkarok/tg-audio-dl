@@ -28,6 +28,7 @@ from typing import Any
 
 from telegram import Bot, InputFile, Message
 
+from src import telemetry
 from src.bot.captions import AudioMessage
 from src.bot.media import read_tags
 from src.bot.progress import ProgressManager, Step, StepStatus
@@ -90,11 +91,17 @@ async def send_track(
     sent: Message | None = None
     if use_file_id:
         sent = await _send_by_file_id(bot, cache, chat_id, track, message, progress)
+        if sent is not None:
+            telemetry.add("sent_by_file_id", 1)
     if sent is None:
         path = await _upload_path(cache, track)
         if path is None:
             return None
-        sent = await _upload(bot, chat_id, track, path, message, progress)
+        with telemetry.timed("upload"):
+            sent = await _upload(bot, chat_id, track, path, message, progress)
+        telemetry.add("sent_by_upload", 1)
+        with contextlib.suppress(OSError):
+            telemetry.add("uploaded_bytes", path.stat().st_size)
         if sent.audio:
             try:
                 await cache.store_file_id(track.video_id, sent.audio.file_id)
@@ -167,13 +174,15 @@ async def _send_by_file_id(
         if progress is not None:
             await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
             await progress.start_upload_animation()
-        return await bot.send_audio(
-            chat_id=chat_id,
-            audio=file_id,
-            caption=message.caption,
-            reply_markup=message.reply_markup,
-            **_SEND_TIMEOUTS,
-        )
+        # Timed only when there is an id to send: a miss is not a resend.
+        with telemetry.timed("send_file_id"):
+            return await bot.send_audio(
+                chat_id=chat_id,
+                audio=file_id,
+                caption=message.caption,
+                reply_markup=message.reply_markup,
+                **_SEND_TIMEOUTS,
+            )
     except Exception:
         logger.warning(
             "file_id resend failed for %s, falling back to upload", track.video_id
