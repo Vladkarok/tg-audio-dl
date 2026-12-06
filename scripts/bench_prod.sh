@@ -45,9 +45,22 @@ if ((${#urls[@]} == 0)); then
 fi
 
 sha=$(git rev-parse --short HEAD)
-git diff --quiet HEAD -- src scripts || sha="${sha}-dirty"
+git diff --quiet HEAD -- src scripts uv.lock pyproject.toml Dockerfile || sha="${sha}-dirty"
 label="${label:-$(git rev-parse --abbrev-ref HEAD)}"
 ssh_() { ssh -o BatchMode=yes "$host" "$@" </dev/null; }
+
+remote_src="$app_dir/.bench-src/$sha-$$"
+mkdir -p bench/results
+out="bench/results/$(date -u +%Y%m%dT%H%M%SZ)-${label//\//_}-${sha}.json"
+image=""
+cleanup() {
+  rm -f "$out.part"
+  ssh_ "rm -rf ${remote_src@Q}; rmdir ${app_dir@Q}/.bench-src 2>/dev/null" || true
+  if ((build)) && [[ -n $image ]]; then
+    ssh_ "docker rmi -f ${image@Q} >/dev/null 2>&1" || true
+  fi
+}
+trap cleanup EXIT
 
 prod_image=$(ssh_ "docker inspect -f '{{.Config.Image}}' youtube-download-bot-bot-1")
 prod_tag="${prod_image##*:}"
@@ -62,26 +75,15 @@ elif ! git rev-parse -q --verify "refs/tags/$prod_tag" >/dev/null; then
   echo "The running image's tag ($prod_tag) is not a git tag here, so its" \
     "dependencies cannot be compared; rerun with --build." >&2
   exit 1
-elif ! git diff --quiet "$prod_tag" HEAD -- uv.lock pyproject.toml Dockerfile; then
+elif ! git diff --quiet "$prod_tag" -- uv.lock pyproject.toml Dockerfile; then
   echo "Dependencies differ from the running image ($prod_tag); rerun with --build." >&2
   exit 1
 fi
 
 # The checkout's code, shipped next to the app. Mounted read-only; the image's
 # own src/ and scripts/ are hidden under it.
-remote_src="$app_dir/.bench-src/$sha-$$"
-mkdir -p bench/results
-out="bench/results/$(date -u +%Y%m%dT%H%M%SZ)-${label//\//_}-${sha}.json"
-
 tar -c src scripts | ssh -o BatchMode=yes "$host" \
   "mkdir -p ${remote_src@Q} && tar -x -C ${remote_src@Q} && chmod -R a+rX ${remote_src@Q}"
-cleanup() {
-  rm -f "$out.part"
-  ssh_ "rm -rf ${remote_src@Q}; rmdir ${app_dir@Q}/.bench-src 2>/dev/null" || true
-  if ((build)); then ssh_ "docker rmi -f ${image@Q} >/dev/null" || true; fi
-}
-trap cleanup EXIT
-
 echo "Benchmarking ${#urls[@]} URL(s) x $runs run(s) on $host ($image)…" >&2
 # Every value crosses to the remote shell as a quoted argument, never as text
 # spliced into the script.
@@ -92,7 +94,9 @@ app_dir=$1 remote_src=$2 image=$3 sha=$4 chat=$5 runs=$6 label=$7
 shift 7
 cd "$app_dir"
 if [[ -z $chat ]]; then
-  chat=$(sed -n 's/^TIMESTAMP_EDITOR_IDS=//p' .env | grep -oE '[0-9]+' | head -1 || true)
+  # The value only, without an inline comment that might hold an old ID.
+  chat=$(sed -n 's/^TIMESTAMP_EDITOR_IDS=//p' .env | sed 's/[[:space:]]#.*//; s/^#.*//' \
+    | grep -oE '[0-9]+' | head -1 || true)
 fi
 [[ -n $chat ]] || { echo "No --chat and no TIMESTAMP_EDITOR_IDS in .env" >&2; exit 1; }
 # stdin is this script: keep docker from reading the rest of it.

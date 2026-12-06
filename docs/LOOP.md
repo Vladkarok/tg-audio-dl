@@ -32,7 +32,7 @@ scripts/bench_prod.sh --build --label my-change
 python scripts/bench_compare.py bench/results/BASE.json bench/results/NEW.json
 
 # Code quality, with the change from a saved earlier run.
-python scripts/quality.py > /tmp/quality-base.json            # on master
+python scripts/quality.py > /tmp/quality-base.json   # on master, once this tooling is merged
 python scripts/quality.py --md --against /tmp/quality-base.json
 
 # What real use looked like over the last week.

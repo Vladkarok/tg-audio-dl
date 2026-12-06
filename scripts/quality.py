@@ -22,10 +22,23 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _run(*cmd: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 - fixed commands, no shell
-        cmd, cwd=ROOT, capture_output=True, text=True, stdin=subprocess.DEVNULL
+def _run(*cmd: str, ok: tuple[int, ...] = (0, 1)) -> subprocess.CompletedProcess[str]:
+    """Run *cmd*; an exit code outside *ok* means the tool itself failed.
+
+    The linters exit 1 for findings, which is a result; anything else (a bad
+    config, a crash) would read as zero findings, so it stops the script.
+    """
+    result = subprocess.run(  # noqa: S603 - fixed commands, no shell
+        cmd,
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=900,
     )
+    if result.returncode not in ok:
+        sys.exit(f"{' '.join(cmd[:4])} failed ({result.returncode}):\n{result.stderr}")
+    return result
 
 
 def measure() -> dict[str, Any]:
@@ -48,6 +61,8 @@ def measure() -> dict[str, Any]:
     )  # fmt: skip
     mypy = _run("uv", "run", "mypy", "src")
     mypy_errors = re.search(r"Found (\d+) error", mypy.stdout)
+    if mypy.returncode == 1 and mypy_errors is None:
+        sys.exit(f"mypy failed without a summary:\n{mypy.stdout}{mypy.stderr}")
     loc = sum(
         1
         for path in (ROOT / "src").rglob("*.py")
@@ -56,7 +71,7 @@ def measure() -> dict[str, Any]:
     )
     return {
         "kind": "quality",
-        "git_sha": _run("git", "rev-parse", "--short", "HEAD").stdout.strip(),
+        "git_sha": _run("git", "rev-parse", "--short", "HEAD", ok=(0,)).stdout.strip(),
         "tests_passed": counts.get("passed", 0),
         "tests_failed": counts.get("failed", 0) + counts.get("error", 0),
         "suite_s": round(suite_s, 1),

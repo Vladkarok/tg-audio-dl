@@ -140,6 +140,26 @@ class TestPhaseClock:
         assert "fetch" in got
         assert "postprocess" not in got
 
+    def test_a_downloader_that_reports_only_finished_is_not_called_extraction(
+        self,
+    ) -> None:
+        clock = _PhaseClock()
+        clock.saw({"status": "finished", "total_bytes": 10})
+        got = self._report(clock)
+
+        assert "extract_fetch" in got
+        assert "extract" not in got
+        assert "fetch" not in got
+
+    def test_a_finished_written_after_the_report_read_is_ignored(self) -> None:
+        clock = _PhaseClock()
+        clock.saw({"status": "downloading"})
+        clock.finished = clock.start + 10**6  # the worker wrote it "later"
+        got = self._report(clock)
+
+        assert got["fetch"] >= 0
+        assert "postprocess" not in got
+
 
 class TestDeliveryRecordsTheSendPath:
     @pytest.fixture(autouse=True)
@@ -170,6 +190,22 @@ class TestDeliveryRecordsTheSendPath:
         assert event.fields["sent_by_file_id"] == 1
         assert "send_file_id" in event.phases
         assert "upload" not in event.phases
+
+    async def test_no_stored_id_is_not_timed_as_a_resend(self, tmp_path: Path) -> None:
+        path = tmp_path / "abc123defgh.m4a"
+        path.write_bytes(b"x")
+        with telemetry.request("url") as event:
+            await send_track(
+                self._bot(),
+                InMemoryCache(),
+                chat_id=1,
+                track=Track("abc123defgh", title="t", path=path),
+                message=AudioMessage(caption="t"),
+                progress=None,
+            )
+
+        assert "send_file_id" not in event.phases
+        assert event.fields["sent_by_upload"] == 1
 
     async def test_an_upload_with_its_size(self, tmp_path: Path) -> None:
         path = tmp_path / "abc123defgh.m4a"

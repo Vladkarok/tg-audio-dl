@@ -471,7 +471,7 @@ class _PhaseClock:
 
     def saw(self, d: dict[str, Any]) -> None:
         now = time.monotonic()
-        if self.first_progress is None:
+        if d.get("status") == "downloading" and self.first_progress is None:
             self.first_progress = now
         if d.get("status") == "finished":
             self.finished = now
@@ -481,15 +481,25 @@ class _PhaseClock:
 
     def report(self) -> None:
         end = time.monotonic()
+        # On a timeout the worker thread may still write after this read;
+        # never let a late "finished" turn into negative time.
+        finished = self.finished
+        if finished is not None and finished > end:
+            finished = None
         if self.first_progress is None:
-            # Never got to the transfer: all of it was extraction.
-            telemetry.record("extract", end - self.start)
-            return
-        telemetry.record("extract", self.first_progress - self.start)
-        fetch_end = self.finished if self.finished is not None else end
-        telemetry.record("fetch", fetch_end - self.first_progress)
-        if self.finished is not None:
-            telemetry.record("postprocess", end - self.finished)
+            if finished is None:
+                # Never got to the transfer: all of it was extraction.
+                telemetry.record("extract", end - self.start)
+                return
+            # Some downloaders (ffmpeg's) report only "finished": extraction
+            # and transfer cannot be told apart.
+            telemetry.record("extract_fetch", finished - self.start)
+        else:
+            telemetry.record("extract", self.first_progress - self.start)
+            fetch_end = finished if finished is not None else end
+            telemetry.record("fetch", max(0.0, fetch_end - self.first_progress))
+        if finished is not None:
+            telemetry.record("postprocess", end - finished)
         if self.fetched_bytes:
             telemetry.add("fetched_bytes", self.fetched_bytes)
 

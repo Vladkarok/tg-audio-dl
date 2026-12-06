@@ -33,6 +33,7 @@ import sys
 import time
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from telegram import Bot
@@ -43,10 +44,10 @@ from src.bot.captions import build_audio_message
 from src.bot.chapters import TrackChapters
 from src.bot.delivery import Track, send_track
 from src.bot.handlers import _cache_and_upload_one
-from src.cache.disk import DiskCache
+from src.cache.disk import DiskCache, cleanup_stale_tmp
 from src.config import Settings
 from src.downloader.client import AudioDownloader, DownloadError
-from src.downloader.url_parser import extract_media_urls
+from src.downloader.url_parser import ParsedURL, extract_media_urls
 
 logger = logging.getLogger("bench")
 
@@ -112,20 +113,41 @@ async def _delete_sent(bot: _RecordingBot, chat_id: int) -> None:
             logger.warning("Could not delete message %d: %s", message_id, exc)
 
 
+def _parse_corpus(urls: list[str]) -> list[ParsedURL]:
+    """Single tracks only: a playlist would download many tracks per run.
+
+    Errors name the entry's position, never its text: a private link carries
+    its access token.
+    """
+    parsed: list[ParsedURL] = []
+    for number, url in enumerate(urls, start=1):
+        found = extract_media_urls(url)
+        if len(found) != 1 or found[0].video_id is None:
+            sys.exit(f"Corpus entry {number} is not one supported single track")
+        parsed.append(found[0])
+    return parsed
+
+
+def _bench_root(settings: Settings) -> Path:
+    return settings.CACHE_DIR / ".bench"
+
+
 async def _one_case(
     bot: _RecordingBot,
     settings: Settings,
     chat_id: int,
-    url: str,
+    parsed_url: ParsedURL,
     run: int,
 ) -> list[dict[str, Any]]:
-    parsed = extract_media_urls(url)
-    if not parsed:
-        return [{"url": url, "run": run, "kind": "fresh", "outcome": "unsupported_url"}]
-    parsed_url = parsed[0]
-
-    work = settings.CACHE_DIR / ".bench" / uuid.uuid4().hex
+    work = _bench_root(settings) / uuid.uuid4().hex
     work.mkdir(parents=True)
+    if settings.COOKIES_FILE is not None:
+        # yt-dlp rewrites its cookie jar on exit; never let it rewrite the
+        # one the live bot is reading.
+        copy = work / "cookies.txt"
+        shutil.copyfile(settings.COOKIES_FILE, copy)
+        copy.chmod(0o600)
+        settings = settings.model_copy(update={"COOKIES_FILE": str(copy)})
     cache = DiskCache(work, max_size_bytes=settings.max_file_size_bytes * 4)
     downloader = AudioDownloader(
         download_dir=work / "tmp",
@@ -136,7 +158,12 @@ async def _one_case(
     )
     (work / "tmp").mkdir()
     rows: list[dict[str, Any]] = []
-    base = {"url": url, "run": run, "video_id": parsed_url.video_id}
+    # The canonical URL, not the corpus text, which may carry a token.
+    base = {
+        "url": parsed_url.canonical_url,
+        "run": run,
+        "video_id": parsed_url.video_id,
+    }
     try:
         # --- fresh: download, store, upload ----------------------------
         fresh = telemetry.RequestEvent(command="bench")
@@ -169,7 +196,9 @@ async def _one_case(
         rows.append({**base, "kind": "fresh", **fresh.finish()})
 
         # The upload stored a file_id: time the path a cached track takes.
-        if result is not None and await cache.get_file_id(result.video_id):
+        if result is not None and not await cache.get_file_id(result.video_id):
+            rows.append({**base, "kind": "resend", "outcome": "no_file_id"})
+        elif result is not None:
             await asyncio.sleep(_PAUSE_SECONDS)
             resend = telemetry.RequestEvent(command="bench")
             token = telemetry._current.set(resend)
@@ -211,16 +240,30 @@ async def _one_case(
 
 
 async def _main(args: argparse.Namespace) -> dict[str, Any]:
-    settings = Settings()  # type: ignore[call-arg]  # from the environment
+    # Startup errors are reported by type only: pydantic quotes a bad
+    # PROXY_URL with its credentials, and a rejected token appears in
+    # python-telegram-bot's errors.
+    try:
+        settings = Settings()  # type: ignore[call-arg]  # from the environment
+    except Exception as exc:
+        sys.exit(f"Could not load settings: {type(exc).__name__}")
+    corpus = _parse_corpus(args.urls)
+    # Runs killed before their own cleanup (OOM, a stopped container) leave
+    # their directory behind; nothing else sweeps .bench.
+    await cleanup_stale_tmp(_bench_root(settings), max_age_seconds=6 * 3600)
     bot = _bot(settings)
     started = datetime.now(UTC).isoformat(timespec="seconds")
     rows: list[dict[str, Any]] = []
+    try:
+        await bot.initialize()
+    except Exception as exc:
+        sys.exit(f"Could not reach the Bot API: {type(exc).__name__}")
     async with bot:
         for run in range(1, args.runs + 1):
-            for url in args.urls:
-                logger.info("run %d/%d: %s", run, args.runs, url)
+            for parsed_url in corpus:
+                logger.info("run %d/%d: %s", run, args.runs, parsed_url.video_id)
                 t0 = time.monotonic()
-                rows.extend(await _one_case(bot, settings, args.chat, url, run))
+                rows.extend(await _one_case(bot, settings, args.chat, parsed_url, run))
                 logger.info("  done in %.1fs", time.monotonic() - t0)
                 await asyncio.sleep(_PAUSE_SECONDS)
     return {
