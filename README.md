@@ -81,3 +81,7 @@ the code uses.
 ## Tech stack
 
 Python 3.15 · python-telegram-bot · yt-dlp · pydantic-settings · boto3 · mutagen · Docker
+
+## License
+
+[MIT](LICENSE)
