@@ -387,10 +387,12 @@ class TestSendDownloadedTrack:
 
         bot.send_audio = AsyncMock(side_effect=send_audio)
 
+        result = self._result(tmp_path)
         assert await send_downloaded_track(
-            bot, cache, chat_id=1, result=self._result(tmp_path), paginate=True
+            bot, cache, chat_id=1, result=result, paginate=True
         )
 
+        assert not result.file_path.exists(), "uncached temp file must be cleaned up"
         assert uploaded == [b"new audio"]
         # The new list is not stored, so it goes out without page buttons.
         assert bot.send_audio.await_args.kwargs["reply_markup"] is None
@@ -400,6 +402,21 @@ class TestSendDownloadedTrack:
         assert old is not None and old.read_bytes() == b"fake audio"
         assert await cache.get_file_id(VID) == "OLD_FILE_ID"
         assert await cache.get_chapters(VID) == self.OLD
+
+    async def test_an_uncached_upload_cleans_up_even_when_send_fails(
+        self, tmp_path: Path
+    ) -> None:
+        cache = self._refuses_to_store(await self._cached_before(tmp_path))
+        bot = _bot()
+        bot.send_audio = AsyncMock(side_effect=RuntimeError("upload failed"))
+        result = self._result(tmp_path)
+
+        with pytest.raises(RuntimeError, match="upload failed"):
+            await send_downloaded_track(
+                bot, cache, chat_id=1, result=result, paginate=True
+            )
+
+        assert not result.file_path.exists()
 
     async def test_an_uncached_upload_still_shows_the_manual_set(
         self, tmp_path: Path

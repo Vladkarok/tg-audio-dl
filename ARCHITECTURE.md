@@ -21,8 +21,9 @@ Telegram update
       │                                   └─▶ downloader/failures.py
       │                                       what the failure means
       │
-      └─ send it ────────────────▶ bot/delivery.py ──▶ cache/ (file_id)
+      └─ send it ────────────────▶ bot/delivery.py ──▶ cache/ (audio, file_id)
                                         │
+                                        ├─▶ bot/chapters.py
                                         └─▶ bot/captions.py
                                             what the message says
 ```
@@ -101,7 +102,7 @@ drops them, because the new audio may be a different edit.
 
 **Chapter page buttons are only sent when the chapters are stored.** The buttons
 rebuild their pages from the cache, so a button whose callback would find
-nothing is never sent. The chapters and that answer come from one read, as a
+nothing is never sent. The chapters and that answer come from one call, as a
 `ChapterView`, so a caller cannot pair one set with the other's answer.
 
 **A track the cache refuses is still sent, and stores nothing.** It may be too

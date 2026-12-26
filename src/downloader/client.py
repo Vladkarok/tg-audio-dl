@@ -27,6 +27,7 @@ Download isolation:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -38,7 +39,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 from urllib.parse import urlparse as _urlparse
 
 import yt_dlp
@@ -174,29 +175,107 @@ def _js_runtimes() -> dict[str, dict[str, str]]:
     return {"deno": {}}
 
 
+_SOUNDCLOUD_URL_RE = re.compile(
+    r"https?://(?:[a-z0-9-]+\.)*soundcloud\.com(?::\d+)?/[^\s\"'<>)\]]+"
+    r"|https?://snd\.sc(?::\d+)?/[^\s\"'<>)\]]+",
+    re.IGNORECASE,
+)
+
+
+def _private_soundcloud_parts(url: str) -> tuple[str, tuple[str, ...]] | None:
+    """Split a private SoundCloud URL into its public prefix and secret parts.
+
+    Private SoundCloud tracks and playlists carry an access token in an extra
+    path segment (``/artist/track/s-...`` or ``/artist/sets/name/s-...``) and
+    may also carry query or fragment parameters. Short links
+    (``on.soundcloud.com/...``, ``snd.sc/...``) can point to private tracks, so
+    their short code is redacted too. Public track and set URLs return None.
+    """
+    try:
+        parsed = _urlparse(url)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not (
+        host == "soundcloud.com" or host.endswith(".soundcloud.com") or host == "snd.sc"
+    ):
+        return None
+    # Decode before splitting so percent-encoded slashes (%2F) cannot hide an
+    # extra token segment inside the track name.
+    parts = [p for p in unquote(parsed.path).split("/") if p]
+    if host in ("on.soundcloud.com", "snd.sc"):
+        if not parts and not parsed.query and not parsed.fragment:
+            return None
+        public_url = f"{parsed.scheme}://{parsed.netloc}/<redacted>"
+        extra_segments = parts
+    else:
+        if len(parts) >= 2 and parts[1] == "sets":
+            public_parts = parts[:3]
+            extra_segments = parts[3:]
+        elif len(parts) >= 2:
+            public_parts = parts[:2]
+            extra_segments = parts[2:]
+        else:
+            public_parts = parts
+            extra_segments = []
+        if not extra_segments and not parsed.query and not parsed.fragment:
+            return None
+        public_url = f"{parsed.scheme}://{parsed.netloc}/" + "/".join(public_parts)
+    secrets: list[str] = list(extra_segments)
+    if parsed.query:
+        secrets.append(parsed.query)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=False):
+            if value:
+                secrets.append(f"{key}={value}")
+                if len(value) >= 3:
+                    secrets.append(value)
+    if parsed.fragment:
+        secrets.append(parsed.fragment)
+    return public_url, tuple(secrets)
+
+
+def _safe_url_for_log(url: str) -> str:
+    """Return *url* with any private SoundCloud token, short code or query removed."""
+    stripped = url.rstrip(".,;:!?")
+    suffix = url[len(stripped) :]
+    private = _private_soundcloud_parts(stripped)
+    return (private[0] + suffix) if private is not None else url
+
+
 class _ProxyRedactor:
-    """Removes a proxy URL and its credentials from text bound for a log.
+    """Removes proxy credentials and private SoundCloud tokens from log text.
 
-    Built from the proxy one yt-dlp call actually used, so the text of that
-    call's errors is redacted for exactly that route. The whole URL becomes
-    ``<proxy>`` (credentials or not: a log has no use for it), a userinfo
-    left elsewhere in the text is dropped, and the username and password on
-    their own, raw or percent-decoded, become ``<redacted>``: many proxy
-    services put the API key in the username.
-
-    One pass, longest secret first, so a replacement is never rescanned: a
-    password that happens to be "proxy" cannot rewrite ``<proxy>``.
+    Built from the proxy and source URL one yt-dlp call actually used, so the
+    text of that call's errors is redacted for exactly that call. First, any
+    private or short SoundCloud URL appearing anywhere in the text (including a
+    redirect target yt-dlp followed) is reduced to its public prefix. Then, in
+    one longest-secret-first pass, the proxy URL becomes ``<proxy>``, userinfo
+    becomes empty, and proxy credentials and individual private URL tokens
+    become ``<redacted>``. Running URL scrubbing before proxy redaction ensures
+    a public URL prefix can never reintroduce a proxy credential.
     """
 
-    def __init__(self, proxy_url: str | None) -> None:
+    def __init__(self, proxy_url: str | None, *, source_url: str | None = None) -> None:
         self._table: dict[str, str] = {}
         if proxy_url:
             self._table[proxy_url] = "<proxy>"
             self._add_credentials(proxy_url)
+        if source_url:
+            self._add_source_url(source_url)
         secrets = sorted(self._table, key=len, reverse=True)
         self._pattern = (
             re.compile("|".join(map(re.escape, secrets))) if secrets else None
         )
+
+    def _add_source_url(self, source_url: str) -> None:
+        private = _private_soundcloud_parts(source_url)
+        if private is None:
+            return
+        _public_url, secrets = private
+        for secret in secrets:
+            for form in (secret, unquote(secret)):
+                if form:
+                    self._table.setdefault(form, "<redacted>")
 
     def _add_credentials(self, proxy_url: str) -> None:
         try:
@@ -214,6 +293,7 @@ class _ProxyRedactor:
                 self._table.setdefault(secret, "<redacted>")
 
     def __call__(self, text: str) -> str:
+        text = _SOUNDCLOUD_URL_RE.sub(lambda m: _safe_url_for_log(m.group(0)), text)
         if self._pattern is None:
             return text
         return self._pattern.sub(lambda match: self._table[match.group(0)], text)
@@ -267,6 +347,7 @@ def _ydl_options(
     proxy_url: str | None,
     cookies_file: str | None,
     socket_timeout: int,
+    source_url: str | None = None,
     skip_player_js: bool = False,
     output_dir: Path | None = None,
     progress_hook: Callable[[dict[str, Any]], None] | None = None,
@@ -281,7 +362,8 @@ def _ydl_options(
     even metadata-only calls can hit. *proxy_url* is the network route for this
     one call, passed in rather than read from the downloader, so an attempt can
     choose its route. yt-dlp's own error lines go through ``logger``, redacted
-    for that route, and so are its warnings when *show_warnings* is set.
+    for that route and source URL, and so are its warnings when *show_warnings*
+    is set.
 
     A fresh dict per call: YoutubeDL edits the one it is given.
     """
@@ -290,7 +372,10 @@ def _ydl_options(
         "no_warnings": not show_warnings,
         "socket_timeout": socket_timeout,
         "js_runtimes": _js_runtimes(),
-        "logger": _YtdlpLog(_ProxyRedactor(proxy_url), show_warnings=show_warnings),
+        "logger": _YtdlpLog(
+            _ProxyRedactor(proxy_url, source_url=source_url),
+            show_warnings=show_warnings,
+        ),
     }
     if proxy_url is not None:
         opts["proxy"] = proxy_url
@@ -657,18 +742,22 @@ class AudioDownloader:
         """
         async with self._inflight.hold(_inflight_key(parsed_url)), self._semaphore:
             route = self._route_for(parsed_url.canonical_url)
+            used_skip = route.skip_player_js
             try:
-                info = await self._fetch_info(parsed_url, route.skip_player_js)
+                info = await self._fetch_info(parsed_url, used_skip)
             except DownloadError as exc:
                 # No retry loop here: a 403 gets its one chance now too.
-                if not (route.skip_player_js and _player_js_could_help(exc)):
+                if not (used_skip and _player_js_could_help(exc)):
                     raise
                 logger.warning(
                     "Metadata without the player JS failed, retrying with it: %s", exc
                 )
                 telemetry.note("player_js_fallback", True)
+                used_skip = False
                 info = await self._fetch_info(parsed_url, skip_player_js=False)
                 self._pause_no_js_route()
+            if _is_youtube(parsed_url.canonical_url):
+                telemetry.note("player_js", "skipped" if used_skip else "used")
 
         ydl_id = info.get("id", "")
         if not is_cache_key(ydl_id):
@@ -695,6 +784,7 @@ class AudioDownloader:
             proxy_url=self._proxy_url,
             cookies_file=self._cookies_file,
             socket_timeout=self._download_timeout,
+            source_url=parsed_url.canonical_url,
             skip_player_js=skip_player_js,
         )
         try:
@@ -941,6 +1031,7 @@ class AudioDownloader:
             proxy_url=self._proxy_url,
             cookies_file=self._cookies_file,
             socket_timeout=self._download_timeout,
+            source_url=url,
             skip_player_js=skip_player_js,
             output_dir=dl_dir,
             progress_hook=self._make_sync_progress_hook(progress_callback, loop, clock),
@@ -992,6 +1083,7 @@ class AudioDownloader:
             proxy_url=self._proxy_url,
             cookies_file=self._cookies_file,
             socket_timeout=self._download_timeout,
+            source_url=url,
             playlistend=max_tracks,
         )
 
@@ -1086,11 +1178,19 @@ class AudioDownloader:
                     on_retries_spent=retries.track_spent_its_retries,
                 )
             except FileTooLargeError as exc:
-                logger.warning("Skipping playlist track %s: %s", track_ref, exc)
+                logger.warning(
+                    "Skipping playlist track %s: %s",
+                    _safe_url_for_log(track_ref),
+                    exc,
+                )
                 continue
             except DownloadError as exc:
                 # yt-dlp's own error line is debug-only now, so say why here.
-                logger.warning("Skipping failed playlist track %s: %s", track_ref, exc)
+                logger.warning(
+                    "Skipping failed playlist track %s: %s",
+                    _safe_url_for_log(track_ref),
+                    exc,
+                )
                 continue
 
             results.append(result)
@@ -1130,7 +1230,7 @@ class AudioDownloader:
         it: the cause is a redacted copy of yt-dlp's exception and its chain,
         never the exception itself (see :func:`redacted_cause`).
         """
-        redact = _ProxyRedactor(ydl_opts.get("proxy"))
+        redact = _ProxyRedactor(ydl_opts.get("proxy"), source_url=url)
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info: dict[str, Any] = ydl.extract_info(url, download=download)
@@ -1243,8 +1343,11 @@ class AudioDownloader:
         token = located.parent.name.removeprefix(_DL_DIR_PREFIX)
         published = self._download_dir / f"{ydl_id}.{token}{located.suffix}"
         # dl_dir is a subdirectory of download_dir, so this is a same-filesystem
-        # rename — atomic and cheap.
+        # rename — atomic and cheap. Refresh mtime so cleanup_stale_tmp counts
+        # the file's age from publication, whatever mtime yt-dlp left.
         os.replace(located, published)
+        with contextlib.suppress(OSError):
+            os.utime(published, None)
         return published
 
     # ------------------------------------------------------------------

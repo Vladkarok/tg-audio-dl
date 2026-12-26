@@ -6,10 +6,10 @@ A track can have two chapter sets, both stored next to its audio in the cache:
 - **manual** chapters, the ones an editor entered with /timestamps.
 
 The display rule: a manual set wins over upstream, and an empty manual set is
-a deliberate "this track has no chapters", not an absent value. Every method
-answers with a :class:`ChapterView`: what to show, and whether page buttons may
-go with it. Handlers ask this module instead of reading the cache's chapter
-methods, so both rules live in one place.
+a deliberate "this track has no chapters", not an absent value. Lookups and
+updates answer with a :class:`ChapterView`: what to show, and whether page
+buttons may go with it. Handlers ask this module instead of reading the cache's
+chapter methods, so both rules live in one place.
 
 Manual chapters outlive the audio: LRU eviction keeps them, so a track that is
 downloaded again still shows the curated list. Only a /redownload reset (an

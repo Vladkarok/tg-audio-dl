@@ -1708,6 +1708,82 @@ class TestHandleChapterPageCallback:
         query.edit_message_caption.assert_called_once()
         assert handlers_module._chapter_page_edit_locks == {}
 
+    async def test_callback_alerts_when_chapters_are_no_longer_stored(self):
+        update = MagicMock()
+        update.effective_user = MagicMock(id=12345)
+        query = MagicMock()
+        query.data = "cp:dQw4w9WgXcQ:1"
+        query.answer = AsyncMock()
+        query.edit_message_caption = AsyncMock()
+        query.message = MagicMock(
+            chat_id=999,
+            message_id=42,
+            caption="🎵 Full Track Title\n1/2 · 01-60\n0:00 - Intro",
+        )
+        update.callback_query = query
+
+        context = make_context(cache=spy_cache())
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+
+        await handle_chapter_page_callback(update, context)
+
+        query.answer.assert_awaited_once_with(
+            "These chapters are no longer stored. Use /refresh with the link.",
+            show_alert=True,
+        )
+        query.edit_message_caption.assert_not_called()
+
+    async def test_callback_alerts_when_page_is_out_of_range(self):
+        update = MagicMock()
+        update.effective_user = MagicMock(id=12345)
+        query = MagicMock()
+        query.data = "cp:dQw4w9WgXcQ:5"
+        query.answer = AsyncMock()
+        query.edit_message_caption = AsyncMock()
+        query.message = MagicMock(
+            chat_id=999,
+            message_id=42,
+            caption="🎵 Full Track Title\n1/6 · 01-10\n0:00 - Intro",
+        )
+        update.callback_query = query
+
+        cache = spy_cache()
+        cache.get_chapters = AsyncMock(return_value=((0, "Intro"), (60, "Outro")))
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+
+        await handle_chapter_page_callback(update, context)
+
+        query.answer.assert_awaited_once_with(
+            "This chapter list has changed. Send the link again.",
+            show_alert=True,
+        )
+        query.edit_message_caption.assert_not_called()
+
+    async def test_callback_still_edits_when_query_answer_expires(self):
+        chapters = tuple((i * 60, f"Chapter {i}") for i in range(80))
+        update = MagicMock()
+        update.effective_user = MagicMock(id=12345)
+        query = MagicMock()
+        query.data = "cp:dQw4w9WgXcQ:1"
+        query.answer = AsyncMock(side_effect=BadRequest("Query is too old"))
+        query.edit_message_caption = AsyncMock()
+        query.message = MagicMock(
+            chat_id=999,
+            message_id=42,
+            caption="🎵 Full Track Title\n1/2 · 01-60\n0:00 - Intro",
+        )
+        update.callback_query = query
+
+        cache = spy_cache()
+        cache.get_chapters = AsyncMock(return_value=chapters)
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+
+        await handle_chapter_page_callback(update, context)
+
+        query.edit_message_caption.assert_awaited_once()
+
 
 # ---------------------------------------------------------------------------
 # Existing tests
@@ -2182,7 +2258,9 @@ class TestChaptersFileIdFallback:
         # The stored file_id was tried first, as before the refactor.
         context.bot.send_audio.assert_awaited_once()
         assert context.bot.send_audio.await_args.kwargs["audio"] == "STALE"
-        update.message.reply_text.assert_awaited_with("Cached audio file is missing.")
+        update.message.reply_text.assert_awaited_with(
+            "Cached audio file is missing. Send the link to download it again."
+        )
 
 
 class TestCacheHitTitle:
@@ -2623,5 +2701,6 @@ class TestPageButtonsNeedStoredChapters:
 
         context.bot.send_audio.assert_not_called()
         update.message.reply_text.assert_awaited_with(
-            "Could not save chapters for pagination. Please try again."
+            "Could not save this track's chapters, so they can't be shown as "
+            "pages. Use /refresh with the link to get the full list."
         )

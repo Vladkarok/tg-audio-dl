@@ -800,6 +800,37 @@ class TestPutAcrossFilesystems:
         assert src.read_bytes() == b"new audio"
         await self._assert_the_old_entry_is_whole(cache)
 
+    async def test_lru_does_not_delete_an_active_cross_device_copy(
+        self, cache: DiskCache, tmp_path: Path, monkeypatch
+    ) -> None:
+        """An in-flight EXDEV staging file must not be counted or evicted by LRU."""
+        cache.max_size_bytes = 12
+        copying = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def pause():
+            copying.set()
+            await proceed.wait()
+
+        self._interrupt_the_second_write(monkeypatch, pause)
+        src = tmp_path / "new.m4a"
+        src.write_bytes(b"0123456789")
+
+        task = asyncio.create_task(cache.put(self.VID, src))
+        await copying.wait()
+        # Flush bytes to the staging file on disk so LRU would exceed the
+        # 12-byte budget (8 + 8 > 12) if active staging files were not excluded.
+        [staging] = cache.cache_dir.glob(".tmp-*")
+        staging.write_bytes(b"01234567")
+
+        other = cache.cache_dir / "other_src.m4a"
+        other.write_bytes(b"abcdefgh")
+        await cache.put("BBBBBBBBBBB", other)
+
+        proceed.set()
+        stored = await task
+        assert stored.read_bytes() == b"0123456789"
+
 
 class TestSidecarsWhenAudioIsStored:
     VID = "AAAAAAAAAAA"

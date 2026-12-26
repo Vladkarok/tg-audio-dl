@@ -19,8 +19,9 @@ them afterwards.
 
 Every link, `/redownload` and `/refresh` the live bot serves logs the same event
 as one `request {json}` line, so real use is measured too. `command` names what
-the user sent, and `cache` what the lookup found: `hit`, `miss`, or `stale` for
-an entry with nothing left to send, which is then downloaded.
+the user sent, and `cache` records the cache outcome: `hit`, `miss` (including
+`/redownload`, which skips the lookup), or `stale` for an entry with nothing
+left to send, which is then downloaded.
 
 A bench run has two kinds of row. `fresh` is a download, the cache write and the
 upload. `resend` sends the same track again by its `file_id`. It skips what a

@@ -56,6 +56,11 @@ class DiskCache(CacheBackend):
         self._cache_root = cache_dir.resolve()
         self.max_size_bytes = max_size_bytes
         self._lock = asyncio.Lock()
+        # Cross-device staging files currently being written, kept out of
+        # _list_audio_files so LRU cannot count or delete an active copy.
+        # Orphaned staging files from an earlier crash are not in this set
+        # and are still reaped by LRU.
+        self._staging: set[Path] = set()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -106,7 +111,9 @@ class DiskCache(CacheBackend):
             return []
         result: list[Path] = []
         for ext in AUDIO_EXTENSIONS:
-            result.extend(self.cache_dir.glob(f"*{ext}"))
+            result.extend(
+                p for p in self.cache_dir.glob(f"*{ext}") if p not in self._staging
+            )
         return result
 
     # ------------------------------------------------------------------
@@ -215,6 +222,7 @@ class DiskCache(CacheBackend):
         suffix: one left by a crash counts towards the budget, and LRU evicts it.
         """
         tmp = self.cache_dir / f".tmp-{dest.stem}-{uuid.uuid4().hex}{dest.suffix}"
+        self._staging.add(tmp)
         try:
             async with (
                 aiofiles.open(file_path, "rb") as src_f,
@@ -227,6 +235,8 @@ class DiskCache(CacheBackend):
             with contextlib.suppress(OSError):
                 tmp.unlink()
             raise
+        finally:
+            self._staging.discard(tmp)
         with contextlib.suppress(OSError):
             file_path.unlink()
 

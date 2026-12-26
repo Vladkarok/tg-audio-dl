@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
+import os
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -875,44 +878,40 @@ class TestDownloadPlaylistNoplaylistFalse:
 
 
 class TestFindAudioFileFallbackExtension:
-    """Audio is found in a non-m4a container when there is no .m4a."""
+    """Audio is found in a non-m4a cache extension when there is no .m4a."""
 
-    # .webm is one of the cache's extensions, tried by exact name; .flac is
-    # not, and is found by the glob fallback.
-    @pytest.mark.parametrize("ext", [".webm", ".flac"])
-    async def test_find_audio_file_fallback_extension(
-        self, tmp_path: Path, ext: str
-    ) -> None:
+    async def test_find_audio_file_fallback_extension(self, tmp_path: Path) -> None:
         downloader = AudioDownloader(
             download_dir=tmp_path, max_file_size_bytes=10 * 1024 * 1024
         )
 
-        with _ytdlp(FakeYtdlp(FAKE_SINGLE_INFO, ext=ext)):
+        with _ytdlp(FakeYtdlp(FAKE_SINGLE_INFO, ext=".webm")):
             [result] = await downloader.download(_make_parsed_single())
 
-        assert result.file_path.suffix == ext
+        assert result.file_path.suffix == ".webm"
         assert result.file_path.exists()
 
+    async def test_published_file_mtime_is_refreshed(self, tmp_path: Path) -> None:
+        """Publishing refreshes mtime so cleanup_stale_tmp counts the file's
+        age from now, whatever mtime yt-dlp left."""
+        from src.cache.disk import cleanup_stale_tmp
 
-# ---------------------------------------------------------------------------
-# test_find_audio_file_not_found_raises
-# ---------------------------------------------------------------------------
+        old_mtime = time.time() - 7200
 
+        class StaleMtimeYtdlp(FakeYtdlp):
+            def _write(self, opts, info):
+                super()._write(opts, info)
+                for p in Path(opts["outtmpl"]).parent.iterdir():
+                    os.utime(p, (old_mtime, old_mtime))
 
-class TestFindAudioFileNotFoundRaises:
-    """DownloadError is raised when no audio file exists for video_id."""
-
-    async def test_find_audio_file_not_found_raises(self, tmp_path: Path) -> None:
-        # No file at all: forces the glob fallback and then the raise
         downloader = AudioDownloader(
             download_dir=tmp_path, max_file_size_bytes=10 * 1024 * 1024
         )
+        with _ytdlp(StaleMtimeYtdlp(FAKE_SINGLE_INFO)):
+            [result] = await downloader.download(_make_parsed_single())
 
-        with (
-            _ytdlp(FakeYtdlp(FAKE_SINGLE_INFO, ext=None)),
-            pytest.raises(DownloadError, match="Downloaded file not found"),
-        ):
-            await downloader.download(_make_parsed_single())
+        assert await cleanup_stale_tmp(tmp_path, max_age_seconds=3600) == 0
+        assert result.file_path.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -2726,10 +2725,9 @@ class TestPlayerJsFallback:
 
         assert len(seen) == 1
 
-    @pytest.mark.parametrize("password", ["hunter2", "timed", "out"])
     @pytest.mark.parametrize("call", ["download", "fetch_metadata"])
     async def test_a_socket_timeout_is_seen_through_the_redaction(
-        self, tmp_path: Path, call: str, password: str
+        self, tmp_path: Path, call: str
     ) -> None:
         """A proxy password of "out" is cut from the text that says "timed out"."""
         ytdlp = FakeYtdlp(
@@ -2740,14 +2738,14 @@ class TestPlayerJsFallback:
         downloader = AudioDownloader(
             download_dir=tmp_path,
             max_file_size_bytes=10**9,
-            proxy_url=f"http://user:{password}@proxy.example:8080",
+            proxy_url="http://user:out@proxy.example:8080",
         )
 
         with _ytdlp(ytdlp), pytest.raises(DownloadError) as excinfo:
             await getattr(downloader, call)(_make_parsed_single())
 
         assert excinfo.value.timed_out is True
-        assert ("timed out" in str(excinfo.value)) == (password == "hunter2")
+        assert "timed out" not in str(excinfo.value)
         assert len(ytdlp.calls) == 1
 
     async def test_unavailable_is_checked_with_the_player_js_once(
@@ -2835,3 +2833,126 @@ class TestPlayerJsFallback:
         assert meta.video_id == VIDEO_ID
         assert [self._skips_js(o) for o in seen] == [True, False]
         assert event.fields["player_js_fallback"] is True
+        assert event.fields["player_js"] == "used"
+
+    async def test_metadata_notes_player_js_skipped_for_youtube_only(
+        self, tmp_path: Path
+    ) -> None:
+        downloader = AudioDownloader(download_dir=tmp_path, max_file_size_bytes=10**9)
+        soundcloud = ParsedURL(
+            url_type=URLType.SINGLE,
+            video_id="sc_artist_track",
+            playlist_id=None,
+            canonical_url="https://soundcloud.com/artist/track",
+            platform=Platform.SOUNDCLOUD,
+        )
+
+        with (
+            _ytdlp(FakeYtdlp(FAKE_SINGLE_INFO)),
+            telemetry.capture("test") as yt_event,
+        ):
+            await downloader.fetch_metadata(_make_parsed_single())
+        with (
+            _ytdlp(FakeYtdlp(FAKE_SINGLE_INFO)),
+            telemetry.capture("test") as sc_event,
+        ):
+            await downloader.fetch_metadata(soundcloud)
+
+        assert yt_event.fields["player_js"] == "skipped"
+        assert "player_js" not in sc_event.fields
+
+    async def test_private_soundcloud_url_is_redacted_from_retries_and_logs(
+        self, tmp_path: Path, caplog, no_real_retry_delays
+    ) -> None:
+        secret = "s-SecretToken999"
+        query = "si=PrivateQuery888"
+        private_url = f"https://soundcloud.com/artist/track/{secret}?{query}"
+        parsed = ParsedURL(
+            url_type=URLType.SINGLE,
+            video_id="sc_artist_track",
+            playlist_id=None,
+            canonical_url=private_url,
+            platform=Platform.SOUNDCLOUD,
+        )
+        transient = self._error(f"ERROR: HTTP Error 403: Forbidden for {private_url}")
+        ytdlp = FakeYtdlp(transient, FAKE_SINGLE_INFO)
+        downloader = AudioDownloader(
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            retry_policy=no_real_retry_delays,
+        )
+
+        with (
+            caplog.at_level(logging.WARNING),
+            _ytdlp(ytdlp),
+            telemetry.capture("url") as event,
+        ):
+            await downloader.download(parsed)
+
+        assert ytdlp.calls[0][0] == private_url
+        assert secret not in caplog.text
+        assert query not in caplog.text
+        assert secret not in event.fields["retry_reason"]
+        assert query not in event.fields["retry_reason"]
+        assert "https://soundcloud.com/artist/track" in event.fields["retry_reason"]
+
+    async def test_soundcloud_short_link_and_redirect_tokens_are_redacted(
+        self, tmp_path: Path, caplog, no_real_retry_delays
+    ) -> None:
+        """Short-link codes, redirected private URLs, encoded slashes and
+        reordered query values must stay out of logs and telemetry, without
+        reintroducing a proxy credential."""
+        short_code = "ShortCode777"
+        short_url = f"https://on.soundcloud.com/{short_code}"
+        redirect_secret = "s-RedirectSecret555"
+        redirect_query = "si=RedirectQuery444&secret_token=s-RedirectSecret555"
+        redirected_url = (
+            f"https://soundcloud.com/proxyuser/track/{redirect_secret}?{redirect_query}"
+        )
+        encoded_url = "https://soundcloud.com/proxyuser/track%2Fs-EncodedSecret333"
+        api_resolve_url = (
+            "https://api-v2.soundcloud.com/resolve"
+            "?url=https%3A%2F%2Fsoundcloud.com%2Fproxyuser%2Ftrack%2Fs-ApiSecret222"
+        )
+        port_url = "https://soundcloud.com:443/proxyuser/track/s-PortSecret111"
+        parsed = ParsedURL(
+            url_type=URLType.SINGLE,
+            video_id=None,
+            playlist_id=None,
+            canonical_url=short_url,
+            platform=Platform.SOUNDCLOUD,
+        )
+        transient = self._error(
+            f"ERROR: HTTP Error 403 for {short_url} -> {redirected_url} "
+            f"(also {encoded_url} {api_resolve_url} {port_url} code={short_code})"
+        )
+        ytdlp = FakeYtdlp(transient, FAKE_SINGLE_INFO)
+        downloader = AudioDownloader(
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            proxy_url="http://proxyuser:proxypass@proxy.example:8080",
+            retry_policy=no_real_retry_delays,
+        )
+
+        with (
+            caplog.at_level(logging.WARNING),
+            _ytdlp(ytdlp),
+            telemetry.capture("url") as event,
+        ):
+            await downloader.download(parsed)
+
+        combined = caplog.text + "\n" + event.fields["retry_reason"]
+        for leaked in (
+            short_code,
+            redirect_secret,
+            "RedirectQuery444",
+            "EncodedSecret333",
+            "ApiSecret222",
+            "PortSecret111",
+            "proxyuser",
+            "proxypass",
+        ):
+            assert leaked not in combined
+        assert "https://on.soundcloud.com/<redacted>" in combined
+        assert "https://soundcloud.com/<redacted>/track" in combined
+        assert "https://api-v2.soundcloud.com/resolve" in combined

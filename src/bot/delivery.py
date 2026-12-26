@@ -121,41 +121,51 @@ async def send_downloaded_track(
     """
     stored_path: Path | None = None
     try:
-        stored_path = await cache.put(result.video_id, result.file_path)
-    except Exception:
-        logger.exception("Cache put failed for video_id=%s", result.video_id)
+        try:
+            stored_path = await cache.put(result.video_id, result.file_path)
+        except Exception:
+            logger.exception("Cache put failed for video_id=%s", result.video_id)
 
-    chapters_of = TrackChapters(cache)
-    if stored_path is not None:
-        # Stored BEFORE sending: page buttons rebuild from the cache.
-        view = await chapters_of.record_download(result.video_id, result.chapters)
-    elif result.file_path.exists():
-        view = await chapters_of.uncached(result.video_id, result.chapters)
-    else:
-        return False
+        chapters_of = TrackChapters(cache)
+        if stored_path is None and not result.file_path.exists():
+            return False
 
-    title = clean_title(result.title) or result.video_id
-    sent = await _send_track(
-        bot,
-        cache,
-        chat_id=chat_id,
-        track=Track(
-            result.video_id,
-            title=title,
-            artist=result.artist,
-            duration_seconds=result.duration_seconds,
-            path=stored_path or result.file_path,
-        ),
-        message=build_audio_message(
-            title,
-            view.chapters,
-            result.video_id,
-            paginate=paginate and view.pageable,
-        ),
-        progress=progress,
-        use_file_id=False,
-        store_file_id=stored_path is not None,
-    )
+        if stored_path is not None:
+            # Stored BEFORE sending: page buttons rebuild from the cache.
+            view = await chapters_of.record_download(result.video_id, result.chapters)
+        else:
+            view = await chapters_of.uncached(result.video_id, result.chapters)
+
+        title = clean_title(result.title) or result.video_id
+        sent = await _send_track(
+            bot,
+            cache,
+            chat_id=chat_id,
+            track=Track(
+                result.video_id,
+                title=title,
+                artist=result.artist,
+                duration_seconds=result.duration_seconds,
+                path=stored_path or result.file_path,
+            ),
+            message=build_audio_message(
+                title,
+                view.chapters,
+                result.video_id,
+                paginate=paginate and view.pageable,
+            ),
+            progress=progress,
+            use_file_id=False,
+            store_file_id=stored_path is not None,
+        )
+    finally:
+        # When cache.put() succeeded the file moved into the cache. Otherwise
+        # this unique temp file belongs only to this send; unlink it now so
+        # repeated uncacheable downloads or cancelled cache writes do not pile
+        # up outside the cache budget.
+        if stored_path is None:
+            with contextlib.suppress(OSError):
+                result.file_path.unlink(missing_ok=True)
     return sent is not None
 
 

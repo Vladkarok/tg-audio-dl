@@ -628,53 +628,56 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     async with request.progress("handle_refresh") as progress:
         with _request_telemetry("refresh", parsed_url):
-            # --- Cache miss → full download (no silent no-op) ----------------
-            # parsed_url.video_id is None for on.soundcloud.com short URLs; we
-            # can't key the cache without resolving the slug first. Falling
-            # through to a full download is suboptimal (it re-downloads audio
-            # that may already be cached under the resolved sc_slug) but still
-            # correct — the user gets the track they asked to refresh. Users who
-            # want the cheap metadata-only path should paste the canonical URL.
-            if not video_id or not await cache.exists(video_id):
-                await _process_url(update, context, progress, parsed_url)
-                return
+            async with _hold_track(video_id):
+                # --- Cache miss → full download (no silent no-op) ----------------
+                # parsed_url.video_id is None for on.soundcloud.com short URLs; we
+                # can't key the cache without resolving the slug first. Falling
+                # through to a full download is suboptimal (it re-downloads audio
+                # that may already be cached under the resolved sc_slug) but still
+                # correct — the user gets the track they asked to refresh. Users who
+                # want the cheap metadata-only path should paste the canonical URL.
+                if not video_id or not await cache.exists(video_id):
+                    await _process_url(update, context, progress, parsed_url)
+                    return
 
-            # --- Cache hit → metadata-only refresh ---------------------------
-            # The audio file is already cached; only upstream metadata is fetched.
-            # Keep this out of the DOWNLOADING step so the progress UI does not
-            # imply that the audio is being downloaded again.
-            telemetry.note("cache", "hit")
-            await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
-            await progress.set_step(
-                Step.PROCESSING, StepStatus.ACTIVE, "Fetching metadata…"
-            )
-            try:
-                metadata = await downloader.fetch_metadata(parsed_url)
-            except (VideoUnavailableError, DownloadError) as exc:
-                telemetry.note("outcome", f"download_error:{exc.kind.value}")
-                logger.info(
-                    "Refresh metadata fetch failed for %s", video_id, exc_info=True
+                # --- Cache hit → metadata-only refresh ---------------------------
+                # The audio file is already cached; only upstream metadata is fetched.
+                # Keep this out of the DOWNLOADING step so the progress UI does not
+                # imply that the audio is being downloaded again.
+                telemetry.note("cache", "hit")
+                await progress.set_step(
+                    Step.DOWNLOADING, StepStatus.DONE, "Found in cache"
                 )
-                await progress.set_step(Step.PROCESSING, StepStatus.ERROR)
-                await _edit_error(progress, f"❌ {_user_facing_error(exc)}")
-                return
+                await progress.set_step(
+                    Step.PROCESSING, StepStatus.ACTIVE, "Fetching metadata…"
+                )
+                try:
+                    metadata = await downloader.fetch_metadata(parsed_url)
+                except (VideoUnavailableError, DownloadError) as exc:
+                    telemetry.note("outcome", f"download_error:{exc.kind.value}")
+                    logger.info(
+                        "Refresh metadata fetch failed for %s", video_id, exc_info=True
+                    )
+                    await progress.set_step(Step.PROCESSING, StepStatus.ERROR)
+                    await _edit_error(progress, f"❌ {_user_facing_error(exc)}")
+                    return
 
-            # The stored upstream set is updated, but a hand-entered set still wins
-            # for display — /refresh must not undo /timestamps.
-            view = await request.deps.chapters.refresh(video_id, metadata.chapters)
+                # The stored upstream set is updated, but a hand-entered set still wins
+                # for display — /refresh must not undo /timestamps.
+                view = await request.deps.chapters.refresh(video_id, metadata.chapters)
 
-            await progress.set_step(Step.PROCESSING, StepStatus.DONE)
+                await progress.set_step(Step.PROCESSING, StepStatus.DONE)
 
-            display_title = clean_title(metadata.title) or video_id
-            await _resend_cached_audio(
-                update,
-                context,
-                progress,
-                parsed_url=parsed_url,
-                video_id=video_id,
-                display_title=display_title,
-                view=view,
-            )
+                display_title = clean_title(metadata.title) or video_id
+                await _resend_cached_audio(
+                    update,
+                    context,
+                    progress,
+                    parsed_url=parsed_url,
+                    video_id=video_id,
+                    display_title=display_title,
+                    view=view,
+                )
 
 
 _CHAPTERS_USAGE = (
@@ -773,7 +776,10 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if len(pages) > 1 and not view.pageable:
-        await request.reply("Could not save chapters for pagination. Please try again.")
+        await request.reply(
+            "Could not save this track's chapters, so they can't be shown as "
+            "pages. Use /refresh with the link to get the full list."
+        )
         return
 
     markup = build_chapter_pages_markup(video_id, pages)
@@ -796,7 +802,9 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         progress=None,
     )
     if sent is None:
-        await request.reply("Cached audio file is missing.")
+        await request.reply(
+            "Cached audio file is missing. Send the link to download it again."
+        )
 
 
 async def handle_chapter_page_callback(
@@ -834,17 +842,35 @@ async def handle_chapter_page_callback(
         await edit_lock.acquire()
 
     try:
-        await query.answer()
-
         chapters = (await deps(context).chapters.lookup(video_id)).chapters
+        if not chapters:
+            with contextlib.suppress(TelegramError):
+                await query.answer(
+                    "These chapters are no longer stored. Use /refresh with the link.",
+                    show_alert=True,
+                )
+            return
+
         title = caption_title(getattr(query.message, "caption", None)) or video_id
-        pages = build_chapter_pages(title, chapters) if chapters else ()
+        pages = build_chapter_pages(title, chapters)
         if not pages or page_index >= len(pages):
+            with contextlib.suppress(TelegramError):
+                await query.answer(
+                    "This chapter list has changed. Send the link again.",
+                    show_alert=True,
+                )
             return
 
         markup = build_chapter_pages_markup(video_id, pages)
         if len(pages) > 1 and markup is None:
+            with contextlib.suppress(TelegramError):
+                await query.answer()
             return
+
+        # A slow remote chapter lookup can outlive Telegram's callback answer
+        # window; do not let an expired answer block the valid caption edit.
+        with contextlib.suppress(TelegramError):
+            await query.answer()
 
         try:
             await query.edit_message_caption(
