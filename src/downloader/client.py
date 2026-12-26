@@ -15,18 +15,18 @@ Download isolation:
   download_dir keyed by a per-call uuid. A timed-out yt-dlp worker thread that
   keeps running (it cannot be cancelled — only its blocking socket call
   unblocks it, bounded by ``socket_timeout``) can therefore never collide with
-  a fresh request for the same video id, which previously shared the flat
-  ``{id}.{ext}`` path. The kept audio file is moved out to the canonical
-  ``{download_dir}/{id}.{ext}`` location so the cache layer is unchanged, and
-  the per-download dir is removed. Orphaned ``.dl-*`` dirs left behind by a
-  lingering thread are reaped by the periodic stale-tmp job (see
+  a fresh request for the same video id. The kept audio file is moved out to
+  ``{download_dir}/{id}.<token>.{ext}`` and the per-download dir is removed.
+  The token keeps a finished file apart from any other download of the same
+  track, so no attempt can overwrite or delete one it did not write. Orphaned
+  ``.dl-*`` dirs left behind by a lingering thread, and finished files nobody
+  took, are reaped by the periodic stale-tmp job (see
   :func:`src.cache.disk.cleanup_stale_tmp`).
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import re
@@ -94,6 +94,9 @@ _SIDECAR_EXTS: frozenset[str] = frozenset(
     }
 )
 
+
+# Names a download's isolation dir, followed by its token.
+_DL_DIR_PREFIX = ".dl-"
 
 # (start_seconds, title)
 Chapter = tuple[int, str]
@@ -808,7 +811,6 @@ class AudioDownloader:
         """
         info, dl_dir = await self._extract_with_retry(
             url=url,
-            cache_key=cache_key,
             progress_callback=progress_callback,
             loop=loop,
             delays=delays,
@@ -818,15 +820,13 @@ class AudioDownloader:
         try:
             return self._build_result(info, dl_dir, cache_key=cache_key)
         finally:
-            # The kept audio file has been moved to the canonical location by
-            # _build_result; whatever remains here (sidecars, or an oversized
-            # rejected file) is safe to drop with the per-download dir.
+            # _build_result has moved the audio out, or refused it. Whatever
+            # is left (sidecars, an oversized file) goes with the dir.
             self._cleanup_download_dir(dl_dir)
 
     async def _extract_with_retry(
         self,
         url: str,
-        cache_key: str | None,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
         *,
@@ -846,10 +846,6 @@ class AudioDownloader:
         transient failure outlasted at least one retry, which is what the
         playlist budget counts.
 
-        *cache_key* names the flat-path partials to sweep on failure. Only a
-        YouTube key is also yt-dlp's file name; a SoundCloud key matches no
-        file, as yt-dlp names those by a numeric id it reveals only later.
-
         Timeouts are not retried: the caller already waited the full
         ``download_timeout``, and a second wait would double that budget.
         """
@@ -861,7 +857,6 @@ class AudioDownloader:
                 return await self._attempt_on_route(
                     route,
                     url,
-                    cache_key,
                     progress_callback,
                     loop,
                     last_chance=delay is None,
@@ -894,7 +889,6 @@ class AudioDownloader:
         self,
         route: _Route,
         url: str,
-        cache_key: str | None,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
         *,
@@ -912,7 +906,7 @@ class AudioDownloader:
         """
         skip = route.skip_player_js
         try:
-            return await self._attempt(url, cache_key, progress_callback, loop, skip)
+            return await self._attempt(url, progress_callback, loop, skip)
         except DownloadError as exc:
             if not skip:
                 raise
@@ -923,23 +917,21 @@ class AudioDownloader:
             logger.warning(
                 "Download without the player JS failed, retrying with it now: %s", exc
             )
-            result = await self._attempt(url, cache_key, progress_callback, loop, False)
+            result = await self._attempt(url, progress_callback, loop, False)
             self._pause_no_js_route()
             return result
 
     async def _attempt(
         self,
         url: str,
-        cache_key: str | None,
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
         skip_player_js: bool,
     ) -> tuple[dict[str, Any], Path]:
         """Run yt-dlp once in a fresh isolation dir. Cleans up when it fails."""
-        # Isolate this attempt in its own subdir, keyed by a uuid token, so
-        # the flat ``{id}.{ext}`` output path is never shared with another
-        # (possibly lingering) download of the same video id.
-        dl_dir = self._download_dir / f".dl-{uuid.uuid4().hex}"
+        # Keyed by a uuid token, so the output path is never shared with
+        # another (possibly lingering) download of the same video id.
+        dl_dir = self._download_dir / f"{_DL_DIR_PREFIX}{uuid.uuid4().hex}"
         dl_dir.mkdir(parents=True, exist_ok=True)
 
         clock = _PhaseClock()
@@ -954,42 +946,25 @@ class AudioDownloader:
         )
 
         try:
-            info = await asyncio.wait_for(
-                _run_blocking(self._run_ydl, ydl_opts, url),
-                timeout=self._download_timeout,
-            )
-        except TimeoutError as exc:
-            clock.report()
-            # Remove this download's dir; a lingering worker thread that
-            # later recreates files in its own orphaned copy is reaped by
-            # the periodic stale-tmp job. Flat-path cleanup is
-            # defence-in-depth.
-            self._cleanup_partials(cache_key)
-            self._cleanup_download_dir(dl_dir)
-            raise DownloadError(
-                f"Download timed out after {self._download_timeout}s"
-            ) from exc
-        except DownloadError:
-            clock.report()
-            # Covers VideoUnavailableError too — partials must not linger
-            # regardless of how the failure was classified.
-            self._cleanup_partials(cache_key)
-            self._cleanup_download_dir(dl_dir)
-            raise
-        except BaseException:
-            # Cancelled, or something yt-dlp's errors do not cover: still
-            # count the time this attempt spent.
-            clock.report()
-            raise
-        clock.report()
-        if skip_player_js:
             try:
+                info = await asyncio.wait_for(
+                    _run_blocking(self._run_ydl, ydl_opts, url),
+                    timeout=self._download_timeout,
+                )
+            except TimeoutError as exc:
+                raise DownloadError(
+                    f"Download timed out after {self._download_timeout}s"
+                ) from exc
+            finally:
+                clock.report()
+            if skip_player_js:
                 _check_no_js_quality(info)
-            except DownloadError:
-                # Only this attempt's own dir: the flat <id>.* sweep could
-                # reach a file another request has just finished.
-                self._cleanup_download_dir(dl_dir)
-                raise
+        except BaseException:
+            # Cancellation included. After a timeout or a cancellation the
+            # worker thread may still be writing and can recreate its dir; the
+            # periodic stale-tmp job reaps that one.
+            self._cleanup_download_dir(dl_dir)
+            raise
         # So a drift in what the route picks shows in the stats.
         telemetry.note("format", info.get("format_id"))
         telemetry.note("abr", info.get("abr"))
@@ -1186,9 +1161,8 @@ class AudioDownloader:
         """Build a DownloadResult from a yt-dlp info_dict.
 
         dl_dir   — the per-download isolation directory the audio was written
-                   into. The kept file is moved out to the canonical
-                   ``{download_dir}/{id}.{ext}`` path so the cache layer and the
-                   handler see the same flat location as before.
+                   into. The kept file is moved out of it, see
+                   :meth:`_publish`.
         cache_key — the URL's cache key, reported as result.video_id (see
                     :func:`_track_key`). yt-dlp's info['id'] still locates the
                     file on disk.
@@ -1198,25 +1172,12 @@ class AudioDownloader:
         if not is_cache_key(ydl_id):
             raise DownloadError(f"yt-dlp returned unexpected video id: {ydl_id!r}")
 
-        # File on disk always uses yt-dlp's own ID. Look inside the per-download
-        # dir first, then fall back to the flat download_dir (the canonical
-        # location used by tests and tolerant of any prior in-place write).
-        located = self._find_audio_file(ydl_id, dl_dir, self._download_dir)
-        file_path = self._move_to_canonical(located)
-        try:
-            file_size = file_path.stat().st_size
-        except FileNotFoundError as exc:
-            raise DownloadError(
-                f"Downloaded file disappeared before processing for id={ydl_id!r}"
-            ) from exc
-
+        located = self._find_audio_file(ydl_id, dl_dir)
+        file_size = located.stat().st_size
         if file_size > self._max_file_size_bytes:
-            # Remove the oversized file (and sidecars) now — it will never be
-            # sent, and leaving it risks filling the disk under repeated
-            # requests before the periodic tmp cleanup runs. The per-download
-            # dir is dropped separately by the caller's finally block.
-            self._cleanup_partials(ydl_id)
+            # Refused while still inside dl_dir, which the caller removes.
             raise FileTooLargeError(file_size, self._max_file_size_bytes)
+        file_path = self._publish(located, ydl_id)
 
         result_id = _track_key(cache_key, ydl_id)
 
@@ -1244,53 +1205,42 @@ class AudioDownloader:
             chapters=chapters,
         )
 
-    def _find_audio_file(self, ydl_id: str, *search_dirs: Path) -> Path:
-        """Locate the downloaded audio file for *ydl_id* in *search_dirs*.
+    @staticmethod
+    def _find_audio_file(ydl_id: str, dl_dir: Path) -> Path:
+        """Locate the audio yt-dlp wrote for *ydl_id* in its isolation dir.
 
-        Directories are searched in order; within each, the cache's audio
-        extensions are tried by exact name first, then a glob fallback accepts
-        any remaining file that is not a known sidecar (``.jpg`` thumbnail,
-        ``.info.json``, ``.part``) — these must never be mistaken for the audio.
+        The cache's audio extensions are tried by exact name first, then a glob
+        fallback accepts any remaining file that is not a known sidecar
+        (``.jpg`` thumbnail, ``.info.json``, ``.part``) — these must never be
+        mistaken for the audio.
         """
-        for directory in search_dirs:
-            for ext in AUDIO_EXTENSIONS:
-                candidate = directory / f"{ydl_id}{ext}"
-                if candidate.exists():
-                    return candidate
+        for ext in AUDIO_EXTENSIONS:
+            candidate = dl_dir / f"{ydl_id}{ext}"
+            if candidate.exists():
+                return candidate
 
-            # Fallback: any remaining file that is not a known sidecar, to
-            # tolerate an unexpected audio container yt-dlp may have produced.
-            for candidate in sorted(directory.glob(f"{ydl_id}.*")):
-                if candidate.suffix.lower().lstrip(".") not in _SIDECAR_EXTS:
-                    return candidate
+        # Fallback: any remaining file that is not a known sidecar, to
+        # tolerate an unexpected audio container yt-dlp may have produced.
+        for candidate in sorted(dl_dir.glob(f"{ydl_id}.*")):
+            if candidate.suffix.lower().lstrip(".") not in _SIDECAR_EXTS:
+                return candidate
 
-        searched = ", ".join(str(d) for d in search_dirs)
-        raise DownloadError(
-            f"Downloaded file not found for id={ydl_id!r} in {searched}"
-        )
+        raise DownloadError(f"Downloaded file not found for id={ydl_id!r} in {dl_dir}")
 
-    def _move_to_canonical(self, located: Path) -> Path:
-        """Move *located* out of its per-download dir to the flat download_dir.
+    def _publish(self, located: Path, ydl_id: str) -> Path:
+        """Move a finished file out of its isolation dir, under a unique name.
 
-        Returns the canonical ``{download_dir}/{name}`` path. If *located* is
-        already at the canonical location (e.g. a legacy in-place write or a
-        test fixture), it is returned unchanged.
-
-        The canonical path is shared by id, so two concurrent downloads of the
-        same id (only possible via two overlapping playlists — single requests
-        are serialised by the per-media lock) both target it. That is benign:
-        the move is an atomic ``os.replace`` of a *complete* file, so a partial
-        or corrupt file never lands here (the H2 bug), and same-id means the two
-        files are byte-identical anyway. The per-download *write* isolation that
-        H2 fixes happens earlier, in the dl_dir.
+        The dir's token goes into the name: two playlists that share a track
+        download it at the same time (only single requests are serialised by
+        the per-media lock), and each result must stay its own file until its
+        caller has cached and sent it.
         """
-        canonical = self._download_dir / located.name
-        if located == canonical:
-            return canonical
+        token = located.parent.name.removeprefix(_DL_DIR_PREFIX)
+        published = self._download_dir / f"{ydl_id}.{token}{located.suffix}"
         # dl_dir is a subdirectory of download_dir, so this is a same-filesystem
         # rename — atomic and cheap.
-        os.replace(located, canonical)
-        return canonical
+        os.replace(located, published)
+        return published
 
     # ------------------------------------------------------------------
     # Progress hook bridge: sync (yt-dlp) → async (caller)
@@ -1333,14 +1283,6 @@ class AudioDownloader:
     # ------------------------------------------------------------------
     # Cleanup helpers
     # ------------------------------------------------------------------
-
-    def _cleanup_partials(self, track_id: str | None) -> None:
-        """Remove any partial files for *track_id* from the flat download_dir."""
-        if not track_id:
-            return
-        for path in self._download_dir.glob(f"{track_id}.*"):
-            with contextlib.suppress(OSError):
-                path.unlink(missing_ok=True)
 
     @staticmethod
     def _cleanup_download_dir(dl_dir: Path) -> None:

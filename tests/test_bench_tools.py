@@ -15,6 +15,7 @@ from scripts.request_stats import parse
 from scripts.request_stats import render as render_stats
 from src.config import Settings
 from src.downloader.client import AudioDownloader, RetryPolicy
+from tests.fakes import FakeYtdlp
 
 
 def _run(total: float, kind: str = "fresh", outcome: str = "ok") -> dict:
@@ -130,25 +131,10 @@ class TestPrivateLinksStayOutOfTheResult:
         self, tmp_path: Path, policy: RetryPolicy
     ) -> tuple[list[str], list[dict]]:
         """Run one case whose first attempt fails quoting the URL."""
-        requested: list[str] = []
-
-        def ydl_cls(opts: dict) -> MagicMock:
-            def extract(url: str, download: bool = True) -> dict:
-                requested.append(url)
-                if len(requested) == 1:
-                    raise yt_dlp.utils.DownloadError(
-                        f"ERROR: {url}: HTTP Error 403: Forbidden"
-                    )
-                out_dir = Path(opts["outtmpl"]).parent
-                (out_dir / "100000001.m4a").write_bytes(b"audio")
-                return {"id": "100000001", "title": "T", "webpage_url": url}
-
-            ydl = MagicMock()
-            ydl.__enter__.return_value = ydl
-            ydl.__exit__.return_value = False
-            ydl.extract_info.side_effect = extract
-            return ydl
-
+        ytdlp = FakeYtdlp(
+            yt_dlp.utils.DownloadError(f"ERROR: {self.URL}: HTTP Error 403: Forbidden"),
+            {"id": "100000001", "title": "T", "webpage_url": self.URL},
+        )
         sent = MagicMock(message_id=1)
         sent.audio.file_id = "FILE_ID"
         bot = MagicMock(sent=[], delete_message=AsyncMock())
@@ -160,7 +146,7 @@ class TestPrivateLinksStayOutOfTheResult:
         )
         [parsed] = bench._parse_corpus([self.URL])
         with (
-            patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=ydl_cls),
+            patch("src.downloader.client.yt_dlp.YoutubeDL", ytdlp),
             patch.object(
                 bench,
                 "AudioDownloader",
@@ -169,7 +155,7 @@ class TestPrivateLinksStayOutOfTheResult:
             patch.object(bench, "_PAUSE_SECONDS", 0),
         ):
             rows = await bench._one_case(bot, settings, 1, parsed, run=1)
-        return requested, rows
+        return [url for url, _download in ytdlp.calls], rows
 
     async def test_yt_dlp_gets_the_whole_link_and_the_result_none_of_it(
         self, tmp_path: Path, no_real_retry_delays: RetryPolicy
