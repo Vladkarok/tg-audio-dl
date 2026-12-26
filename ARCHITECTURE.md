@@ -40,8 +40,8 @@ person would describe.
 | `bot/handlers.py` | One function per command. Sequencing only. |
 | `bot/guard.py` | The allowlist, the rate limit, URL extraction, the progress message and its error state. `admit()` returns a `Request` or nothing. |
 | `bot/deps.py` | The typed `BotDeps` every handler reads instead of indexing `bot_data`. |
-| `bot/chapters.py` | Which chapters a track shows. A hand-entered set beats the uploader's; an empty hand-entered set means "no chapters". |
-| `bot/delivery.py` | Everything about sending audio: resend by `file_id` or upload, write the new `file_id` back, follow-up index messages, progress steps. |
+| `bot/chapters.py` | Which chapters a track shows. A hand-entered set beats the uploader's; an empty hand-entered set means "no chapters". Each lookup returns a `ChapterView`: the chapters, and whether page buttons can rebuild them. |
+| `bot/delivery.py` | Everything about sending audio: cache a fresh download and upload it (`send_downloaded_track`), resend by `file_id` or upload, write the new `file_id` back, follow-up index messages, progress steps. |
 | `bot/captions.py` | What the message says. Caption tiers and chapter pages. |
 | `bot/progress.py` | The live status message. One edit at a time, debounced. |
 | `bot/timestamps.py` | Parsing a pasted timestamp list. |
@@ -75,6 +75,12 @@ disk comes back with them. An explicit evict returns an `Eviction`: `PARTIAL`
 when the S3 copy could not be confirmed gone, in which case the hand-entered
 chapters are kept.
 
+`put` stores freshly downloaded audio and drops the `file_id` and the uploader's
+chapters, which described the audio it replaces. Hand-entered chapters stay. A
+backfill from S3 restores the same audio, so every sidecar still on disk stays
+too. `CompositeCache` runs one backfill, `put` or `evict` at a time per track, so
+a slow backfill cannot bring back audio that was just replaced.
+
 ### Shared
 
 `utils/keyed_lock.py` is one lock per key, created on demand and dropped when
@@ -95,11 +101,22 @@ drops them, because the new audio may be a different edit.
 
 **Chapter page buttons are only sent when the chapters are stored.** The buttons
 rebuild their pages from the cache, so a button whose callback would find
-nothing is never sent.
+nothing is never sent. The chapters and that answer come from one read, as a
+`ChapterView`, so a caller cannot pair one set with the other's answer.
+
+**A track the cache refuses is still sent, and stores nothing.** It may be too
+large, or the disk full. The cache can still hold an older copy of the track,
+and its `file_id` and chapters have to keep describing that copy.
+
+**Every finished download is its own file.** It leaves its isolation dir as
+`<id>.<token><ext>`. Two playlists that share a track download it at the same
+time, and neither may overwrite or delete the file the other is about to send.
 
 **A failure is classified once.** `classify()` turns a yt-dlp message into
 `UNAVAILABLE`, `GEO_BLOCKED`, `TRANSIENT` or `PERMANENT`, and everything
-downstream reads `.kind` rather than matching the text again.
+downstream reads `.kind` rather than matching the text again. `.timed_out` is
+decided there too, before proxy credentials are cut from the message: matching
+the redacted text can miss a timeout.
 
 **Progress edits are bounded to one in flight.** A slow Bot API piling up edit
 calls exhausted the HTTPX connection pool once and took the bot down. Every
@@ -115,10 +132,13 @@ updater tags on its own only when `master` holds nothing else unreleased.
 
 ## Measuring
 
-Every request logs one `request {json}` line with where its time and
-resources went (`src/telemetry.py`). Handlers open the event; the downloader
-and delivery add their phases to it through a context variable, so no
-interface carries it. [docs/LOOP.md](docs/LOOP.md) covers the benchmark that
+Every link, `/redownload` and `/refresh` logs one `request {json}` line with
+where its time and resources went (`src/telemetry.py`). The handler of the
+command opens the event, so a `/refresh` that ends up downloading is still a
+`refresh`. The downloader and delivery add their phases to it through a context
+variable, so no interface carries it. `/timestamps` logs none.
+`telemetry.capture()` collects the same event without logging it, for the
+benchmark. [docs/LOOP.md](docs/LOOP.md) covers the benchmark that
 runs a checkout on the production host and how a change is judged.
 
 ## Tests
