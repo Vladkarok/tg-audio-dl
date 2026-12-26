@@ -24,7 +24,7 @@ from src.bot.captions import (
     caption_title,
     parse_chapter_page_callback_data,
 )
-from src.bot.chapters import TrackChapters
+from src.bot.chapters import ChapterView, TrackChapters
 from src.bot.commands import help_lines
 from src.bot.delivery import Track, finish, send_chapter_index, send_track
 from src.bot.deps import deps
@@ -363,7 +363,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # no longer stored, attached to audio that was just replaced.
     async with _media_locks.hold(video_id):
         try:
-            await chapters_of.set_manual(video_id, chapters)
+            view = await chapters_of.set_manual(video_id, chapters)
         except Exception:
             logger.exception("Failed to store manual chapters for %s", video_id)
             await request.reply("❌ Could not save the timestamps. Please try again.")
@@ -378,8 +378,8 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 replied,
                 video_id=video_id,
                 title=display_title or video_id,
-                chapters=chapters,
-                paginate=settings.CHAPTER_PAGES_ENABLED,
+                chapters=view.chapters,
+                paginate=settings.CHAPTER_PAGES_ENABLED and view.pageable,
             )
             await request.reply(
                 f"✅ Added {len(chapters)} timestamps."
@@ -413,7 +413,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 parsed_url=parsed_url,
                 video_id=video_id,
                 display_title=display_title or video_id,
-                chapters=chapters,
+                view=view,
             )
 
 
@@ -481,7 +481,7 @@ async def _resend_cached_audio(
     parsed_url: ParsedURL | None,
     video_id: str,
     display_title: str,
-    chapters: Chapters | None,
+    view: ChapterView,
 ) -> None:
     """Resend already-cached audio with a freshly built caption.
 
@@ -497,7 +497,10 @@ async def _resend_cached_audio(
 
     d = deps(context)
     message = build_audio_message(
-        display_title, chapters, video_id, paginate=d.settings.CHAPTER_PAGES_ENABLED
+        display_title,
+        view.chapters,
+        video_id,
+        paginate=d.settings.CHAPTER_PAGES_ENABLED and view.pageable,
     )
     sent = await send_track(
         context.bot,
@@ -609,15 +612,13 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _edit_error(progress, f"❌ {_user_facing_error(exc)}")
             return
 
-        chapters_of = request.deps.chapters
-        final_chapters = await chapters_of.refresh_upstream(video_id, metadata.chapters)
+        # The stored upstream set is updated, but a hand-entered set still wins
+        # for display — /refresh must not undo /timestamps.
+        view = await request.deps.chapters.refresh(video_id, metadata.chapters)
 
         await progress.set_step(Step.PROCESSING, StepStatus.DONE)
 
         display_title = clean_title(metadata.title) or video_id
-        # Upstream chapters were refreshed above, but a hand-entered set still
-        # wins for display — /refresh must not undo /timestamps.
-        display_chapters = await chapters_of.displayed(video_id, final_chapters)
         await _resend_cached_audio(
             update,
             context,
@@ -625,7 +626,7 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             parsed_url=parsed_url,
             video_id=video_id,
             display_title=display_title,
-            chapters=display_chapters,
+            view=view,
         )
 
 
@@ -671,15 +672,13 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     chapters_of = request.deps.chapters
-    if await chapters_of.is_suppressed(video_id):
-        # Not "nothing stored": an editor said this track has none. Fetching
-        # metadata here would show the hidden upstream list and overwrite it.
+    view = await chapters_of.lookup(video_id)
+    if view.suppressed:
         await request.reply("No chapters found for this track.")
         return
-    chapters = await chapters_of.displayed(video_id)
     display_title = video_id
     metadata_checked = False
-    if not chapters:
+    if not view.chapters:
         status = await request.reply("Fetching chapter metadata...")
         try:
             metadata = await downloader.fetch_metadata(parsed_url)
@@ -688,13 +687,12 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         metadata_checked = True
         display_title = _usable_track_title(metadata.title, video_id) or video_id
-        chapters = metadata.chapters
-        if chapters:
-            await chapters_of.store_upstream(video_id, chapters)
+        if metadata.chapters:
+            view = await chapters_of.refresh(video_id, metadata.chapters)
         with contextlib.suppress(Exception):
             await status.delete()
 
-    if not chapters:
+    if not view.chapters:
         await request.reply("No chapters found for this track.")
         return
 
@@ -719,12 +717,16 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         else:
             display_title = _usable_track_title(metadata.title, video_id) or video_id
 
-    pages = build_chapter_pages(display_title, chapters)
+    pages = build_chapter_pages(display_title, view.chapters)
     if not pages:
         await request.reply(
             "These chapters do not fit in pages: the titles are too long or "
             "there are too many."
         )
+        return
+
+    if len(pages) > 1 and not view.pageable:
+        await request.reply("Could not save chapters for pagination. Please try again.")
         return
 
     markup = build_chapter_pages_markup(video_id, pages)
@@ -787,7 +789,7 @@ async def handle_chapter_page_callback(
     try:
         await query.answer()
 
-        chapters = await deps(context).chapters.displayed(video_id)
+        chapters = (await deps(context).chapters.lookup(video_id)).chapters
         title = caption_title(getattr(query.message, "caption", None)) or video_id
         pages = build_chapter_pages(title, chapters) if chapters else ()
         if not pages or page_index >= len(pages):
@@ -906,8 +908,10 @@ async def _process_url_inner(
         tags = read_tags(cached_path) if cached_path else AudioTags()
         tag_title, tag_artist = tags.title, tags.artist
         title = _usable_track_title(tag_title, video_id) or video_id
-        chapters = await d.chapters.displayed(video_id)
-        message = build_audio_message(title, chapters, video_id, paginate=paginate)
+        view = await d.chapters.lookup(video_id)
+        message = build_audio_message(
+            title, view.chapters, video_id, paginate=paginate and view.pageable
+        )
         await progress.set_step(Step.PROCESSING, StepStatus.DONE)
         sent = await send_track(
             context.bot,
@@ -1092,13 +1096,11 @@ async def _cache_and_upload_one(
         logger.exception("Cache put failed for video_id=%s", result.video_id)
 
     # Store chapters BEFORE sending: page buttons rebuild from the cache.
-    display_chapters, pageable = await TrackChapters(cache).record_download(
-        result.video_id, result.chapters
-    )
+    view = await TrackChapters(cache).record_download(result.video_id, result.chapters)
 
     title = clean_title(result.title) or result.video_id
     message = build_audio_message(
-        title, display_chapters, result.video_id, paginate=paginate and pageable
+        title, view.chapters, result.video_id, paginate=paginate and view.pageable
     )
     sent = await send_track(
         bot,

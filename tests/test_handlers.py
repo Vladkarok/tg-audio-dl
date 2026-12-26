@@ -2445,3 +2445,71 @@ class TestPlaylistCountsANoneSendAsAFailure:
 
         # As before the fix: each streamed callback uploads.
         assert context.bot.send_audio.await_count == 2
+
+
+class TestPageButtonsNeedStoredChapters:
+    """The buttons rebuild pages from the cache, so a failed store sends none."""
+
+    LONG = tuple((i * 60, f"Chapter {i} {'x' * 40}") for i in range(60))
+    SHORT = ((0, "Intro"), (60, "Main"))
+
+    async def _context(self, tmp_path, *, reported, stored=None, manual=None):
+        """A cached track whose upstream store fails from now on."""
+        cache = await _seeded_cache(tmp_path, file_id="FILE_ID", chapters=stored)
+        if manual is not None:
+            await cache.store_manual_chapters(_VID, manual)
+        cache.store_chapters = AsyncMock(side_effect=OSError("disk full"))
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+        context.bot_data["downloader"].fetch_metadata = AsyncMock(
+            return_value=TrackMetadata(video_id=_VID, title="Song", chapters=reported)
+        )
+        context.bot.send_audio = AsyncMock(return_value=_uploaded())
+        return context
+
+    async def test_refresh_sends_the_new_list_without_buttons(self, tmp_path):
+        context = await self._context(
+            tmp_path, reported=self.LONG, stored=((0, "Old"),)
+        )
+
+        await handle_refresh(make_update(text=f"/refresh {_TS_URL}"), context)
+
+        sent = context.bot.send_audio.await_args.kwargs
+        assert sent["reply_markup"] is None
+        # The whole list still arrives, as index messages under the audio.
+        index = [
+            c.kwargs["text"]
+            for c in context.bot.send_message.await_args_list
+            if c.kwargs.get("reply_to_message_id") == 5
+        ]
+        assert "Chapter 59" in index[-1]
+
+    async def test_refresh_keeps_the_buttons_of_a_manual_set(self, tmp_path):
+        manual = tuple((i * 60, f"Curated {i} {'x' * 40}") for i in range(60))
+        context = await self._context(tmp_path, reported=self.LONG, manual=manual)
+
+        await handle_refresh(make_update(text=f"/refresh {_TS_URL}"), context)
+
+        sent = context.bot.send_audio.await_args.kwargs
+        assert sent["reply_markup"] is not None
+        assert "Curated 0" in sent["caption"]
+
+    async def test_chapters_that_fit_one_page_are_sent_anyway(self, tmp_path):
+        context = await self._context(tmp_path, reported=self.SHORT)
+
+        await handle_chapters(make_update(text=f"/chapters {_TS_URL}"), context)
+
+        sent = context.bot.send_audio.await_args.kwargs
+        assert "Main" in sent["caption"]
+        assert sent["reply_markup"] is None
+
+    async def test_chapters_that_need_several_pages_are_refused(self, tmp_path):
+        context = await self._context(tmp_path, reported=self.LONG)
+        update = make_update(text=f"/chapters {_TS_URL}")
+
+        await handle_chapters(update, context)
+
+        context.bot.send_audio.assert_not_called()
+        update.message.reply_text.assert_awaited_with(
+            "Could not save chapters for pagination. Please try again."
+        )

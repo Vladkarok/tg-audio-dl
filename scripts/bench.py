@@ -215,14 +215,14 @@ async def _one_case(
             token = telemetry._current.set(resend)
             try:
                 # As the bot builds a cached track's message.
-                chapters, pageable = await TrackChapters(cache).record_download(
+                view = await TrackChapters(cache).record_download(
                     result.video_id, result.chapters
                 )
                 message = build_audio_message(
                     result.title,
-                    chapters,
+                    view.chapters,
                     result.video_id,
-                    paginate=settings.CHAPTER_PAGES_ENABLED and pageable,
+                    paginate=settings.CHAPTER_PAGES_ENABLED and view.pageable,
                 )
                 msg = await send_track(
                     bot,
