@@ -47,7 +47,7 @@ from src.bot.handlers import _cache_and_upload_one
 from src.cache.disk import DiskCache, cleanup_stale_tmp
 from src.config import Settings
 from src.downloader.client import AudioDownloader, DownloadError
-from src.downloader.url_parser import ParsedURL, extract_media_urls
+from src.downloader.url_parser import ParsedURL, Platform, extract_media_urls
 
 logger = logging.getLogger("bench")
 
@@ -128,6 +128,22 @@ def _parse_corpus(urls: list[str]) -> list[ParsedURL]:
     return parsed
 
 
+def _row(
+    parsed_url: ParsedURL, run: int, kind: str, measured: dict[str, Any]
+) -> dict[str, Any]:
+    """One result row, naming the track by its cache key and never by its URL.
+
+    A private SoundCloud link carries its access token in the path or the
+    query. yt-dlp quotes the URL in its errors, and ``retry_reason`` is cut to
+    a fixed length, so a search for the URL could miss a truncated copy: the
+    whole text is dropped for SoundCloud.
+    """
+    row = {"video_id": parsed_url.video_id, "run": run, "kind": kind, **measured}
+    if parsed_url.platform is Platform.SOUNDCLOUD and "retry_reason" in row:
+        row["retry_reason"] = "redacted"
+    return row
+
+
 def _bench_root(settings: Settings) -> Path:
     return settings.CACHE_DIR / ".bench"
 
@@ -159,12 +175,6 @@ async def _one_case(
     )
     (work / "tmp").mkdir()
     rows: list[dict[str, Any]] = []
-    # The canonical URL, not the corpus text, which may carry a token.
-    base = {
-        "url": parsed_url.canonical_url,
-        "run": run,
-        "video_id": parsed_url.video_id,
-    }
     try:
         # --- fresh: download, store, upload ----------------------------
         fresh = telemetry.RequestEvent(command="bench")
@@ -194,11 +204,11 @@ async def _one_case(
             result = None
         finally:
             telemetry._current.reset(token)
-        rows.append({**base, "kind": "fresh", **fresh.finish()})
+        rows.append(_row(parsed_url, run, "fresh", fresh.finish()))
 
         # The upload stored a file_id: time the path a cached track takes.
         if result is not None and not await cache.get_file_id(result.video_id):
-            rows.append({**base, "kind": "resend", "outcome": "no_file_id"})
+            rows.append(_row(parsed_url, run, "resend", {"outcome": "no_file_id"}))
         elif result is not None:
             await asyncio.sleep(_PAUSE_SECONDS)
             resend = telemetry.RequestEvent(command="bench")
@@ -233,7 +243,7 @@ async def _one_case(
                 resend.note("outcome", f"exception:{type(exc).__name__}")
             finally:
                 telemetry._current.reset(token)
-            rows.append({**base, "kind": "resend", **resend.finish()})
+            rows.append(_row(parsed_url, run, "resend", resend.finish()))
     finally:
         await _delete_sent(bot, chat_id)
         shutil.rmtree(work, ignore_errors=True)
