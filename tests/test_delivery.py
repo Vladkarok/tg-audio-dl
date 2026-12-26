@@ -9,10 +9,12 @@ import pytest
 from telegram.error import NetworkError
 
 from src.bot.captions import AudioMessage, build_audio_message
-from src.bot.delivery import Track, finish, send_track
+from src.bot.delivery import Track, finish, send_downloaded_track, send_track
 from src.bot.media import AudioTags
 from src.bot.progress import ProgressManager, Step, StepStatus
+from src.cache.base import EntryTooLargeError
 from src.cache.memory import InMemoryCache
+from src.downloader.client import DownloadResult
 
 VID = "abc123defgh"
 OVERFLOW = tuple((i * 60, "A" * 80) for i in range(15))  # tier 2: index follow-up
@@ -157,11 +159,11 @@ class TestWhichFileIsUploaded:
     ) -> None:
         # LRU can evict the file while a stale file_id send times out.
         cache = InMemoryCache()
-        await cache.store_file_id(VID, "STALE")
         current = tmp_path / "current" / f"{VID}.m4a"
         current.parent.mkdir()
         current.write_bytes(b"re-cached")
         await cache.put(VID, current)
+        await cache.store_file_id(VID, "STALE")  # after put, which drops it
         bot = _bot()
         upload_result = bot.send_audio.return_value
         bot.send_audio = AsyncMock(side_effect=[NetworkError("gone"), upload_result])
@@ -314,6 +316,156 @@ class TestChapterIndexFollowUps:
         )
 
         assert bot.send_message.await_args.kwargs["reply_to_message_id"] == 7
+
+
+class TestSendDownloadedTrack:
+    NEW = tuple((i * 60, f"New {i} {'x' * 40}") for i in range(60))
+    OLD = ((0, "Old"),)
+
+    def _result(self, tmp_path: Path, chapters=NEW) -> DownloadResult:
+        path = tmp_path / "download" / f"{VID}.token.m4a"
+        path.parent.mkdir()
+        path.write_bytes(b"new audio")
+        return DownloadResult(
+            file_path=path,
+            video_id=VID,
+            title="Song",
+            artist="Artist",
+            duration_seconds=3600,
+            thumbnail_url=None,
+            file_size_bytes=9,
+            chapters=chapters,
+        )
+
+    async def _cached_before(self, tmp_path: Path, manual=None) -> InMemoryCache:
+        """A cache holding an older copy of the track, with its sidecars."""
+        cache = InMemoryCache()
+        await cache.put(VID, _audio(tmp_path))
+        await cache.store_file_id(VID, "OLD_FILE_ID")
+        await cache.store_chapters(VID, self.OLD)
+        if manual is not None:
+            await cache.store_manual_chapters(VID, manual)
+        return cache
+
+    @staticmethod
+    def _refuses_to_store(cache: InMemoryCache) -> InMemoryCache:
+        cache.put = AsyncMock(side_effect=EntryTooLargeError(9, 1))  # type: ignore[method-assign]
+        return cache
+
+    async def test_it_is_cached_with_its_chapters_and_file_id(
+        self, tmp_path: Path
+    ) -> None:
+        cache = await self._cached_before(tmp_path)
+        result = self._result(tmp_path)
+        bot = _bot()
+
+        assert await send_downloaded_track(
+            bot, cache, chat_id=1, result=result, paginate=True
+        )
+
+        bot.send_audio.assert_awaited_once()  # the old file_id was not tried
+        sent = bot.send_audio.await_args.kwargs
+        assert sent["title"] == "Song"
+        assert sent["performer"] == "Artist"
+        assert sent["duration"] == 3600
+        assert "New 0" in sent["caption"]
+        assert sent["reply_markup"] is not None
+        assert await cache.get(VID) == result.file_path
+        assert await cache.get_chapters(VID) == self.NEW
+        assert await cache.get_file_id(VID) == "NEW_FILE_ID"
+
+    async def test_an_uncached_upload_leaves_the_older_entry_alone(
+        self, tmp_path: Path
+    ) -> None:
+        cache = self._refuses_to_store(await self._cached_before(tmp_path))
+        bot = _bot()
+        uploaded: list[bytes] = []
+
+        async def send_audio(**kwargs):
+            uploaded.append(Path(kwargs["audio"]).read_bytes())
+            return MagicMock(message_id=42, audio=MagicMock(file_id="NEW_FILE_ID"))
+
+        bot.send_audio = AsyncMock(side_effect=send_audio)
+
+        result = self._result(tmp_path)
+        assert await send_downloaded_track(
+            bot, cache, chat_id=1, result=result, paginate=True
+        )
+
+        assert not result.file_path.exists(), "uncached temp file must be cleaned up"
+        assert uploaded == [b"new audio"]
+        # The new list is not stored, so it goes out without page buttons.
+        assert bot.send_audio.await_args.kwargs["reply_markup"] is None
+        assert "New 59" in bot.send_message.await_args.kwargs["text"]
+        # What is stored still describes the audio that is stored.
+        old = await cache.get(VID)
+        assert old is not None and old.read_bytes() == b"fake audio"
+        assert await cache.get_file_id(VID) == "OLD_FILE_ID"
+        assert await cache.get_chapters(VID) == self.OLD
+
+    async def test_an_uncached_upload_cleans_up_even_when_send_fails(
+        self, tmp_path: Path
+    ) -> None:
+        cache = self._refuses_to_store(await self._cached_before(tmp_path))
+        bot = _bot()
+        bot.send_audio = AsyncMock(side_effect=RuntimeError("upload failed"))
+        result = self._result(tmp_path)
+
+        with pytest.raises(RuntimeError, match="upload failed"):
+            await send_downloaded_track(
+                bot, cache, chat_id=1, result=result, paginate=True
+            )
+
+        assert not result.file_path.exists()
+
+    async def test_an_uncached_upload_still_shows_the_manual_set(
+        self, tmp_path: Path
+    ) -> None:
+        manual = tuple((i * 60, f"Curated {i} {'x' * 40}") for i in range(60))
+        cache = self._refuses_to_store(await self._cached_before(tmp_path, manual))
+        bot = _bot()
+
+        await send_downloaded_track(
+            bot, cache, chat_id=1, result=self._result(tmp_path), paginate=True
+        )
+
+        sent = bot.send_audio.await_args.kwargs
+        assert "Curated 0" in sent["caption"]
+        assert sent["reply_markup"] is not None  # its pages are stored
+
+    async def test_a_failed_upload_leaves_nothing_of_the_replaced_audio(
+        self, tmp_path: Path
+    ) -> None:
+        """The next request must not resend the old file or caption."""
+        cache = await self._cached_before(tmp_path)
+        bot = _bot()
+        bot.send_audio = AsyncMock(side_effect=NetworkError("boom"))
+
+        with pytest.raises(NetworkError):
+            await send_downloaded_track(
+                bot,
+                cache,
+                chat_id=1,
+                result=self._result(tmp_path, chapters=None),
+                paginate=True,
+            )
+
+        stored = await cache.get(VID)
+        assert stored is not None and stored.read_bytes() == b"new audio"
+        assert await cache.get_file_id(VID) is None
+        assert await cache.get_chapters(VID) is None
+
+    async def test_a_file_that_is_gone_is_reported_not_raised(
+        self, tmp_path: Path
+    ) -> None:
+        result = self._result(tmp_path)
+        result.file_path.unlink()
+        bot = _bot()
+
+        assert not await send_downloaded_track(
+            bot, InMemoryCache(), chat_id=1, result=result, paginate=True
+        )
+        bot.send_audio.assert_not_called()
 
 
 class TestFinish:

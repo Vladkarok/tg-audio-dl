@@ -17,8 +17,16 @@ them afterwards.
 | Machine resources | `cpu_self_s` (Python), `cpu_children_s` (ffmpeg, deno), `peak_rss_mb` | `src/telemetry.py` |
 | Code quality | tests, suite time, coverage, ruff, mypy, LOC, functions over complexity 10 | `scripts/quality.py` |
 
-Every request the live bot serves logs the same event as one
-`request {json}` line, so real use is measured too.
+Every link, `/redownload` and `/refresh` the live bot serves logs the same event
+as one `request {json}` line, so real use is measured too. `command` names what
+the user sent, and `cache` records the cache outcome: `hit`, `miss` (including
+`/redownload`, which skips the lookup), or `stale` for an entry with nothing
+left to send, which is then downloaded.
+
+A bench run has two kinds of row. `fresh` is a download, the cache write and the
+upload. `resend` sends the same track again by its `file_id`. It skips what a
+real cached request also does (the file lookup, the tags, the lock, the progress
+message), so it is the floor for one, not the time a user waits.
 
 ## The tools
 
@@ -41,7 +49,13 @@ ssh kc-vprojects 'docker logs --since 168h youtube-download-bot-bot-1 2>&1' \
 ```
 
 The corpus is `bench/corpus.local.txt` (gitignored: the tracks actually used),
-else `bench/corpus.txt`. Results land in `bench/results/` (gitignored).
+else `bench/corpus.txt`. Results land in `bench/results/` (gitignored). A row
+names its track by `video_id` and never holds the link: a private SoundCloud
+link contains the secret that opens the track.
+
+`request_stats.py` gives medians for cache misses and hits, and times `/refresh`
+of a cached track on its own, because that asks yt-dlp for the metadata first.
+A `/refresh` that had to download is in the totals but in none of the medians.
 
 ## One iteration
 

@@ -31,12 +31,17 @@ class InMemoryCache(CacheBackend):
         return path if path is not None and path.exists() else None
 
     async def put(self, video_id: str, file_path: Path) -> Path:
-        """Record *file_path*. A missing file raises, like DiskCache's move."""
+        """Record *file_path* as fresh audio, dropping the old one's sidecars.
+
+        A missing file raises, like DiskCache's move.
+        """
         validate_cache_key(video_id)
         validate_audio_file(file_path)
         if not file_path.exists():
             raise FileNotFoundError(file_path)
         self._audio[video_id] = file_path
+        self._file_ids.pop(video_id, None)
+        self._chapters.pop(video_id, None)
         return file_path
 
     async def exists(self, video_id: str) -> bool:

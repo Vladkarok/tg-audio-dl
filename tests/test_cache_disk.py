@@ -1,13 +1,17 @@
 """Tests for src/cache/disk.py — Phase 3."""
 
 import asyncio
+import contextlib
+import errno
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from src.cache import disk as disk_module
 from src.cache.base import EntryTooLargeError
 from src.cache.disk import DiskCache
 from src.utils.media_files import InvalidCacheKeyError
@@ -678,6 +682,195 @@ class TestPutRemovesStaleExtension:
 # ---------------------------------------------------------------------------
 # Manual (hand-entered) chapters sidecar
 # ---------------------------------------------------------------------------
+
+
+class TestPutAcrossFilesystems:
+    """os.replace cannot cross devices, so put falls back to a copy."""
+
+    VID = "AAAAAAAAAAA"
+    CHAPTERS = ((0, "Old"),)
+
+    @pytest.fixture
+    async def cache(self, cache_dir: Path, tmp_path: Path, monkeypatch) -> DiskCache:
+        """A cache holding audio with every sidecar, on "another device"."""
+        cache = DiskCache(cache_dir, max_size_bytes=10**9)
+        old = tmp_path / "old.m4a"
+        old.write_bytes(b"old audio")
+        await cache.put(self.VID, old)
+        await cache.store_file_id(self.VID, "OLD_FILE_ID")
+        await cache.store_chapters(self.VID, self.CHAPTERS)
+        await cache.store_manual_chapters(self.VID, ())
+
+        real_replace = os.replace
+
+        def replace(src, dest):
+            if Path(src).parent != cache_dir:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            real_replace(src, dest)
+
+        monkeypatch.setattr("src.cache.disk.os.replace", replace)
+        monkeypatch.setattr("src.cache.disk.CHUNK_SIZE", 4)
+        return cache
+
+    @staticmethod
+    def _interrupt_the_second_write(monkeypatch, interrupt) -> None:
+        """Run *interrupt* instead of writing the copy's second chunk."""
+        real_open = disk_module.aiofiles.open
+
+        @contextlib.asynccontextmanager
+        async def interrupted_open(path, mode):
+            async with real_open(path, mode) as f:
+                if mode == "wb":
+                    real_write, writes = f.write, 0
+
+                    async def write(chunk):
+                        nonlocal writes
+                        writes += 1
+                        if writes == 2:
+                            await interrupt()
+                        return await real_write(chunk)
+
+                    f = SimpleNamespace(write=write)
+                yield f
+
+        monkeypatch.setattr("src.cache.disk.aiofiles.open", interrupted_open)
+
+    async def _assert_the_old_entry_is_whole(self, cache: DiskCache) -> None:
+        got = await cache.get(self.VID)
+        assert got is not None and got.read_bytes() == b"old audio"
+        assert await cache.get_file_id(self.VID) == "OLD_FILE_ID"
+        assert await cache.get_chapters(self.VID) == self.CHAPTERS
+        assert await cache.get_manual_chapters(self.VID) == ()
+        assert not list(cache.cache_dir.glob(".tmp-*"))
+
+    @pytest.mark.parametrize("ext", [".m4a", ".opus"])
+    async def test_the_copy_replaces_the_audio_and_its_sidecars(
+        self, cache: DiskCache, tmp_path: Path, ext: str
+    ) -> None:
+        src = tmp_path / f"new{ext}"
+        src.write_bytes(b"new audio, several chunks")
+
+        stored = await cache.put(self.VID, src)
+
+        assert stored == cache.cache_dir / f"{self.VID}{ext}"
+        assert stored.read_bytes() == b"new audio, several chunks"
+        assert not src.exists()
+        assert await cache.get_file_id(self.VID) is None
+        assert await cache.get_chapters(self.VID) is None
+        assert await cache.get_manual_chapters(self.VID) == ()
+        audio = {p for p in cache.cache_dir.iterdir() if p.suffix != ".json"}
+        assert audio == {stored}  # no temp copy, no old variant
+
+    async def test_a_copy_that_fails_midway_leaves_the_old_entry(
+        self, cache: DiskCache, tmp_path: Path, monkeypatch
+    ) -> None:
+        async def disk_full():
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        self._interrupt_the_second_write(monkeypatch, disk_full)
+        src = tmp_path / "new.m4a"
+        src.write_bytes(b"new audio")
+
+        with pytest.raises(OSError, match="No space left"):
+            await cache.put(self.VID, src)
+
+        assert src.read_bytes() == b"new audio", "the caller can still send it"
+        await self._assert_the_old_entry_is_whole(cache)
+
+    async def test_a_cancelled_copy_leaves_the_old_entry(
+        self, cache: DiskCache, tmp_path: Path, monkeypatch
+    ) -> None:
+        copying = asyncio.Event()
+
+        async def hang():
+            copying.set()
+            await asyncio.Event().wait()
+
+        self._interrupt_the_second_write(monkeypatch, hang)
+        src = tmp_path / "new.m4a"
+        src.write_bytes(b"new audio")
+
+        task = asyncio.create_task(cache.put(self.VID, src))
+        await copying.wait()
+        assert list(cache.cache_dir.glob(".tmp-*"))
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert src.read_bytes() == b"new audio"
+        await self._assert_the_old_entry_is_whole(cache)
+
+    async def test_lru_does_not_delete_an_active_cross_device_copy(
+        self, cache: DiskCache, tmp_path: Path, monkeypatch
+    ) -> None:
+        """An in-flight EXDEV staging file must not be counted or evicted by LRU."""
+        cache.max_size_bytes = 12
+        copying = asyncio.Event()
+        proceed = asyncio.Event()
+
+        async def pause():
+            copying.set()
+            await proceed.wait()
+
+        self._interrupt_the_second_write(monkeypatch, pause)
+        src = tmp_path / "new.m4a"
+        src.write_bytes(b"0123456789")
+
+        task = asyncio.create_task(cache.put(self.VID, src))
+        await copying.wait()
+        # Flush bytes to the staging file on disk so LRU would exceed the
+        # 12-byte budget (8 + 8 > 12) if active staging files were not excluded.
+        [staging] = cache.cache_dir.glob(".tmp-*")
+        staging.write_bytes(b"01234567")
+
+        other = cache.cache_dir / "other_src.m4a"
+        other.write_bytes(b"abcdefgh")
+        await cache.put("BBBBBBBBBBB", other)
+
+        proceed.set()
+        stored = await task
+        assert stored.read_bytes() == b"0123456789"
+
+
+class TestSidecarsWhenAudioIsStored:
+    VID = "AAAAAAAAAAA"
+
+    async def test_restore_keeps_them(self, tmp_path: Path) -> None:
+        """A backfill brings back the audio the sidecars already describe."""
+        cache = DiskCache(tmp_path / "cache", max_size_bytes=10**9)
+        await cache.store_file_id(self.VID, "FILE_ID")
+        await cache.store_chapters(self.VID, ((0, "Intro"),))
+        src = tmp_path / "from_s3.m4a"
+        src.write_bytes(b"audio")
+
+        stored = await cache.restore(self.VID, src)
+
+        assert stored.read_bytes() == b"audio"
+        assert await cache.get_file_id(self.VID) == "FILE_ID"
+        assert await cache.get_chapters(self.VID) == ((0, "Intro"),)
+
+    async def test_one_that_cannot_be_deleted_does_not_fail_the_put(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        """The audio has moved already: raising would lose it for the caller."""
+        cache = DiskCache(tmp_path / "cache", max_size_bytes=10**9)
+        await cache.store_file_id(self.VID, "FILE_ID")
+        await cache.store_chapters(self.VID, ((0, "Intro"),))
+        src = tmp_path / "new.m4a"
+        src.write_bytes(b"audio")
+        real_unlink = Path.unlink
+
+        def unlink(path: Path, missing_ok: bool = False) -> None:
+            if path.suffix == ".fid":
+                raise PermissionError(path)
+            real_unlink(path, missing_ok=missing_ok)
+
+        with patch.object(Path, "unlink", unlink):
+            stored = await cache.put(self.VID, src)
+
+        assert stored.read_bytes() == b"audio"
+        assert await cache.get_chapters(self.VID) is None, "the other one is gone"
+        assert "could not drop the old sidecars" in caplog.text
 
 
 class TestManualChapters:

@@ -6,18 +6,35 @@ import asyncio
 import json
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, mock_open, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from src import telemetry
 from src.bot.captions import AudioMessage
 from src.bot.delivery import Track, send_track
-from src.bot.handlers import handle_url
+from src.bot.handlers import (
+    _media_locks,
+    handle_redownload,
+    handle_refresh,
+    handle_timestamps,
+    handle_url,
+)
 from src.bot.media import AudioTags
 from src.cache.memory import InMemoryCache
-from src.downloader.client import DownloadError, FailureKind, _PhaseClock
-from tests.test_handlers import make_context, make_update
+from src.downloader.client import (
+    DownloadError,
+    FailureKind,
+    TrackMetadata,
+    _PhaseClock,
+)
+from tests.test_handlers import (  # noqa: F401 — the first two are autouse fixtures
+    _media_dir,
+    clear_rate_limit_state,
+    make_context,
+    make_download_result,
+    make_update,
+)
 
 
 def _events(caplog: pytest.LogCaptureFixture) -> list[dict]:
@@ -98,6 +115,37 @@ class TestTheEvent:
             telemetry.note("unserialisable", object())
 
         assert any("Could not log" in r.getMessage() for r in caplog.records)
+
+
+class TestCapture:
+    def test_the_event_is_current_inside_and_nothing_is_logged(self, events) -> None:
+        with telemetry.capture("bench", platform="youtube") as event:
+            assert telemetry.current() is event
+            telemetry.record("fetch", 1.0)
+
+        assert telemetry.current() is None
+        assert event.phases == {"fetch": 1.0}
+        assert event.fields == {"platform": "youtube", "outcome": "ok"}
+        assert events() == []
+
+    def test_the_outer_event_is_current_again_after_a_nested_one(self) -> None:
+        with telemetry.capture("outer") as outer:
+            with telemetry.capture("inner"):
+                telemetry.note("where", "inside")
+            assert telemetry.current() is outer
+            telemetry.note("where", "outside")
+
+        assert outer.fields["where"] == "outside"
+
+    @pytest.mark.parametrize("error", [ValueError, asyncio.CancelledError])
+    def test_an_escaping_exception_is_the_outcome(
+        self, error: type[BaseException]
+    ) -> None:
+        with pytest.raises(error), telemetry.capture("bench") as event:
+            raise error
+
+        assert event.fields["outcome"] == f"exception:{error.__name__}"
+        assert telemetry.current() is None
 
 
 class TestPhaseClock:
@@ -228,11 +276,7 @@ class TestDeliveryRecordsTheSendPath:
 
 class TestHandleUrlLogsOneEvent:
     async def test_a_cache_miss(self, events) -> None:
-        with (
-            patch("asyncio.sleep", new_callable=AsyncMock),
-            patch("pathlib.Path.open", mock_open(read_data=b"fake audio data")),
-        ):
-            await handle_url(make_update(), make_context())
+        await handle_url(make_update(), make_context())
 
         [event] = events()
         assert event["command"] == "url"
@@ -262,3 +306,169 @@ class TestHandleUrlLogsOneEvent:
         [event] = events()
         assert event["outcome"] == "no_tracks"
         assert event["tracks_sent"] == 0
+
+    async def test_a_cached_track_nobody_can_send_is_one_stale_event(
+        self, events
+    ) -> None:
+        cache = InMemoryCache()
+        context = make_context(cache=cache)
+
+        with patch.object(cache, "exists", AsyncMock(return_value=True)):
+            await handle_url(make_update(), context)
+
+        [event] = events()
+        assert event["command"] == "url"
+        assert event["cache"] == "stale"
+        assert event["tracks_sent"] == 1
+
+    async def test_an_unexpected_error_is_the_outcome(self, events) -> None:
+        cache = InMemoryCache()
+
+        with patch.object(cache, "exists", AsyncMock(side_effect=OSError)):
+            await handle_url(make_update(), make_context(cache=cache))
+
+        [event] = events()
+        assert event["outcome"] == "exception:OSError"
+
+
+_ID = "dQw4w9WgXcQ"
+_LINK = f"https://youtu.be/{_ID}"
+
+
+def _downloader(metadata: AsyncMock | None = None) -> MagicMock:
+    downloader = MagicMock()
+    downloader.download = AsyncMock(return_value=[make_download_result()])
+    downloader.fetch_metadata = metadata or AsyncMock(
+        return_value=TrackMetadata(
+            video_id=_ID, title="Song", chapters=None, duration_seconds=60
+        )
+    )
+    return downloader
+
+
+class TestEachCommandLogsItsOwnEvent:
+    async def test_redownload_waits_for_the_track_once(self, events) -> None:
+        waits: list[str] = []
+        record = telemetry.record
+
+        def spy(phase: str, seconds: float) -> None:
+            waits.append(phase)
+            record(phase, seconds)
+
+        with patch("src.bot.handlers.telemetry.record", spy):
+            await handle_redownload(
+                make_update(text=f"/redownload {_LINK}"), make_context()
+            )
+
+        [event] = events()
+        assert event["command"] == "redownload"
+        assert event["cache"] == "miss"
+        assert event["video_id"] == _ID
+        assert event["tracks_sent"] == 1
+        assert waits.count("lock_wait") == 1
+
+    async def test_redownload_counts_the_wait_before_the_eviction(self, events) -> None:
+        async with _media_locks.hold(_ID):
+            task = asyncio.create_task(
+                handle_redownload(
+                    make_update(text=f"/redownload {_LINK}"), make_context()
+                )
+            )
+            await asyncio.sleep(0.05)
+        await task
+
+        [event] = events()
+        assert event["phases"]["lock_wait"] >= 0.04
+
+    async def test_redownload_of_a_playlist_has_no_cache_field(self, events) -> None:
+        await handle_redownload(
+            make_update(
+                text="/redownload https://www.youtube.com/playlist?list=PL1234567890"
+            ),
+            make_context(),
+        )
+
+        [event] = events()
+        assert event["command"] == "redownload"
+        assert event["url_type"] == "playlist"
+        assert "cache" not in event
+
+    async def test_refresh_of_a_cached_track(self, events) -> None:
+        cache = InMemoryCache()
+        await cache.store_file_id(_ID, "FID")
+
+        with patch.object(cache, "exists", AsyncMock(return_value=True)):
+            await handle_refresh(
+                make_update(text=f"/refresh {_LINK}"),
+                make_context(cache=cache, downloader=_downloader()),
+            )
+
+        [event] = events()
+        assert event["command"] == "refresh"
+        assert event["cache"] == "hit"
+        assert event["outcome"] == "ok"
+        assert event["tracks_sent"] == 1
+        assert event["sent_by_file_id"] == 1
+
+    async def test_refresh_of_an_unknown_track(self, events) -> None:
+        await handle_refresh(
+            make_update(text=f"/refresh {_LINK}"),
+            make_context(cache=InMemoryCache(), downloader=_downloader()),
+        )
+
+        [event] = events()
+        assert event["command"] == "refresh"
+        assert event["cache"] == "miss"
+        assert event["tracks_sent"] == 1
+        assert "download" in event["phases"]
+
+    async def test_refresh_whose_metadata_fails(self, events) -> None:
+        cache = InMemoryCache()
+        failing = AsyncMock(
+            side_effect=DownloadError("gone", kind=FailureKind.UNAVAILABLE)
+        )
+
+        with patch.object(cache, "exists", AsyncMock(return_value=True)):
+            await handle_refresh(
+                make_update(text=f"/refresh {_LINK}"),
+                make_context(cache=cache, downloader=_downloader(failing)),
+            )
+
+        [event] = events()
+        assert event["command"] == "refresh"
+        assert event["cache"] == "hit"
+        assert event["outcome"] == "download_error:unavailable"
+        assert "tracks_sent" not in event
+
+    async def test_refresh_that_finds_nothing_to_send(self, events) -> None:
+        cache = InMemoryCache()
+
+        with patch.object(cache, "exists", AsyncMock(return_value=True)):
+            await handle_refresh(
+                make_update(text=f"/refresh {_LINK}"),
+                make_context(cache=cache, downloader=_downloader()),
+            )
+
+        [event] = events()
+        assert event["command"] == "refresh"
+        assert event["cache"] == "stale"
+        assert event["outcome"] == "ok"
+        assert event["tracks_sent"] == 1
+        assert "download" in event["phases"]
+
+    async def test_a_download_timestamps_falls_back_to_logs_nothing(
+        self, events
+    ) -> None:
+        """Counted as a "url" request it would look like a link someone sent."""
+        cache = InMemoryCache()
+        context = make_context(cache=cache, downloader=_downloader())
+        context.bot_data["settings"].TIMESTAMP_EDITOR_IDS = [12345]
+        update = make_update(
+            user_id=12345, text=f"/timestamps {_LINK}\n00:00 Intro\n00:30 Song"
+        )
+
+        with patch.object(cache, "exists", AsyncMock(return_value=True)):
+            await handle_timestamps(update, context)
+
+        context.bot_data["downloader"].download.assert_awaited_once()
+        assert events() == []

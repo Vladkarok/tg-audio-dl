@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import time
+import uuid
 from pathlib import Path
 
 import aiofiles
@@ -33,7 +34,7 @@ _FILE_ID_RE = re.compile(r"^[A-Za-z0-9_\-.=]{1,512}$")
 # re-fetched from yt-dlp at any time, but hand-entered ones cannot be recovered
 # from anywhere, so they outlive the audio and are reused when it is downloaded
 # again. They are removed only by an explicit evict() (i.e. /redownload).
-# evict_audio() and LRU eviction drop exactly these.
+# evict_audio(), LRU eviction and a put of fresh audio drop exactly these.
 _SIDECAR_SUFFIXES = frozenset((".fid", ".chapters.json"))
 
 # Schema version of the manual chapters sidecar envelope.
@@ -55,6 +56,11 @@ class DiskCache(CacheBackend):
         self._cache_root = cache_dir.resolve()
         self.max_size_bytes = max_size_bytes
         self._lock = asyncio.Lock()
+        # Cross-device staging files currently being written, kept out of
+        # _list_audio_files so LRU cannot count or delete an active copy.
+        # Orphaned staging files from an earlier crash are not in this set
+        # and are still reaped by LRU.
+        self._staging: set[Path] = set()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -105,7 +111,9 @@ class DiskCache(CacheBackend):
             return []
         result: list[Path] = []
         for ext in AUDIO_EXTENSIONS:
-            result.extend(self.cache_dir.glob(f"*{ext}"))
+            result.extend(
+                p for p in self.cache_dir.glob(f"*{ext}") if p not in self._staging
+            )
         return result
 
     # ------------------------------------------------------------------
@@ -123,6 +131,18 @@ class DiskCache(CacheBackend):
         return path
 
     async def put(self, video_id: str, file_path: Path) -> Path:
+        """Store fresh audio, dropping the sidecars of whatever it replaces."""
+        return await self._store(video_id, file_path, fresh=True)
+
+    async def restore(self, video_id: str, file_path: Path) -> Path:
+        """Store another copy of the audio this cache already knew.
+
+        For CompositeCache's backfill from S3. The sidecars still on disk
+        describe this same audio, so unlike put it leaves them alone.
+        """
+        return await self._store(video_id, file_path, fresh=False)
+
+    async def _store(self, video_id: str, file_path: Path, *, fresh: bool) -> Path:
         """Move or copy *file_path* into cache; trigger LRU eviction if needed.
 
         The returned path preserves the extension of *file_path*, and it
@@ -153,22 +173,21 @@ class DiskCache(CacheBackend):
         except OSError as exc:
             if exc.errno != errno.EXDEV:
                 raise
-            try:
-                async with (
-                    aiofiles.open(file_path, "rb") as src_f,
-                    aiofiles.open(dest, "wb") as dst_f,
-                ):
-                    while chunk := await src_f.read(CHUNK_SIZE):
-                        await dst_f.write(chunk)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    dest.unlink()
-                raise
-            # Remove source to complete the cross-device "move"
-            with contextlib.suppress(OSError):
-                file_path.unlink()
+            await self._copy_into_place(file_path, dest)
 
-        # New file is safely in place — now remove the stale variant
+        # The new file is in place. No await until its old sidecars are gone,
+        # so nobody can read them as if they belonged to it.
+        if fresh:
+            try:
+                self._drop_sidecars(video_id)
+            except OSError:
+                logger.warning(
+                    "DiskCache: could not drop the old sidecars of %s",
+                    video_id,
+                    exc_info=True,
+                )
+
+        # Now the stale variant can go too.
         if stale is not None:
             with contextlib.suppress(OSError):
                 stale.unlink()
@@ -190,10 +209,36 @@ class DiskCache(CacheBackend):
                 exc_info=True,
             )
         if not dest.exists():
-            # Only another put's eviction, landing while a cross-device copy
-            # was awaiting, can get here.
+            # Only another put's eviction, landing while this one waited for
+            # its turn to evict, can get here.
             raise FileNotFoundError(f"{dest} was evicted while it was stored")
         return dest
+
+    async def _copy_into_place(self, file_path: Path, dest: Path) -> None:
+        """Move *file_path* to *dest* across filesystems.
+
+        The copy goes to a temp file first, so an interrupted one never
+        truncates the audio already at *dest*. The temp file keeps the audio
+        suffix: one left by a crash counts towards the budget, and LRU evicts it.
+        """
+        tmp = self.cache_dir / f".tmp-{dest.stem}-{uuid.uuid4().hex}{dest.suffix}"
+        self._staging.add(tmp)
+        try:
+            async with (
+                aiofiles.open(file_path, "rb") as src_f,
+                aiofiles.open(tmp, "wb") as dst_f,
+            ):
+                while chunk := await src_f.read(CHUNK_SIZE):
+                    await dst_f.write(chunk)
+            os.replace(tmp, dest)
+        except BaseException:  # cancellation included
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
+        finally:
+            self._staging.discard(tmp)
+        with contextlib.suppress(OSError):
+            file_path.unlink()
 
     async def exists(self, video_id: str) -> bool:
         validate_cache_key(video_id)
@@ -226,9 +271,19 @@ class DiskCache(CacheBackend):
         self._drop_sidecars(video_id)
 
     def _drop_sidecars(self, video_id: str) -> None:
+        """Delete the sidecars that go with the audio.
+
+        One that cannot be deleted does not keep the others: every one is
+        tried, then the last failure is raised.
+        """
+        failure: OSError | None = None
         for suffix in _SIDECAR_SUFFIXES:
-            with contextlib.suppress(FileNotFoundError):
-                (self.cache_dir / f"{video_id}{suffix}").unlink()
+            try:
+                (self.cache_dir / f"{video_id}{suffix}").unlink(missing_ok=True)
+            except OSError as exc:
+                failure = exc
+        if failure is not None:
+            raise failure
 
     async def probe(self) -> None:
         """Nothing to check: the directory is created on the first write."""

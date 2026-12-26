@@ -210,6 +210,54 @@ class TestRedactedStorage:
         assert "403" not in str(error)
 
 
+class TestTimedOut:
+    """Whether the time ran out, read from the text before it is redacted."""
+
+    TIMEOUT = "Unable to download webpage: The read operation timed out"
+
+    @pytest.mark.parametrize("build", [failure_from, unexpected_failure])
+    @pytest.mark.parametrize("secret", ["timed", "out", "timed out"])
+    def test_redaction_does_not_hide_a_timeout(self, build, secret: str) -> None:
+        error = build(
+            self.TIMEOUT,
+            context="x",
+            redact=lambda text: text.replace(secret, "<redacted>"),
+        )
+        assert "timed out" not in str(error)
+        assert error.timed_out is True
+
+    @pytest.mark.parametrize("build", [failure_from, unexpected_failure])
+    def test_redaction_does_not_invent_a_timeout(self, build) -> None:
+        error = build(
+            "Requested format is not available",
+            context="x",
+            redact=lambda text: text.replace("format", "timed out"),
+        )
+        assert "timed out" in str(error)
+        assert error.timed_out is False
+
+    @pytest.mark.parametrize(
+        ("message", "kind"),
+        [
+            (TIMEOUT, FailureKind.PERMANENT),
+            ("HTTPSConnectionPool: Read timed out.", FailureKind.TRANSIENT),
+            ("Private video (timed out)", FailureKind.UNAVAILABLE),
+            ("geo-restricted (timed out)", FailureKind.GEO_BLOCKED),
+        ],
+    )
+    def test_the_kind_is_decided_on_its_own(
+        self, message: str, kind: FailureKind
+    ) -> None:
+        error = failure_from(message, context="x")
+        assert error.timed_out is True
+        assert error.kind is kind
+
+    def test_an_error_is_not_a_timeout_unless_it_says_so(self) -> None:
+        assert DownloadError("timed out").timed_out is False
+        assert DownloadError("x", timed_out=True).timed_out is True
+        assert FileTooLargeError(10, 5).timed_out is False
+
+
 class TestKindDefaults:
     def test_a_bare_download_error_is_permanent(self) -> None:
         assert DownloadError("boom").kind is FailureKind.PERMANENT
