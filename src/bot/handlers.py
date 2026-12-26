@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections import Counter
 from pathlib import Path
 
 from telegram import Message, Update
@@ -968,16 +969,18 @@ async def _process_url_inner(
         # streams each track as it finishes downloading, and the downloader
         # swallows an exception from that callback so one bad track does not
         # stop the rest; counting a track before its upload ran would report
-        # success for a track the user never got.
-        sent_ids: set[str] = set()
-        failed_ids: list[str] = []
+        # success for a track the user never got. Counted per occurrence, not
+        # per video id: a playlist may list one video twice, and each is sent.
+        sent_count = 0
+        failed_count = 0
+        # How many times each finished file was streamed.
+        streamed: Counter[Path] = Counter()
         # A playlist uploads each track from inside the download call; that
         # time is the upload's, not the download's.
         streamed_upload_s = 0.0
 
-        async def upload(result: DownloadResult) -> None:
-            nonlocal streamed_upload_s
-            started = time.monotonic()
+        async def deliver(result: DownloadResult) -> None:
+            nonlocal sent_count, failed_count
             try:
                 await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
                 sent = await send_downloaded_track(
@@ -991,11 +994,17 @@ async def _process_url_inner(
             except Exception:
                 logger.exception("Could not send %s", result.video_id)
                 sent = False
-            streamed_upload_s += time.monotonic() - started
             if sent:
-                sent_ids.add(result.video_id)
+                sent_count += 1
             else:
-                failed_ids.append(result.video_id)
+                failed_count += 1
+
+        async def on_track_ready(result: DownloadResult) -> None:
+            nonlocal streamed_upload_s
+            streamed[result.file_path] += 1
+            started = time.monotonic()
+            await deliver(result)
+            streamed_upload_s += time.monotonic() - started
 
         async def on_track_start(idx: int, total: int, title: str) -> None:
             await progress.set_playlist_context(
@@ -1010,7 +1019,7 @@ async def _process_url_inner(
                 progress_callback=on_progress,
                 max_tracks=settings.PLAYLIST_MAX_TRACKS,
                 track_start_callback=on_track_start if is_playlist else None,
-                track_ready_callback=upload if is_playlist else None,
+                track_ready_callback=on_track_ready if is_playlist else None,
             )
         finally:
             telemetry.record(
@@ -1041,25 +1050,25 @@ async def _process_url_inner(
 
     # Upload whatever was not already streamed (a single track, or a playlist
     # track whose callback never ran). A track streamed and failed is not
-    # retried here; a playlist that lists one video twice still sends it twice,
-    # because each streamed callback uploads.
-    seen = sent_ids | set(failed_ids)
+    # retried here.
     for result in results:
-        if result.video_id not in seen:
-            await upload(result)
+        if streamed[result.file_path]:
+            streamed[result.file_path] -= 1
+            continue
+        await deliver(result)
 
-    telemetry.note("tracks_sent", len(sent_ids))
+    telemetry.note("tracks_sent", sent_count)
     if not results:
         telemetry.note("outcome", "no_tracks")
     telemetry.note("downloaded_bytes", sum(r.file_size_bytes for r in results))
     telemetry.note("audio_s", sum(r.duration_seconds or 0 for r in results) or None)
-    if failed_ids:
-        telemetry.note("outcome", f"send_failed:{len(failed_ids)}")
-        attempted = len(sent_ids) + len(failed_ids)
+    if failed_count:
+        telemetry.note("outcome", f"send_failed:{failed_count}")
+        attempted = sent_count + failed_count
         await progress.set_step(
             Step.UPLOADING,
             StepStatus.ERROR,
-            f"{len(failed_ids)} of {attempted} tracks could not be sent"
+            f"{failed_count} of {attempted} tracks could not be sent"
             if attempted > 1
             else "The track could not be sent",
         )
