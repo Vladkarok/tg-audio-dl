@@ -495,11 +495,11 @@ def _player_js_could_help(exc: DownloadError) -> bool:
     Not a geo block (the IP decides that), a file too large, or a timeout,
     which would only double the wait.
     """
-    if isinstance(exc, FileTooLargeError) or isinstance(exc.__cause__, TimeoutError):
-        return False
-    if "timed out" in str(exc).lower():  # yt-dlp's own socket timeout
-        return False
-    return exc.kind is not FailureKind.GEO_BLOCKED
+    return (
+        not isinstance(exc, FileTooLargeError)
+        and not exc.timed_out
+        and exc.kind is not FailureKind.GEO_BLOCKED
+    )
 
 
 def _retry_with_player_js_now(exc: DownloadError, *, last_chance: bool) -> bool:
@@ -710,7 +710,8 @@ class AudioDownloader:
             )
         except TimeoutError as exc:
             raise DownloadError(
-                f"Metadata fetch timed out after {self._download_timeout}s"
+                f"Metadata fetch timed out after {self._download_timeout}s",
+                timed_out=True,
             ) from exc
 
     def _route_for(self, url: str) -> _Route:
@@ -953,7 +954,8 @@ class AudioDownloader:
                 )
             except TimeoutError as exc:
                 raise DownloadError(
-                    f"Download timed out after {self._download_timeout}s"
+                    f"Download timed out after {self._download_timeout}s",
+                    timed_out=True,
                 ) from exc
             finally:
                 clock.report()
@@ -1004,7 +1006,9 @@ class AudioDownloader:
                 timeout=self._download_timeout,
             )
         except TimeoutError as exc:
-            raise DownloadError("Timed out fetching playlist metadata") from exc
+            raise DownloadError(
+                "Timed out fetching playlist metadata", timed_out=True
+            ) from exc
 
         raw_entries = info.get("entries") or []
         entries: list[tuple[str, str]] = []

@@ -1106,11 +1106,27 @@ class TestDownloadTimeout:
 
         with (
             patch("src.downloader.client.yt_dlp.YoutubeDL", return_value=mock_ydl),
-            pytest.raises(DownloadError, match="timed out"),
+            pytest.raises(DownloadError, match="timed out") as excinfo,
         ):
             await downloader.download(_make_parsed_single())
 
+        assert excinfo.value.timed_out is True
         assert set(tmp_path.iterdir()) == finished
+
+    async def test_a_metadata_timeout_is_not_tried_again(self, tmp_path: Path) -> None:
+        downloader = AudioDownloader(
+            tmp_path, max_file_size_bytes=10**9, download_timeout=1
+        )
+
+        with (
+            _ytdlp(FakeYtdlp(FAKE_SINGLE_INFO)),
+            telemetry.request("test") as event,
+            pytest.raises(DownloadError, match="timed out") as excinfo,
+        ):
+            await downloader.fetch_metadata(_make_parsed_single())
+
+        assert excinfo.value.timed_out is True
+        assert "player_js_fallback" not in event.fields
 
     async def test_playlist_download_timeout_raises(self, tmp_path: Path) -> None:
         """A playlist flat metadata fetch that exceeds timeout raises DownloadError."""
@@ -1132,9 +1148,11 @@ class TestDownloadTimeout:
 
         with (
             patch("src.downloader.client.yt_dlp.YoutubeDL", return_value=mock_ydl),
-            pytest.raises(DownloadError, match="[Tt]imed out"),
+            pytest.raises(DownloadError, match="[Tt]imed out") as excinfo,
         ):
             await downloader.download(_make_parsed_playlist())
+
+        assert excinfo.value.timed_out is True
 
     async def test_socket_timeout_set_in_ydl_opts(self, tmp_path: Path) -> None:
         """socket_timeout is passed to yt-dlp options."""
@@ -2692,6 +2710,30 @@ class TestPlayerJsFallback:
         )
 
         assert len(seen) == 1
+
+    @pytest.mark.parametrize("password", ["hunter2", "timed", "out"])
+    @pytest.mark.parametrize("call", ["download", "fetch_metadata"])
+    async def test_a_socket_timeout_is_seen_through_the_redaction(
+        self, tmp_path: Path, call: str, password: str
+    ) -> None:
+        """A proxy password of "out" is cut from the text that says "timed out"."""
+        ytdlp = FakeYtdlp(
+            self._error(
+                "ERROR: Unable to download webpage: The read operation timed out"
+            )
+        )
+        downloader = AudioDownloader(
+            download_dir=tmp_path,
+            max_file_size_bytes=10**9,
+            proxy_url=f"http://user:{password}@proxy.example:8080",
+        )
+
+        with _ytdlp(ytdlp), pytest.raises(DownloadError) as excinfo:
+            await getattr(downloader, call)(_make_parsed_single())
+
+        assert excinfo.value.timed_out is True
+        assert ("timed out" in str(excinfo.value)) == (password == "hunter2")
+        assert len(ytdlp.calls) == 1
 
     async def test_unavailable_is_checked_with_the_player_js_once(
         self, tmp_path: Path, no_real_retry_delays
