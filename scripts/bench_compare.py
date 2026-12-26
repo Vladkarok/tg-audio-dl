@@ -43,6 +43,7 @@ def _get(run: dict[str, Any], path: str) -> float | None:
 def _groups(doc: dict[str, Any]) -> dict[tuple[str, str], list[dict[str, Any]]]:
     groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for run in doc["runs"]:
+        # Results from before the URL was left out of the rows may have only it.
         name = run.get("video_id") or run["url"]
         groups[(name, run["kind"])].append(run)
     return groups

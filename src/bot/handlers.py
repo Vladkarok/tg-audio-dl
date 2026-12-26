@@ -9,9 +9,11 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections import Counter
+from collections.abc import AsyncIterator
 from pathlib import Path
 
-from telegram import Bot, Message, Update
+from telegram import Message, Update
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
@@ -24,9 +26,15 @@ from src.bot.captions import (
     caption_title,
     parse_chapter_page_callback_data,
 )
-from src.bot.chapters import TrackChapters
+from src.bot.chapters import ChapterView
 from src.bot.commands import help_lines
-from src.bot.delivery import Track, finish, send_chapter_index, send_track
+from src.bot.delivery import (
+    Track,
+    finish,
+    send_chapter_index,
+    send_downloaded_track,
+    send_track,
+)
 from src.bot.deps import deps
 from src.bot.guard import admit, is_allowed
 from src.bot.media import AudioTags, read_tags
@@ -81,6 +89,39 @@ _chapter_page_edit_locks: dict[tuple[int, int], asyncio.Lock] = {}
 # already holds a track may call anything that takes it again. Playlists have no
 # single cache key and are not deduplicated.
 _media_locks = KeyedLock(reentrant=True)
+
+
+@contextlib.asynccontextmanager
+async def _hold_track(video_id: str | None) -> AsyncIterator[None]:
+    """Hold the media lock of *video_id*, recording how long that took.
+
+    Another request for the same track holds it while it downloads. Nothing to
+    hold for None (a playlist, a short link), and nothing to wait for when this
+    task already holds the track.
+    """
+    if video_id is None or _media_locks.is_held_by_current_task(video_id):
+        yield
+        return
+    waiting_since = time.monotonic()
+    async with _media_locks.hold(video_id):
+        telemetry.record("lock_wait", time.monotonic() - waiting_since)
+        yield
+
+
+def _request_telemetry(
+    command: str, parsed_url: ParsedURL
+) -> contextlib.AbstractContextManager[telemetry.RequestEvent]:
+    """Open the one event a command logs, whatever path it ends up taking.
+
+    Opened inside ``request.progress()``, which suppresses what escapes it, so
+    an unexpected exception is still recorded as the outcome.
+    """
+    return telemetry.request(
+        command,
+        platform=parsed_url.platform.value,
+        url_type=parsed_url.url_type.name.lower(),
+        video_id=parsed_url.video_id,
+    )
 
 
 async def _evict_for_redownload(cache: CacheBackend, video_id: str) -> None:
@@ -165,7 +206,8 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not await request.take_rate_slot():
         return
     async with request.progress("handle_url") as progress:
-        await _process_url(update, context, progress, parsed_url)
+        with _request_telemetry("url", parsed_url):
+            await _process_url(update, context, progress, parsed_url)
 
 
 # ---------------------------------------------------------------------------
@@ -198,19 +240,17 @@ async def handle_redownload(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     cache = request.deps.cache
     video_id = parsed_url.video_id
     async with request.progress("handle_redownload") as progress:
-        if video_id:
+        with _request_telemetry("redownload", parsed_url):
             # Hold the track across evict + redownload, so the eviction cannot
             # land between a concurrent request's cache check and its upload.
-            async with _media_locks.hold(video_id):
-                await _evict_for_redownload(cache, video_id)
+            async with _hold_track(video_id):
+                # Playlists have no top-level cache key: nothing to evict.
+                if video_id is not None:
+                    await _evict_for_redownload(cache, video_id)
+                    telemetry.note("cache", "miss")
                 await _process_url(
-                    update, context, progress, parsed_url, force_redownload=True
+                    update, context, progress, parsed_url, skip_cache_lookup=True
                 )
-        else:
-            # Playlists have no top-level cache key: nothing to evict, no dedup.
-            await _process_url(
-                update, context, progress, parsed_url, force_redownload=True
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +403,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # no longer stored, attached to audio that was just replaced.
     async with _media_locks.hold(video_id):
         try:
-            await chapters_of.set_manual(video_id, chapters)
+            view = await chapters_of.set_manual(video_id, chapters)
         except Exception:
             logger.exception("Failed to store manual chapters for %s", video_id)
             await request.reply("❌ Could not save the timestamps. Please try again.")
@@ -378,8 +418,8 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 replied,
                 video_id=video_id,
                 title=display_title or video_id,
-                chapters=chapters,
-                paginate=settings.CHAPTER_PAGES_ENABLED,
+                chapters=view.chapters,
+                paginate=settings.CHAPTER_PAGES_ENABLED and view.pageable,
             )
             await request.reply(
                 f"✅ Added {len(chapters)} timestamps."
@@ -413,7 +453,7 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 parsed_url=parsed_url,
                 video_id=video_id,
                 display_title=display_title or video_id,
-                chapters=chapters,
+                view=view,
             )
 
 
@@ -481,7 +521,7 @@ async def _resend_cached_audio(
     parsed_url: ParsedURL | None,
     video_id: str,
     display_title: str,
-    chapters: Chapters | None,
+    view: ChapterView,
 ) -> None:
     """Resend already-cached audio with a freshly built caption.
 
@@ -497,7 +537,10 @@ async def _resend_cached_audio(
 
     d = deps(context)
     message = build_audio_message(
-        display_title, chapters, video_id, paginate=d.settings.CHAPTER_PAGES_ENABLED
+        display_title,
+        view.chapters,
+        video_id,
+        paginate=d.settings.CHAPTER_PAGES_ENABLED and view.pageable,
     )
     sent = await send_track(
         context.bot,
@@ -508,6 +551,7 @@ async def _resend_cached_audio(
         progress=progress,
     )
     if sent is not None:
+        telemetry.note("tracks_sent", 1)
         await finish(progress)
         return
 
@@ -519,6 +563,7 @@ async def _resend_cached_audio(
         "falling through to fresh download",
         video_id,
     )
+    telemetry.note("cache", "stale")
     await _reset_after_failed_send(progress)
     if parsed_url is None:
         await progress.set_step(
@@ -527,7 +572,7 @@ async def _resend_cached_audio(
             "The cached copy is gone — send the link to download it again",
         )
         return
-    await _process_url(update, context, progress, parsed_url, force_redownload=True)
+    await _process_url(update, context, progress, parsed_url, skip_cache_lookup=True)
 
 
 async def _reset_after_failed_send(progress: ProgressManager) -> None:
@@ -582,51 +627,57 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     video_id = parsed_url.video_id
 
     async with request.progress("handle_refresh") as progress:
-        # --- Cache miss → full download (no silent no-op) ----------------
-        # parsed_url.video_id is None for on.soundcloud.com short URLs; we
-        # can't key the cache without resolving the slug first. Falling
-        # through to a full download is suboptimal (it re-downloads audio
-        # that may already be cached under the resolved sc_slug) but still
-        # correct — the user gets the track they asked to refresh. Users who
-        # want the cheap metadata-only path should paste the canonical URL.
-        if not video_id or not await cache.exists(video_id):
-            await _process_url(update, context, progress, parsed_url)
-            return
+        with _request_telemetry("refresh", parsed_url):
+            async with _hold_track(video_id):
+                # --- Cache miss → full download (no silent no-op) ----------------
+                # parsed_url.video_id is None for on.soundcloud.com short URLs; we
+                # can't key the cache without resolving the slug first. Falling
+                # through to a full download is suboptimal (it re-downloads audio
+                # that may already be cached under the resolved sc_slug) but still
+                # correct — the user gets the track they asked to refresh. Users who
+                # want the cheap metadata-only path should paste the canonical URL.
+                if not video_id or not await cache.exists(video_id):
+                    await _process_url(update, context, progress, parsed_url)
+                    return
 
-        # --- Cache hit → metadata-only refresh ---------------------------
-        # The audio file is already cached; only upstream metadata is fetched.
-        # Keep this out of the DOWNLOADING step so the progress UI does not
-        # imply that the audio is being downloaded again.
-        await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
-        await progress.set_step(
-            Step.PROCESSING, StepStatus.ACTIVE, "Fetching metadata…"
-        )
-        try:
-            metadata = await downloader.fetch_metadata(parsed_url)
-        except (VideoUnavailableError, DownloadError) as exc:
-            logger.info("Refresh metadata fetch failed for %s", video_id, exc_info=True)
-            await progress.set_step(Step.PROCESSING, StepStatus.ERROR)
-            await _edit_error(progress, f"❌ {_user_facing_error(exc)}")
-            return
+                # --- Cache hit → metadata-only refresh ---------------------------
+                # The audio file is already cached; only upstream metadata is fetched.
+                # Keep this out of the DOWNLOADING step so the progress UI does not
+                # imply that the audio is being downloaded again.
+                telemetry.note("cache", "hit")
+                await progress.set_step(
+                    Step.DOWNLOADING, StepStatus.DONE, "Found in cache"
+                )
+                await progress.set_step(
+                    Step.PROCESSING, StepStatus.ACTIVE, "Fetching metadata…"
+                )
+                try:
+                    metadata = await downloader.fetch_metadata(parsed_url)
+                except (VideoUnavailableError, DownloadError) as exc:
+                    telemetry.note("outcome", f"download_error:{exc.kind.value}")
+                    logger.info(
+                        "Refresh metadata fetch failed for %s", video_id, exc_info=True
+                    )
+                    await progress.set_step(Step.PROCESSING, StepStatus.ERROR)
+                    await _edit_error(progress, f"❌ {_user_facing_error(exc)}")
+                    return
 
-        chapters_of = request.deps.chapters
-        final_chapters = await chapters_of.refresh_upstream(video_id, metadata.chapters)
+                # The stored upstream set is updated, but a hand-entered set still wins
+                # for display — /refresh must not undo /timestamps.
+                view = await request.deps.chapters.refresh(video_id, metadata.chapters)
 
-        await progress.set_step(Step.PROCESSING, StepStatus.DONE)
+                await progress.set_step(Step.PROCESSING, StepStatus.DONE)
 
-        display_title = clean_title(metadata.title) or video_id
-        # Upstream chapters were refreshed above, but a hand-entered set still
-        # wins for display — /refresh must not undo /timestamps.
-        display_chapters = await chapters_of.displayed(video_id, final_chapters)
-        await _resend_cached_audio(
-            update,
-            context,
-            progress,
-            parsed_url=parsed_url,
-            video_id=video_id,
-            display_title=display_title,
-            chapters=display_chapters,
-        )
+                display_title = clean_title(metadata.title) or video_id
+                await _resend_cached_audio(
+                    update,
+                    context,
+                    progress,
+                    parsed_url=parsed_url,
+                    video_id=video_id,
+                    display_title=display_title,
+                    view=view,
+                )
 
 
 _CHAPTERS_USAGE = (
@@ -671,15 +722,13 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     chapters_of = request.deps.chapters
-    if await chapters_of.is_suppressed(video_id):
-        # Not "nothing stored": an editor said this track has none. Fetching
-        # metadata here would show the hidden upstream list and overwrite it.
+    view = await chapters_of.lookup(video_id)
+    if view.suppressed:
         await request.reply("No chapters found for this track.")
         return
-    chapters = await chapters_of.displayed(video_id)
     display_title = video_id
     metadata_checked = False
-    if not chapters:
+    if not view.chapters:
         status = await request.reply("Fetching chapter metadata...")
         try:
             metadata = await downloader.fetch_metadata(parsed_url)
@@ -688,13 +737,12 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
         metadata_checked = True
         display_title = _usable_track_title(metadata.title, video_id) or video_id
-        chapters = metadata.chapters
-        if chapters:
-            await chapters_of.store_upstream(video_id, chapters)
+        if metadata.chapters:
+            view = await chapters_of.refresh(video_id, metadata.chapters)
         with contextlib.suppress(Exception):
             await status.delete()
 
-    if not chapters:
+    if not view.chapters:
         await request.reply("No chapters found for this track.")
         return
 
@@ -719,11 +767,18 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         else:
             display_title = _usable_track_title(metadata.title, video_id) or video_id
 
-    pages = build_chapter_pages(display_title, chapters)
+    pages = build_chapter_pages(display_title, view.chapters)
     if not pages:
         await request.reply(
             "These chapters do not fit in pages: the titles are too long or "
             "there are too many."
+        )
+        return
+
+    if len(pages) > 1 and not view.pageable:
+        await request.reply(
+            "Could not save this track's chapters, so they can't be shown as "
+            "pages. Use /refresh with the link to get the full list."
         )
         return
 
@@ -747,7 +802,9 @@ async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         progress=None,
     )
     if sent is None:
-        await request.reply("Cached audio file is missing.")
+        await request.reply(
+            "Cached audio file is missing. Send the link to download it again."
+        )
 
 
 async def handle_chapter_page_callback(
@@ -785,17 +842,35 @@ async def handle_chapter_page_callback(
         await edit_lock.acquire()
 
     try:
-        await query.answer()
+        chapters = (await deps(context).chapters.lookup(video_id)).chapters
+        if not chapters:
+            with contextlib.suppress(TelegramError):
+                await query.answer(
+                    "These chapters are no longer stored. Use /refresh with the link.",
+                    show_alert=True,
+                )
+            return
 
-        chapters = await deps(context).chapters.displayed(video_id)
         title = caption_title(getattr(query.message, "caption", None)) or video_id
-        pages = build_chapter_pages(title, chapters) if chapters else ()
+        pages = build_chapter_pages(title, chapters)
         if not pages or page_index >= len(pages):
+            with contextlib.suppress(TelegramError):
+                await query.answer(
+                    "This chapter list has changed. Send the link again.",
+                    show_alert=True,
+                )
             return
 
         markup = build_chapter_pages_markup(video_id, pages)
         if len(pages) > 1 and markup is None:
+            with contextlib.suppress(TelegramError):
+                await query.answer()
             return
+
+        # A slow remote chapter lookup can outlive Telegram's callback answer
+        # window; do not let an expired answer block the valid caption edit.
+        with contextlib.suppress(TelegramError):
+            await query.answer()
 
         try:
             await query.edit_message_caption(
@@ -830,7 +905,7 @@ async def _process_url(
     context: ContextTypes.DEFAULT_TYPE,
     progress: ProgressManager,
     parsed_url: ParsedURL,
-    force_redownload: bool = False,
+    skip_cache_lookup: bool = False,
 ) -> None:
     """Serialize same-video processing, then run the cache/download/upload flow.
 
@@ -845,31 +920,17 @@ async def _process_url(
     request sees a fully durable cache entry (audio + file_id + chapters) rather
     than racing a half-written one.
 
-    When *force_redownload* is True the cache-hit short-circuit is skipped and
-    the download always runs. Callers that pass True are expected to have
-    evicted any cached entry already, so the fresh download replaces it.
+    With *skip_cache_lookup* the download always runs: the caller has evicted
+    the track, or found nothing to send behind its cache entry. That caller has
+    also noted what the cache held.
+
+    The caller owns the telemetry event. /timestamps opens none, so nothing is
+    logged for a download it falls back to.
     """
-    if update.message is None:
-        return
-    with telemetry.request(
-        "redownload" if force_redownload else "url",
-        platform=parsed_url.platform.value,
-        url_type=parsed_url.url_type.name.lower(),
-        video_id=parsed_url.video_id,
-    ):
-        lock_key = parsed_url.video_id
-        if lock_key is None:  # a playlist: no single key to serialise on
-            await _process_url_inner(
-                update, context, progress, parsed_url, force_redownload
-            )
-            return
-        waiting_since = time.monotonic()
-        async with _media_locks.hold(lock_key):
-            # Another request for the same track holds it while it downloads.
-            telemetry.record("lock_wait", time.monotonic() - waiting_since)
-            await _process_url_inner(
-                update, context, progress, parsed_url, force_redownload
-            )
+    async with _hold_track(parsed_url.video_id):
+        await _process_url_inner(
+            update, context, progress, parsed_url, skip_cache_lookup
+        )
 
 
 async def _process_url_inner(
@@ -877,7 +938,7 @@ async def _process_url_inner(
     context: ContextTypes.DEFAULT_TYPE,
     progress: ProgressManager,
     parsed_url: ParsedURL,
-    force_redownload: bool,
+    skip_cache_lookup: bool,
 ) -> None:
     """Cache check → download → upload, with the track already locked."""
     if update.message is None:
@@ -889,8 +950,9 @@ async def _process_url_inner(
     paginate = settings.CHAPTER_PAGES_ENABLED
 
     # --- Cache check (single videos only) --------------------------------
-    cache_hit = bool(not force_redownload and video_id and await cache.exists(video_id))
-    if video_id is not None:  # a playlist never checks the cache
+    cache_hit = False
+    if video_id is not None and not skip_cache_lookup:
+        cache_hit = await cache.exists(video_id)
         telemetry.note("cache", "hit" if cache_hit else "miss")
     if cache_hit and video_id is not None:
         await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
@@ -906,8 +968,10 @@ async def _process_url_inner(
         tags = read_tags(cached_path) if cached_path else AudioTags()
         tag_title, tag_artist = tags.title, tags.artist
         title = _usable_track_title(tag_title, video_id) or video_id
-        chapters = await d.chapters.displayed(video_id)
-        message = build_audio_message(title, chapters, video_id, paginate=paginate)
+        view = await d.chapters.lookup(video_id)
+        message = build_audio_message(
+            title, view.chapters, video_id, paginate=paginate and view.pageable
+        )
         await progress.set_step(Step.PROCESSING, StepStatus.DONE)
         sent = await send_track(
             context.bot,
@@ -958,34 +1022,42 @@ async def _process_url_inner(
         # streams each track as it finishes downloading, and the downloader
         # swallows an exception from that callback so one bad track does not
         # stop the rest; counting a track before its upload ran would report
-        # success for a track the user never got.
-        sent_ids: set[str] = set()
-        failed_ids: list[str] = []
+        # success for a track the user never got. Counted per occurrence, not
+        # per video id: a playlist may list one video twice, and each is sent.
+        sent_count = 0
+        failed_count = 0
+        # How many times each finished file was streamed.
+        streamed: Counter[Path] = Counter()
         # A playlist uploads each track from inside the download call; that
         # time is the upload's, not the download's.
         streamed_upload_s = 0.0
 
-        async def upload(result: DownloadResult) -> None:
-            nonlocal streamed_upload_s
-            started = time.monotonic()
+        async def deliver(result: DownloadResult) -> None:
+            nonlocal sent_count, failed_count
             try:
                 await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
-                sent = await _cache_and_upload_one(
-                    bot=context.bot,
+                sent = await send_downloaded_track(
+                    context.bot,
+                    cache,
                     chat_id=chat_id,
                     result=result,
-                    progress=progress,
-                    cache=cache,
                     paginate=paginate,
+                    progress=progress,
                 )
             except Exception:
                 logger.exception("Could not send %s", result.video_id)
                 sent = False
-            streamed_upload_s += time.monotonic() - started
             if sent:
-                sent_ids.add(result.video_id)
+                sent_count += 1
             else:
-                failed_ids.append(result.video_id)
+                failed_count += 1
+
+        async def on_track_ready(result: DownloadResult) -> None:
+            nonlocal streamed_upload_s
+            streamed[result.file_path] += 1
+            started = time.monotonic()
+            await deliver(result)
+            streamed_upload_s += time.monotonic() - started
 
         async def on_track_start(idx: int, total: int, title: str) -> None:
             await progress.set_playlist_context(
@@ -1000,7 +1072,7 @@ async def _process_url_inner(
                 progress_callback=on_progress,
                 max_tracks=settings.PLAYLIST_MAX_TRACKS,
                 track_start_callback=on_track_start if is_playlist else None,
-                track_ready_callback=upload if is_playlist else None,
+                track_ready_callback=on_track_ready if is_playlist else None,
             )
         finally:
             telemetry.record(
@@ -1031,25 +1103,25 @@ async def _process_url_inner(
 
     # Upload whatever was not already streamed (a single track, or a playlist
     # track whose callback never ran). A track streamed and failed is not
-    # retried here; a playlist that lists one video twice still sends it twice,
-    # because each streamed callback uploads.
-    seen = sent_ids | set(failed_ids)
+    # retried here.
     for result in results:
-        if result.video_id not in seen:
-            await upload(result)
+        if streamed[result.file_path]:
+            streamed[result.file_path] -= 1
+            continue
+        await deliver(result)
 
-    telemetry.note("tracks_sent", len(sent_ids))
+    telemetry.note("tracks_sent", sent_count)
     if not results:
         telemetry.note("outcome", "no_tracks")
     telemetry.note("downloaded_bytes", sum(r.file_size_bytes for r in results))
     telemetry.note("audio_s", sum(r.duration_seconds or 0 for r in results) or None)
-    if failed_ids:
-        telemetry.note("outcome", f"send_failed:{len(failed_ids)}")
-        attempted = len(sent_ids) + len(failed_ids)
+    if failed_count:
+        telemetry.note("outcome", f"send_failed:{failed_count}")
+        attempted = sent_count + failed_count
         await progress.set_step(
             Step.UPLOADING,
             StepStatus.ERROR,
-            f"{len(failed_ids)} of {attempted} tracks could not be sent"
+            f"{failed_count} of {attempted} tracks could not be sent"
             if attempted > 1
             else "The track could not be sent",
         )
@@ -1068,54 +1140,6 @@ def _usable_track_title(title: str | None, video_id: str) -> str | None:
     if "youtube.com/" in lowered or "youtu.be/" in lowered:
         return None
     return cleaned
-
-
-async def _cache_and_upload_one(
-    bot: Bot,
-    chat_id: int,
-    result: DownloadResult,
-    progress: ProgressManager,
-    cache: CacheBackend,
-    *,
-    paginate: bool,
-) -> bool:
-    """Cache a DownloadResult then upload it to Telegram.
-
-    Returns False when send_track had nothing to send. A fresh download always
-    passes a path, so a file that vanished in the meantime usually surfaces as
-    an exception from the send instead; the caller counts both as a failure.
-    """
-    stored_path: Path | None = None
-    try:
-        stored_path = await cache.put(result.video_id, result.file_path)
-    except Exception:
-        logger.exception("Cache put failed for video_id=%s", result.video_id)
-
-    # Store chapters BEFORE sending: page buttons rebuild from the cache.
-    display_chapters, pageable = await TrackChapters(cache).record_download(
-        result.video_id, result.chapters
-    )
-
-    title = clean_title(result.title) or result.video_id
-    message = build_audio_message(
-        title, display_chapters, result.video_id, paginate=paginate and pageable
-    )
-    sent = await send_track(
-        bot,
-        cache,
-        chat_id=chat_id,
-        track=Track(
-            result.video_id,
-            title=title,
-            artist=result.artist,
-            duration_seconds=result.duration_seconds,
-            path=stored_path or result.file_path,
-        ),
-        message=message,
-        progress=progress,
-        use_file_id=False,
-    )
-    return sent is not None
 
 
 async def _edit_error(progress: ProgressManager, text: str) -> None:

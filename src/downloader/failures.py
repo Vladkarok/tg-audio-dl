@@ -126,18 +126,37 @@ def _names_transient_cause(lower: str) -> bool:
     return any(marker in lower for marker in _TRANSIENT_MARKERS)
 
 
+def _is_timeout_message(lower: str) -> bool:
+    """Whether the message says a connection timed out, in any library's words.
+
+    Separate from the kind: a timeout may be worth a retry later or not, but
+    trying another route at once only doubles the wait.
+    """
+    return "timed out" in lower
+
+
 # ---------------------------------------------------------------------------
 # Error hierarchy
 # ---------------------------------------------------------------------------
 
 
 class DownloadError(Exception):
-    """Base download error. ``kind`` says how the caller should treat it."""
+    """Base download error. ``kind`` says how the caller should treat it.
+
+    ``timed_out`` is set when the time ran out, ours or yt-dlp's on a socket.
+    """
 
     kind: FailureKind = FailureKind.PERMANENT
 
-    def __init__(self, message: str = "", *, kind: FailureKind | None = None) -> None:
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        kind: FailureKind | None = None,
+        timed_out: bool = False,
+    ) -> None:
         super().__init__(message)
+        self.timed_out = timed_out
         if kind is not None:
             self.kind = kind
 
@@ -185,17 +204,19 @@ def failure_from(
     message for the generic kinds. Unavailable and geo-blocked errors keep the
     bare yt-dlp message, which already says what happened.
 
-    The kind is read from *message* as yt-dlp wrote it; only the stored text
-    goes through *redact*. Redaction can replace a short secret wherever it
-    appears, a "403" included, and must not change how a failure is treated.
+    The kind and ``timed_out`` are read from *message* as yt-dlp wrote it; only
+    the stored text goes through *redact*. Redaction can replace a short secret
+    wherever it appears, a "403" included, and must not change how a failure is
+    treated.
     """
     kind = classify(message)
+    timed_out = _is_timeout_message(message.lower())
     text = redact(message)
     if kind is FailureKind.GEO_BLOCKED:
-        return GeoBlockedError(text)
+        return GeoBlockedError(text, timed_out=timed_out)
     if kind is FailureKind.UNAVAILABLE:
-        return VideoUnavailableError(text)
-    return DownloadError(f"{context}: {text}", kind=kind)
+        return VideoUnavailableError(text, timed_out=timed_out)
+    return DownloadError(f"{context}: {text}", kind=kind, timed_out=timed_out)
 
 
 def unexpected_failure(
@@ -212,9 +233,13 @@ def unexpected_failure(
     connection reset that escaped yt-dlp's own handling is worth a retry).
     *redact* applies to the stored text only, as in :func:`failure_from`.
     """
-    transient = _names_transient_cause(message.lower())
-    kind = FailureKind.TRANSIENT if transient else FailureKind.PERMANENT
-    return DownloadError(f"{context}: {redact(message)}", kind=kind)
+    lower = message.lower()
+    transient = _names_transient_cause(lower)
+    return DownloadError(
+        f"{context}: {redact(message)}",
+        kind=FailureKind.TRANSIENT if transient else FailureKind.PERMANENT,
+        timed_out=_is_timeout_message(lower),
+    )
 
 
 # ---------------------------------------------------------------------------

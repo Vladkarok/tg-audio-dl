@@ -3,6 +3,7 @@
 Phase 3.
 """
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -35,11 +36,13 @@ def _make_mock_disk(
     get_return=None,
     exists_return=False,
     put_return=None,
+    restore_return=None,
 ) -> AsyncMock:
     disk = AsyncMock(spec=DiskCache)
     disk.get.return_value = get_return
     disk.exists.return_value = exists_return
     disk.put.return_value = put_return
+    disk.restore.return_value = restore_return
     return disk
 
 
@@ -82,7 +85,7 @@ class TestCompositeCacheGet:
         s3_downloaded = tmp_path / "s3_download.m4a"
         s3_downloaded.write_bytes(b"s3_data")
 
-        disk = _make_mock_disk(get_return=None, put_return=cached_disk_path)
+        disk = _make_mock_disk(get_return=None, restore_return=cached_disk_path)
         s3 = _make_mock_s3(get_return=s3_downloaded)
         cache = CompositeCache(disk=disk, s3=s3)
 
@@ -90,8 +93,9 @@ class TestCompositeCacheGet:
 
         assert result is not None
         s3.get.assert_called_once_with("dQw4w9WgXcQ")
-        # disk.put should be called to backfill
-        disk.put.assert_called_once_with("dQw4w9WgXcQ", s3_downloaded)
+        # A backfill is not fresh audio: restore keeps the sidecars, put does not.
+        disk.restore.assert_called_once_with("dQw4w9WgXcQ", s3_downloaded)
+        disk.put.assert_not_called()
 
     async def test_a_backfill_the_disk_refuses_returns_the_s3_copy(
         self, tmp_path: Path
@@ -484,20 +488,112 @@ class TestCompositeRestoresChapters:
 
 
 class TestCompositeBackfillNeverReturnsAMissingPath:
-    async def test_a_put_that_lost_the_file_returns_nothing(
+    async def test_a_restore_that_lost_the_file_returns_nothing(
         self, tmp_path: Path
     ) -> None:
-        """disk.put can fail after moving the S3 copy (another put's eviction
-        during a cross-device copy). get must not hand back the old path (#55)."""
+        """disk.restore can fail after moving the S3 copy (another put's
+        eviction). get must not hand back the old path (#55)."""
         s3_copy = tmp_path / "s3_copy.m4a"
         s3_copy.write_bytes(b"audio")
         disk = _make_mock_disk(get_return=None)
 
-        async def put_that_loses_the_file(video_id: str, path: Path) -> Path:
+        async def restore_that_loses_the_file(video_id: str, path: Path) -> Path:
             path.unlink()
             raise FileNotFoundError("evicted while it was stored")
 
-        disk.put.side_effect = put_that_loses_the_file
+        disk.restore.side_effect = restore_that_loses_the_file
         cache = CompositeCache(disk=disk, s3=_make_mock_s3(get_return=s3_copy))
 
         assert await cache.get("dQw4w9WgXcQ") is None
+
+
+class TestCompositeChangesOneTrackAtATime:
+    """A backfill, a put and an evict of one track do not interleave."""
+
+    VID = "AAAAAAAAAAA"
+
+    @pytest.fixture
+    async def slow_backfill(self, tmp_path: Path):
+        """A get stuck after fetching the old audio from S3, and its release."""
+        remote = FakeRemoteTier(tmp_path / "remote")
+        disk = DiskCache(tmp_path / "disk", max_size_bytes=10**9)
+        cache = CompositeCache(disk=disk, s3=remote)
+        await remote.put(self.VID, self._audio(tmp_path, b"old"))
+        await remote.store_chapters(self.VID, ((0, "Old"),))
+
+        fetched, release = asyncio.Event(), asyncio.Event()
+        fetch = remote.get
+
+        async def slow_get(video_id: str) -> Path | None:
+            path = await fetch(video_id)
+            fetched.set()
+            await release.wait()
+            return path
+
+        remote.get = slow_get
+        backfill = asyncio.create_task(cache.get(self.VID))
+        await fetched.wait()
+        return cache, backfill, release
+
+    @staticmethod
+    def _audio(tmp_path: Path, data: bytes) -> Path:
+        src = tmp_path / "src.m4a"
+        src.write_bytes(data)
+        return src
+
+    @staticmethod
+    async def _start(coroutine) -> asyncio.Task:
+        """Start *coroutine* and let it run as far as it can get."""
+        task = asyncio.create_task(coroutine)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return task
+
+    async def test_a_put_is_not_undone_by_a_backfill_already_running(
+        self, tmp_path: Path, slow_backfill
+    ) -> None:
+        cache, backfill, release = slow_backfill
+        put = await self._start(cache.put(self.VID, self._audio(tmp_path, b"new")))
+        assert not put.done()
+
+        release.set()
+        await asyncio.gather(backfill, put)
+
+        got = await cache.get(self.VID)
+        assert got is not None and got.read_bytes() == b"new"
+        assert await cache.get_chapters(self.VID) is None
+
+    async def test_an_evict_is_not_undone_by_a_backfill_already_running(
+        self, slow_backfill
+    ) -> None:
+        cache, backfill, release = slow_backfill
+        evict = await self._start(cache.evict(self.VID))
+        assert not evict.done()
+
+        release.set()
+        assert await evict is Eviction.COMPLETE
+        await backfill
+
+        assert await cache.exists(self.VID) is False
+        assert await cache.get_chapters(self.VID) is None
+
+    async def test_a_disk_hit_does_not_wait_for_a_put_s_s3_upload(
+        self, tmp_path: Path
+    ) -> None:
+        remote = FakeRemoteTier(tmp_path / "remote")
+        cache = CompositeCache(disk=DiskCache(tmp_path / "disk", 10**9), s3=remote)
+        uploading, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_put(video_id: str, file_path: Path) -> None:
+            uploading.set()
+            await release.wait()
+
+        remote.put = slow_put
+        put = asyncio.create_task(cache.put(self.VID, self._audio(tmp_path, b"new")))
+        await uploading.wait()
+
+        got = await asyncio.wait_for(cache.get(self.VID), timeout=1)
+        assert got is not None and got.read_bytes() == b"new"
+
+        release.set()
+        await put

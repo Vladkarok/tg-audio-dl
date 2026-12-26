@@ -562,6 +562,15 @@ class TestExtractMediaURLs:
         assert len(results) == 1
         assert results[0].platform == Platform.SOUNDCLOUD
 
+    def test_soundcloud_encoded_private_token_is_excluded_from_cache_key(self):
+        public_url = f"https://soundcloud.com/{SC_ARTIST}/{SC_TRACK}"
+        private_url = f"{public_url}%2Fs-SecretToken123"
+        [public] = extract_media_urls(public_url)
+        [private] = extract_media_urls(private_url)
+        assert private.video_id == public.video_id
+        assert "secret" not in (private.video_id or "").lower()
+        assert private.canonical_url == private_url
+
     def test_extracts_both_in_one_message(self):
         text = (
             f"YT: https://www.youtube.com/watch?v={VIDEO_ID} "

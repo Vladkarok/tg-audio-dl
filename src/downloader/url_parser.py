@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import TypeGuard
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 # ---------------------------------------------------------------------------
 # Public data model
@@ -336,8 +336,9 @@ def parse_soundcloud_url(raw_url: str) -> ParsedURL | None:
     if host not in _SOUNDCLOUD_HOSTS:
         return None
 
-    # Parse path segments
-    path = parsed.path.rstrip("/")
+    # Decode before splitting so percent-encoded slashes (%2F) cannot fold a
+    # private token segment (e.g. /artist/track%2Fs-TOKEN) into the cache key.
+    path = unquote(parsed.path).rstrip("/")
     parts = [p for p in path.split("/") if p]
 
     if len(parts) < 2:

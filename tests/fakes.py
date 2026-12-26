@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import itertools
+from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 from src.cache.base import CacheBackend
@@ -80,3 +84,66 @@ class FakeRemoteTier:
     async def store_chapters(self, video_id: str, chapters: Chapters) -> None:
         if self.reachable:
             self._chapters[video_id] = tuple(chapters)
+
+
+class FakeYtdlp:
+    """Stands in for the ``yt_dlp.YoutubeDL`` class, and writes files like it.
+
+    Each ``extract_info`` call takes the next of *outcomes*, and the last one
+    repeats: an info dict is returned, an exception is raised. A download
+    writes only where its own ``outtmpl`` points: the audio (*ext* None writes
+    none) and *sidecars*, or a ``.part`` file before an exception. A
+    ``download=False`` call writes nothing. *events* go to the progress hooks.
+    """
+
+    def __init__(
+        self,
+        *outcomes: dict[str, Any] | Exception,
+        ext: str | None = ".m4a",
+        data: bytes = b"x" * 1024,
+        sidecars: tuple[str, ...] = (),
+        events: tuple[dict[str, Any], ...] = (),
+    ) -> None:
+        self._outcomes = list(outcomes)
+        self._ext = ext
+        self._data = data
+        self._sidecars = sidecars
+        self._events = events
+        # The options of every YoutubeDL built, and each call's (url, download).
+        self.opts: list[dict[str, Any]] = []
+        self.calls: list[tuple[str, bool]] = []
+
+    @property
+    def dirs(self) -> list[Path]:
+        """The directory each download was told to write into."""
+        return [Path(o["outtmpl"]).parent for o in self.opts if "outtmpl" in o]
+
+    @contextlib.contextmanager
+    def __call__(self, opts: dict[str, Any]) -> Iterator[SimpleNamespace]:
+        self.opts.append(opts)
+
+        def extract_info(url: str, download: bool = True) -> dict[str, Any]:  # noqa: FBT001, FBT002
+            self.calls.append((url, download))
+            outcome = (
+                self._outcomes.pop(0) if len(self._outcomes) > 1 else self._outcomes[0]
+            )
+            if download:
+                self._write(opts, outcome)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        yield SimpleNamespace(extract_info=extract_info)
+
+    def _write(self, opts: dict[str, Any], outcome: dict[str, Any] | Exception) -> None:
+        out_dir = Path(opts["outtmpl"]).parent
+        for event in self._events:
+            for hook in opts["progress_hooks"]:
+                hook(event)
+        if isinstance(outcome, Exception):
+            (out_dir / "interrupted.m4a.part").write_bytes(b"partial")
+            return
+        for suffix in self._sidecars:
+            (out_dir / f"{outcome['id']}{suffix}").write_bytes(b"sidecar")
+        if self._ext is not None:
+            (out_dir / f"{outcome['id']}{self._ext}").write_bytes(self._data)

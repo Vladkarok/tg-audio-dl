@@ -26,7 +26,8 @@ __all__ = [
 class CompositeCache(CacheBackend):
     """Two-tier cache: disk (L1) + a RemoteTier, in production S3 (L2).
 
-    * get  — disk first; on miss fall back to S3 and backfill disk.
+    * get  — disk first; on miss fall back to S3 and backfill disk, keeping
+      the sidecars still there.
     * put  — write to disk AND S3 (S3 failure is non-fatal).
     * exists — disk first, then S3.
     * evict  — both layers; hand-entered chapters only once S3 confirms.
@@ -42,9 +43,11 @@ class CompositeCache(CacheBackend):
     def __init__(self, disk: DiskCache, s3: RemoteTier) -> None:
         self.disk = disk
         self.s3 = s3
-        # One S3 backfill at a time per video_id: two misses for the same
-        # track must not both download it and race each other's disk put.
-        self._backfill_locks = KeyedLock()
+        # What changes a track's audio, one at a time per video_id: a backfill,
+        # a put or an evict. Two misses must not both download it from S3, and
+        # a backfill must not put back the old audio after a put or an evict.
+        # Not reentrant: none of the three calls another.
+        self._key_locks = KeyedLock()
 
     async def get(self, video_id: str) -> Path | None:
         # L1: disk
@@ -53,8 +56,8 @@ class CompositeCache(CacheBackend):
             return path
 
         # L2: S3, one backfill at a time per video_id.
-        async with self._backfill_locks.hold(video_id):
-            # Re-check disk: another caller may have backfilled while we waited.
+        async with self._key_locks.hold(video_id):
+            # Re-check disk: a backfill or a put may have finished meanwhile.
             path = await self.disk.get(video_id)
             if path is not None:
                 return path
@@ -62,14 +65,14 @@ class CompositeCache(CacheBackend):
             path = await self.s3.get(video_id)
             if path is not None:
                 try:
-                    path = await self.disk.put(video_id, path)
+                    path = await self.disk.restore(video_id, path)
                 except Exception as exc:
                     logger.warning(
                         "CompositeCache: disk backfill failed for %s: %s",
                         video_id,
                         exc,
                     )
-                    # Usually still the S3 temp copy, which can be sent. A put
+                    # Usually still the S3 temp copy, which can be sent. A restore
                     # that failed after moving it leaves nothing to send.
                     if not path.exists():
                         return None
@@ -102,17 +105,20 @@ class CompositeCache(CacheBackend):
             )
 
     async def put(self, video_id: str, file_path: Path) -> Path:
-        # Always write to disk first — this is our authoritative return value.
-        disk_path = await self.disk.put(video_id, file_path)
+        async with self._key_locks.hold(video_id):
+            # Always write to disk first — this is our authoritative return value.
+            disk_path = await self.disk.put(video_id, file_path)
 
-        # Best-effort S3 upload — failure must not crash the bot.
-        # Use disk_path (not file_path) because disk.put may have renamed it.
-        try:
-            await self.s3.put(video_id, disk_path)
-        except Exception as exc:
-            logger.warning(
-                "CompositeCache: S3 put failed for %s (non-fatal): %s", video_id, exc
-            )
+            # Best-effort S3 upload — failure must not crash the bot.
+            # Use disk_path (not file_path) because disk.put may have renamed it.
+            try:
+                await self.s3.put(video_id, disk_path)
+            except Exception as exc:
+                logger.warning(
+                    "CompositeCache: S3 put failed for %s (non-fatal): %s",
+                    video_id,
+                    exc,
+                )
 
         return disk_path
 
@@ -131,15 +137,16 @@ class CompositeCache(CacheBackend):
         # reset into a one-way loss. delete() reports the difference between a
         # real deletion and an outage; exists() cannot, because it answers "no"
         # for both.
-        if not await self.s3.delete(video_id):
-            logger.warning(
-                "CompositeCache: could not confirm S3 eviction of %s — keeping "
-                "hand-entered chapters",
-                video_id,
-            )
-            await self.disk.evict_audio(video_id)
-            return Eviction.PARTIAL
-        return await self.disk.evict(video_id)
+        async with self._key_locks.hold(video_id):
+            if not await self.s3.delete(video_id):
+                logger.warning(
+                    "CompositeCache: could not confirm S3 eviction of %s — keeping "
+                    "hand-entered chapters",
+                    video_id,
+                )
+                await self.disk.evict_audio(video_id)
+                return Eviction.PARTIAL
+            return await self.disk.evict(video_id)
 
     async def total_size_bytes(self) -> int:
         """The disk tier only: the budget LRU enforces is a disk budget.

@@ -13,6 +13,7 @@ from telegram.error import BadRequest
 
 import src.bot.guard as guard_module
 import src.bot.handlers as handlers_module
+from src import telemetry
 from src.bot.guard import _RATE_LIMIT_CLEANUP_INTERVAL, _user_request_times
 from src.bot.handlers import (
     handle_chapter_page_callback,
@@ -1707,6 +1708,82 @@ class TestHandleChapterPageCallback:
         query.edit_message_caption.assert_called_once()
         assert handlers_module._chapter_page_edit_locks == {}
 
+    async def test_callback_alerts_when_chapters_are_no_longer_stored(self):
+        update = MagicMock()
+        update.effective_user = MagicMock(id=12345)
+        query = MagicMock()
+        query.data = "cp:dQw4w9WgXcQ:1"
+        query.answer = AsyncMock()
+        query.edit_message_caption = AsyncMock()
+        query.message = MagicMock(
+            chat_id=999,
+            message_id=42,
+            caption="🎵 Full Track Title\n1/2 · 01-60\n0:00 - Intro",
+        )
+        update.callback_query = query
+
+        context = make_context(cache=spy_cache())
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+
+        await handle_chapter_page_callback(update, context)
+
+        query.answer.assert_awaited_once_with(
+            "These chapters are no longer stored. Use /refresh with the link.",
+            show_alert=True,
+        )
+        query.edit_message_caption.assert_not_called()
+
+    async def test_callback_alerts_when_page_is_out_of_range(self):
+        update = MagicMock()
+        update.effective_user = MagicMock(id=12345)
+        query = MagicMock()
+        query.data = "cp:dQw4w9WgXcQ:5"
+        query.answer = AsyncMock()
+        query.edit_message_caption = AsyncMock()
+        query.message = MagicMock(
+            chat_id=999,
+            message_id=42,
+            caption="🎵 Full Track Title\n1/6 · 01-10\n0:00 - Intro",
+        )
+        update.callback_query = query
+
+        cache = spy_cache()
+        cache.get_chapters = AsyncMock(return_value=((0, "Intro"), (60, "Outro")))
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+
+        await handle_chapter_page_callback(update, context)
+
+        query.answer.assert_awaited_once_with(
+            "This chapter list has changed. Send the link again.",
+            show_alert=True,
+        )
+        query.edit_message_caption.assert_not_called()
+
+    async def test_callback_still_edits_when_query_answer_expires(self):
+        chapters = tuple((i * 60, f"Chapter {i}") for i in range(80))
+        update = MagicMock()
+        update.effective_user = MagicMock(id=12345)
+        query = MagicMock()
+        query.data = "cp:dQw4w9WgXcQ:1"
+        query.answer = AsyncMock(side_effect=BadRequest("Query is too old"))
+        query.edit_message_caption = AsyncMock()
+        query.message = MagicMock(
+            chat_id=999,
+            message_id=42,
+            caption="🎵 Full Track Title\n1/2 · 01-60\n0:00 - Intro",
+        )
+        update.callback_query = query
+
+        cache = spy_cache()
+        cache.get_chapters = AsyncMock(return_value=chapters)
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+
+        await handle_chapter_page_callback(update, context)
+
+        query.edit_message_caption.assert_awaited_once()
+
 
 # ---------------------------------------------------------------------------
 # Existing tests
@@ -2181,7 +2258,9 @@ class TestChaptersFileIdFallback:
         # The stored file_id was tried first, as before the refactor.
         context.bot.send_audio.assert_awaited_once()
         assert context.bot.send_audio.await_args.kwargs["audio"] == "STALE"
-        update.message.reply_text.assert_awaited_with("Cached audio file is missing.")
+        update.message.reply_text.assert_awaited_with(
+            "Cached audio file is missing. Send the link to download it again."
+        )
 
 
 class TestCacheHitTitle:
@@ -2292,7 +2371,9 @@ class TestPlaylistReportsTracksThatFailedToSend:
     """
 
     @staticmethod
-    def _downloader_like_the_real_one(results):
+    def _downloader_like_the_real_one(results, *, streamed=None):
+        """Streams the first *streamed* results (default: all), returns them all."""
+
         async def download(
             parsed_url,
             *,
@@ -2304,7 +2385,9 @@ class TestPlaylistReportsTracksThatFailedToSend:
             for i, result in enumerate(results, start=1):
                 if track_start_callback is not None:
                     await track_start_callback(i, len(results), result.title)
-                if track_ready_callback is not None:
+                if track_ready_callback is not None and (
+                    streamed is None or i <= streamed
+                ):
                     # AudioDownloader logs a callback's exception and carries on.
                     with contextlib.suppress(Exception):
                         await track_ready_callback(result)
@@ -2390,7 +2473,7 @@ class TestChaptersRespectsAnEmptyOverride:
 
 class TestPlaylistCountsANoneSendAsAFailure:
     async def test_a_track_with_nothing_to_send_is_reported(self):
-        """send_track returns None when the cache evicted the file it stored."""
+        """A file that vanished before it was cached leaves nothing to send."""
         results = [
             make_download_result(video_id=f"vid{i:09d}", title=f"Track {i}")
             for i in range(2)
@@ -2406,22 +2489,12 @@ class TestPlaylistCountsANoneSendAsAFailure:
         update = make_update(
             text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
         )
-        real_send_track = handlers_module.send_track
-        calls = 0
+        results[1].file_path.unlink()
 
-        async def nothing_the_second_time(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            return None if calls == 2 else await real_send_track(*args, **kwargs)
-
-        with (
-            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
-            patch.object(
-                handlers_module, "send_track", side_effect=nothing_the_second_time
-            ),
-        ):
+        with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_url(update, context)
 
+        context.bot.send_audio.assert_awaited_once()
         last = context.bot.edit_message_text.await_args.kwargs["text"]
         assert "1 of 2 tracks could not be sent" in last
 
@@ -2443,5 +2516,191 @@ class TestPlaylistCountsANoneSendAsAFailure:
         with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_url(update, context)
 
-        # As before the fix: each streamed callback uploads.
+        # Each occurrence is sent, and none a second time by the final loop.
         assert context.bot.send_audio.await_count == 2
+        context.bot.delete_message.assert_awaited_once()  # nothing failed
+
+
+class TestPlaylistCountsEveryOccurrence:
+    """Outcomes used to be counted by video id, so repeats were lost."""
+
+    URL = "https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
+
+    @staticmethod
+    def _track(name: str, occurrence: int = 1) -> DownloadResult:
+        """Each download of a track has a file of its own, as in production."""
+        path = _MEDIA_DIR / f"{name}.{occurrence}.m4a"
+        path.write_bytes(b"fake audio")
+        return DownloadResult(
+            file_path=path,
+            video_id=f"vid{name:0>8}",
+            title=f"Track {name}",
+            artist=None,
+            duration_seconds=1,
+            thumbnail_url=None,
+            file_size_bytes=10,
+        )
+
+    async def _run(self, results, *, streamed=None, fails=()):
+        """Send the playlist; *fails* names the tracks Telegram refuses.
+
+        Returns the titles tried in order, the telemetry line's fields, and
+        the last status text.
+        """
+        from telegram.error import NetworkError
+
+        tried: list[str] = []
+
+        async def send_audio(**kwargs):
+            tried.append(kwargs["title"].removeprefix("Track "))
+            if tried[-1] in fails:
+                raise NetworkError("refused")
+            return _uploaded()
+
+        context = make_context(
+            downloader=TestPlaylistReportsTracksThatFailedToSend._downloader_like_the_real_one(
+                results, streamed=streamed
+            )
+        )
+        context.bot.send_audio = AsyncMock(side_effect=send_audio)
+        events: list[telemetry.RequestEvent] = []
+        finish = telemetry.RequestEvent.finish
+
+        def record_finish(event):
+            events.append(event)
+            return finish(event)
+
+        with (
+            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
+            patch.object(telemetry.RequestEvent, "finish", record_finish),
+        ):
+            await handle_url(make_update(text=self.URL), context)
+
+        [event] = events
+        last_text = context.bot.edit_message_text.await_args.kwargs["text"]
+        return tried, event.fields, last_text
+
+    async def test_a_repeated_track_and_a_failure_are_both_counted(self):
+        results = [self._track("A", 1), self._track("A", 2), self._track("B")]
+
+        tried, fields, text = await self._run(results, fails=("B",))
+
+        assert tried == ["A", "A", "B"]
+        assert fields["tracks_sent"] == 2
+        assert fields["outcome"] == "send_failed:1"
+        assert "1 of 3 tracks could not be sent" in text
+
+    async def test_a_repeated_track_that_fails_is_counted_twice(self):
+        results = [self._track("A", 1), self._track("A", 2), self._track("B")]
+
+        tried, fields, text = await self._run(results, fails=("A",))
+
+        assert tried == ["A", "A", "B"]  # a streamed failure is not retried
+        assert fields["tracks_sent"] == 1
+        assert fields["outcome"] == "send_failed:2"
+        assert "2 of 3 tracks could not be sent" in text
+
+    async def test_one_result_object_listed_twice(self):
+        track = self._track("A")
+
+        tried, fields, _ = await self._run([track, track])
+
+        assert tried == ["A", "A"]
+        assert fields["tracks_sent"] == 2
+        assert fields["outcome"] == "ok"
+
+    @pytest.mark.parametrize("same_object", [True, False])
+    async def test_an_occurrence_that_was_not_streamed_is_sent_at_the_end(
+        self, same_object
+    ):
+        first = self._track("A", 1)
+        results = [first, first if same_object else self._track("A", 2)]
+
+        tried, fields, _ = await self._run(results, streamed=1)
+
+        assert tried == ["A", "A"]
+        assert fields["tracks_sent"] == 2
+
+    async def test_nothing_streamed_sends_everything_at_the_end(self):
+        results = [self._track("A"), self._track("B"), self._track("C")]
+
+        tried, fields, text = await self._run(results, streamed=0, fails=("B",))
+
+        assert tried == ["A", "B", "C"]
+        assert fields["tracks_sent"] == 2
+        assert "1 of 3 tracks could not be sent" in text
+
+    async def test_a_lone_failure_is_not_counted_out_of_one(self):
+        _, fields, text = await self._run([self._track("A")], fails=("A",))
+
+        assert fields["tracks_sent"] == 0
+        assert "The track could not be sent" in text
+
+
+class TestPageButtonsNeedStoredChapters:
+    """The buttons rebuild pages from the cache, so a failed store sends none."""
+
+    LONG = tuple((i * 60, f"Chapter {i} {'x' * 40}") for i in range(60))
+    SHORT = ((0, "Intro"), (60, "Main"))
+
+    async def _context(self, tmp_path, *, reported, stored=None, manual=None):
+        """A cached track whose upstream store fails from now on."""
+        cache = await _seeded_cache(tmp_path, file_id="FILE_ID", chapters=stored)
+        if manual is not None:
+            await cache.store_manual_chapters(_VID, manual)
+        cache.store_chapters = AsyncMock(side_effect=OSError("disk full"))
+        context = make_context(cache=cache)
+        context.bot_data["settings"].CHAPTER_PAGES_ENABLED = True
+        context.bot_data["downloader"].fetch_metadata = AsyncMock(
+            return_value=TrackMetadata(video_id=_VID, title="Song", chapters=reported)
+        )
+        context.bot.send_audio = AsyncMock(return_value=_uploaded())
+        return context
+
+    async def test_refresh_sends_the_new_list_without_buttons(self, tmp_path):
+        context = await self._context(
+            tmp_path, reported=self.LONG, stored=((0, "Old"),)
+        )
+
+        await handle_refresh(make_update(text=f"/refresh {_TS_URL}"), context)
+
+        sent = context.bot.send_audio.await_args.kwargs
+        assert sent["reply_markup"] is None
+        # The whole list still arrives, as index messages under the audio.
+        index = [
+            c.kwargs["text"]
+            for c in context.bot.send_message.await_args_list
+            if c.kwargs.get("reply_to_message_id") == 5
+        ]
+        assert "Chapter 59" in index[-1]
+
+    async def test_refresh_keeps_the_buttons_of_a_manual_set(self, tmp_path):
+        manual = tuple((i * 60, f"Curated {i} {'x' * 40}") for i in range(60))
+        context = await self._context(tmp_path, reported=self.LONG, manual=manual)
+
+        await handle_refresh(make_update(text=f"/refresh {_TS_URL}"), context)
+
+        sent = context.bot.send_audio.await_args.kwargs
+        assert sent["reply_markup"] is not None
+        assert "Curated 0" in sent["caption"]
+
+    async def test_chapters_that_fit_one_page_are_sent_anyway(self, tmp_path):
+        context = await self._context(tmp_path, reported=self.SHORT)
+
+        await handle_chapters(make_update(text=f"/chapters {_TS_URL}"), context)
+
+        sent = context.bot.send_audio.await_args.kwargs
+        assert "Main" in sent["caption"]
+        assert sent["reply_markup"] is None
+
+    async def test_chapters_that_need_several_pages_are_refused(self, tmp_path):
+        context = await self._context(tmp_path, reported=self.LONG)
+        update = make_update(text=f"/chapters {_TS_URL}")
+
+        await handle_chapters(update, context)
+
+        context.bot.send_audio.assert_not_called()
+        update.message.reply_text.assert_awaited_with(
+            "Could not save this track's chapters, so they can't be shown as "
+            "pages. Use /refresh with the link to get the full list."
+        )
