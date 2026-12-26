@@ -157,11 +157,11 @@ class TestWhichFileIsUploaded:
     ) -> None:
         # LRU can evict the file while a stale file_id send times out.
         cache = InMemoryCache()
-        await cache.store_file_id(VID, "STALE")
         current = tmp_path / "current" / f"{VID}.m4a"
         current.parent.mkdir()
         current.write_bytes(b"re-cached")
         await cache.put(VID, current)
+        await cache.store_file_id(VID, "STALE")  # after put, which drops it
         bot = _bot()
         upload_result = bot.send_audio.return_value
         bot.send_audio = AsyncMock(side_effect=[NetworkError("gone"), upload_result])

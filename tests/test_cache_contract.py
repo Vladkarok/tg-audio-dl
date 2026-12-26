@@ -13,9 +13,10 @@ from pathlib import Path
 import pytest
 
 from src.cache import CompositeCache
-from src.cache.base import CacheBackend, Eviction
+from src.cache.base import CacheBackend, EntryTooLargeError, Eviction
 from src.cache.disk import DiskCache
 from src.cache.memory import InMemoryCache
+from src.chapter_types import Chapters
 from src.utils.media_files import (
     AUDIO_EXTENSIONS,
     InvalidCacheKeyError,
@@ -25,6 +26,8 @@ from tests.fakes import FakeRemoteTier
 
 VID = "dQw4w9WgXcQ"
 CHAPTERS = ((0, "Intro"), (90, "Verse"))
+MANUAL = ((0, "Curated"),)
+FILE_ID = "AgADBAADq-file_id"
 
 
 def _disk(tmp_path: Path) -> CacheBackend:
@@ -53,6 +56,15 @@ def _audio(tmp_path: Path, data: bytes = b"audio", ext: str = ".m4a") -> Path:
     src.parent.mkdir(parents=True, exist_ok=True)
     src.write_bytes(data)
     return src
+
+
+async def _store_with_sidecars(
+    cache: CacheBackend, tmp_path: Path, manual: Chapters
+) -> None:
+    await cache.put(VID, _audio(tmp_path, b"old"))
+    await cache.store_file_id(VID, FILE_ID)
+    await cache.store_chapters(VID, CHAPTERS)
+    await cache.store_manual_chapters(VID, manual)
 
 
 async def test_empty_cache_has_nothing(cache: CacheBackend) -> None:
@@ -132,6 +144,51 @@ async def test_a_failed_put_keeps_the_existing_entry(
         await cache.put(VID, tmp_path / "missing" / f"{VID}.m4a")
     got = await cache.get(VID)
     assert got is not None and got.read_bytes() == b"good"
+
+
+@pytest.mark.parametrize("manual", [MANUAL, ()], ids=["set", "empty override"])
+@pytest.mark.parametrize("ext", [".m4a", ".opus"])
+async def test_fresh_audio_drops_the_sidecars_of_the_old(
+    cache: CacheBackend, tmp_path: Path, ext: str, manual: Chapters
+) -> None:
+    """The file_id and upstream chapters describe the audio they came with."""
+    await _store_with_sidecars(cache, tmp_path, manual)
+
+    await cache.put(VID, _audio(tmp_path, b"new", ext))
+
+    got = await cache.get(VID)
+    assert got is not None and got.read_bytes() == b"new"
+    assert await cache.get_file_id(VID) is None
+    assert await cache.find_by_file_id(FILE_ID) is None
+    assert await cache.get_chapters(VID) is None
+    assert await cache.get_manual_chapters(VID) == manual
+
+
+@pytest.mark.parametrize("manual", [MANUAL, ()], ids=["set", "empty override"])
+@pytest.mark.parametrize("failure", ["missing", "container", "too large"])
+async def test_a_refused_put_changes_nothing(
+    cache: CacheBackend, tmp_path: Path, failure: str, manual: Chapters
+) -> None:
+    await _store_with_sidecars(cache, tmp_path, manual)
+    if failure == "missing":
+        src, error = tmp_path / "missing" / f"{VID}.m4a", FileNotFoundError
+    elif failure == "container":
+        src, error = _audio(tmp_path, b"new", ".wav"), UnsupportedAudioError
+    else:
+        disk = cache.disk if isinstance(cache, CompositeCache) else cache
+        if not isinstance(disk, DiskCache):
+            pytest.skip("no size budget")
+        disk.max_size_bytes = 2
+        src, error = _audio(tmp_path, b"new"), EntryTooLargeError
+
+    with pytest.raises(error):
+        await cache.put(VID, src)
+
+    got = await cache.get(VID)
+    assert got is not None and got.read_bytes() == b"old"
+    assert await cache.get_file_id(VID) == FILE_ID
+    assert await cache.get_chapters(VID) == CHAPTERS
+    assert await cache.get_manual_chapters(VID) == manual
 
 
 @pytest.mark.parametrize("ext", AUDIO_EXTENSIONS)

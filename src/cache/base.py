@@ -67,10 +67,16 @@ class CacheBackend(ABC):
 
     @abstractmethod
     async def put(self, video_id: str, file_path: Path) -> Path:
-        """Store file in cache, return final cached path.
+        """Store freshly downloaded audio, return its final cached path.
+
+        It replaces any audio stored for *video_id*, and drops the sidecars
+        that described the old audio: its file_id and upstream chapters.
+        Hand-entered chapters are kept, an empty override included.
 
         The returned path exists when put returns. If put raises, the file is
-        still at *file_path*, unless it was lost while being stored.
+        still at *file_path*, unless it was lost while being stored. A failure
+        before the new audio is in place leaves the old audio and its sidecars
+        as they were.
         """
 
     @abstractmethod
