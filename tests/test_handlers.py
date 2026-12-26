@@ -2390,7 +2390,7 @@ class TestChaptersRespectsAnEmptyOverride:
 
 class TestPlaylistCountsANoneSendAsAFailure:
     async def test_a_track_with_nothing_to_send_is_reported(self):
-        """send_track returns None when the cache evicted the file it stored."""
+        """A file that vanished before it was cached leaves nothing to send."""
         results = [
             make_download_result(video_id=f"vid{i:09d}", title=f"Track {i}")
             for i in range(2)
@@ -2406,22 +2406,12 @@ class TestPlaylistCountsANoneSendAsAFailure:
         update = make_update(
             text="https://www.youtube.com/playlist?list=PLrEnWoR732-BHrPp_Pm8_VleD68f9s14-"
         )
-        real_send_track = handlers_module.send_track
-        calls = 0
+        results[1].file_path.unlink()
 
-        async def nothing_the_second_time(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            return None if calls == 2 else await real_send_track(*args, **kwargs)
-
-        with (
-            patch("src.bot.delivery.read_tags", return_value=AudioTags()),
-            patch.object(
-                handlers_module, "send_track", side_effect=nothing_the_second_time
-            ),
-        ):
+        with patch("src.bot.delivery.read_tags", return_value=AudioTags()):
             await handle_url(update, context)
 
+        context.bot.send_audio.assert_awaited_once()
         last = context.bot.edit_message_text.await_args.kwargs["text"]
         assert "1 of 2 tracks could not be sent" in last
 

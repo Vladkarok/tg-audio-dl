@@ -1,6 +1,8 @@
 """Getting a track's audio into a chat.
 
-Every path that sends audio goes through :func:`send_track`. It owns:
+Every path that sends audio goes through :func:`send_track`, or through
+:func:`send_downloaded_track` for a fresh download, which caches it first.
+They own:
 
 - the choice between resending the stored Telegram file_id and uploading the
   file, with the upload as the fallback when the file_id send fails;
@@ -29,11 +31,13 @@ from typing import Any
 from telegram import Bot, InputFile, Message
 
 from src import telemetry
-from src.bot.captions import AudioMessage
+from src.bot.captions import AudioMessage, build_audio_message
+from src.bot.chapters import TrackChapters
 from src.bot.media import read_tags
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.cache.base import CacheBackend
-from src.utils.sanitize import sanitize_filename
+from src.downloader.client import DownloadResult
+from src.utils.sanitize import clean_title, sanitize_filename
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +92,85 @@ async def send_track(
     *use_file_id* is False for a fresh download: its audio replaces whatever a
     stored file_id points at.
     """
+    return await _send_track(
+        bot,
+        cache,
+        chat_id=chat_id,
+        track=track,
+        message=message,
+        progress=progress,
+        use_file_id=use_file_id,
+        store_file_id=True,
+    )
+
+
+async def send_downloaded_track(
+    bot: Bot,
+    cache: CacheBackend,
+    *,
+    chat_id: int,
+    result: DownloadResult,
+    paginate: bool,
+    progress: ProgressManager | None = None,
+) -> bool:
+    """Cache a fresh download, then upload it. False when there is no file to send.
+
+    A file the cache does not take (too large, a full disk) is sent anyway,
+    and nothing about it is stored: the cache may still hold an older copy of
+    the track, whose file_id and chapters have to keep describing that copy.
+    """
+    stored_path: Path | None = None
+    try:
+        stored_path = await cache.put(result.video_id, result.file_path)
+    except Exception:
+        logger.exception("Cache put failed for video_id=%s", result.video_id)
+
+    chapters_of = TrackChapters(cache)
+    if stored_path is not None:
+        # Stored BEFORE sending: page buttons rebuild from the cache.
+        view = await chapters_of.record_download(result.video_id, result.chapters)
+    elif result.file_path.exists():
+        view = await chapters_of.uncached(result.video_id, result.chapters)
+    else:
+        return False
+
+    title = clean_title(result.title) or result.video_id
+    sent = await _send_track(
+        bot,
+        cache,
+        chat_id=chat_id,
+        track=Track(
+            result.video_id,
+            title=title,
+            artist=result.artist,
+            duration_seconds=result.duration_seconds,
+            path=stored_path or result.file_path,
+        ),
+        message=build_audio_message(
+            title,
+            view.chapters,
+            result.video_id,
+            paginate=paginate and view.pageable,
+        ),
+        progress=progress,
+        use_file_id=False,
+        store_file_id=stored_path is not None,
+    )
+    return sent is not None
+
+
+async def _send_track(
+    bot: Bot,
+    cache: CacheBackend,
+    *,
+    chat_id: int,
+    track: Track,
+    message: AudioMessage,
+    progress: ProgressManager | None,
+    use_file_id: bool,
+    store_file_id: bool,
+) -> Message | None:
+    """:func:`send_track`, which may be told not to keep the new file_id."""
     sent: Message | None = None
     if use_file_id:
         sent = await _send_by_file_id(bot, cache, chat_id, track, message, progress)
@@ -102,7 +185,7 @@ async def send_track(
         telemetry.add("sent_by_upload", 1)
         with contextlib.suppress(OSError):
             telemetry.add("uploaded_bytes", path.stat().st_size)
-        if sent.audio:
+        if store_file_id and sent.audio:
             try:
                 await cache.store_file_id(track.video_id, sent.audio.file_id)
             except Exception:

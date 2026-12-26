@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, mock_open, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -17,7 +17,12 @@ from src.bot.handlers import handle_url
 from src.bot.media import AudioTags
 from src.cache.memory import InMemoryCache
 from src.downloader.client import DownloadError, FailureKind, _PhaseClock
-from tests.test_handlers import make_context, make_update
+from tests.test_handlers import (  # noqa: F401 — the first two are autouse fixtures
+    _media_dir,
+    clear_rate_limit_state,
+    make_context,
+    make_update,
+)
 
 
 def _events(caplog: pytest.LogCaptureFixture) -> list[dict]:
@@ -228,11 +233,7 @@ class TestDeliveryRecordsTheSendPath:
 
 class TestHandleUrlLogsOneEvent:
     async def test_a_cache_miss(self, events) -> None:
-        with (
-            patch("asyncio.sleep", new_callable=AsyncMock),
-            patch("pathlib.Path.open", mock_open(read_data=b"fake audio data")),
-        ):
-            await handle_url(make_update(), make_context())
+        await handle_url(make_update(), make_context())
 
         [event] = events()
         assert event["command"] == "url"

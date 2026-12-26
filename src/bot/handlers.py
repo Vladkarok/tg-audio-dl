@@ -11,7 +11,7 @@ import logging
 import time
 from pathlib import Path
 
-from telegram import Bot, Message, Update
+from telegram import Message, Update
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import ContextTypes
 
@@ -24,9 +24,15 @@ from src.bot.captions import (
     caption_title,
     parse_chapter_page_callback_data,
 )
-from src.bot.chapters import ChapterView, TrackChapters
+from src.bot.chapters import ChapterView
 from src.bot.commands import help_lines
-from src.bot.delivery import Track, finish, send_chapter_index, send_track
+from src.bot.delivery import (
+    Track,
+    finish,
+    send_chapter_index,
+    send_downloaded_track,
+    send_track,
+)
 from src.bot.deps import deps
 from src.bot.guard import admit, is_allowed
 from src.bot.media import AudioTags, read_tags
@@ -974,13 +980,13 @@ async def _process_url_inner(
             started = time.monotonic()
             try:
                 await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
-                sent = await _cache_and_upload_one(
-                    bot=context.bot,
+                sent = await send_downloaded_track(
+                    context.bot,
+                    cache,
                     chat_id=chat_id,
                     result=result,
-                    progress=progress,
-                    cache=cache,
                     paginate=paginate,
+                    progress=progress,
                 )
             except Exception:
                 logger.exception("Could not send %s", result.video_id)
@@ -1072,52 +1078,6 @@ def _usable_track_title(title: str | None, video_id: str) -> str | None:
     if "youtube.com/" in lowered or "youtu.be/" in lowered:
         return None
     return cleaned
-
-
-async def _cache_and_upload_one(
-    bot: Bot,
-    chat_id: int,
-    result: DownloadResult,
-    progress: ProgressManager,
-    cache: CacheBackend,
-    *,
-    paginate: bool,
-) -> bool:
-    """Cache a DownloadResult then upload it to Telegram.
-
-    Returns False when send_track had nothing to send. A fresh download always
-    passes a path, so a file that vanished in the meantime usually surfaces as
-    an exception from the send instead; the caller counts both as a failure.
-    """
-    stored_path: Path | None = None
-    try:
-        stored_path = await cache.put(result.video_id, result.file_path)
-    except Exception:
-        logger.exception("Cache put failed for video_id=%s", result.video_id)
-
-    # Store chapters BEFORE sending: page buttons rebuild from the cache.
-    view = await TrackChapters(cache).record_download(result.video_id, result.chapters)
-
-    title = clean_title(result.title) or result.video_id
-    message = build_audio_message(
-        title, view.chapters, result.video_id, paginate=paginate and view.pageable
-    )
-    sent = await send_track(
-        bot,
-        cache,
-        chat_id=chat_id,
-        track=Track(
-            result.video_id,
-            title=title,
-            artist=result.artist,
-            duration_seconds=result.duration_seconds,
-            path=stored_path or result.file_path,
-        ),
-        message=message,
-        progress=progress,
-        use_file_id=False,
-    )
-    return sent is not None
 
 
 async def _edit_error(progress: ProgressManager, text: str) -> None:

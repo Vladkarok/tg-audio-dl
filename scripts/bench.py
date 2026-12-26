@@ -8,9 +8,11 @@ For each URL and run it measures two requests:
 
 - ``fresh``: download with yt-dlp, store in a private cache, upload the file.
   This is the path a new track takes, through the same code the bot runs
-  (``_cache_and_upload_one``).
+  (``send_downloaded_track``).
 - ``resend``: send the same track again by the file_id the upload returned.
-  This is the path a cached track takes.
+  Only that send is measured: a request for a cached track also looks up the
+  file and reads its tags, and uploads the file when the file_id send fails.
+  Here there is no such fallback, so a rejected file_id is ``send_failed``.
 
 Both messages are deleted afterwards, and the private cache directory with
 them, so a run leaves nothing behind and the next run downloads afresh.
@@ -42,12 +44,12 @@ from telegram.request import HTTPXRequest
 from src import telemetry
 from src.bot.captions import build_audio_message
 from src.bot.chapters import TrackChapters
-from src.bot.delivery import Track, send_track
-from src.bot.handlers import _cache_and_upload_one
+from src.bot.delivery import Track, send_downloaded_track, send_track
 from src.cache.disk import DiskCache, cleanup_stale_tmp
 from src.config import Settings
 from src.downloader.client import AudioDownloader, DownloadError
 from src.downloader.url_parser import ParsedURL, Platform, extract_media_urls
+from src.utils.sanitize import clean_title
 
 logger = logging.getLogger("bench")
 
@@ -186,12 +188,11 @@ async def _one_case(
             fresh.note("downloaded_bytes", result.file_size_bytes)
             fresh.note("audio_s", result.duration_seconds)
             fresh.note("chapters", len(result.chapters or ()))
-            sent = await _cache_and_upload_one(
-                bot=bot,
+            sent = await send_downloaded_track(
+                bot,
+                cache,
                 chat_id=chat_id,
                 result=result,
-                progress=None,  # type: ignore[arg-type]  # send_track accepts None
-                cache=cache,
                 paginate=settings.CHAPTER_PAGES_ENABLED,
             )
             fresh.note("outcome", "ok" if sent else "send_failed")
@@ -215,11 +216,10 @@ async def _one_case(
             token = telemetry._current.set(resend)
             try:
                 # As the bot builds a cached track's message.
-                view = await TrackChapters(cache).record_download(
-                    result.video_id, result.chapters
-                )
+                view = await TrackChapters(cache).lookup(result.video_id)
+                title = clean_title(result.title) or result.video_id
                 message = build_audio_message(
-                    result.title,
+                    title,
                     view.chapters,
                     result.video_id,
                     paginate=settings.CHAPTER_PAGES_ENABLED and view.pageable,
@@ -230,7 +230,7 @@ async def _one_case(
                     chat_id=chat_id,
                     track=Track(
                         result.video_id,
-                        title=result.title,
+                        title=title,
                         path=None,
                         path_looked_up=True,
                     ),
