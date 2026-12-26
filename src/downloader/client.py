@@ -970,7 +970,8 @@ class AudioDownloader:
         # So a drift in what the route picks shows in the stats.
         telemetry.note("format", info.get("format_id"))
         telemetry.note("abr", info.get("abr"))
-        telemetry.note("player_js", "skipped" if skip_player_js else "used")
+        if _is_youtube(url):
+            telemetry.note("player_js", "skipped" if skip_player_js else "used")
         return info, dl_dir
 
     async def _fetch_playlist_metadata(

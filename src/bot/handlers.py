@@ -10,6 +10,7 @@ import contextlib
 import logging
 import time
 from collections import Counter
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 from telegram import Message, Update
@@ -88,6 +89,39 @@ _chapter_page_edit_locks: dict[tuple[int, int], asyncio.Lock] = {}
 # already holds a track may call anything that takes it again. Playlists have no
 # single cache key and are not deduplicated.
 _media_locks = KeyedLock(reentrant=True)
+
+
+@contextlib.asynccontextmanager
+async def _hold_track(video_id: str | None) -> AsyncIterator[None]:
+    """Hold the media lock of *video_id*, recording how long that took.
+
+    Another request for the same track holds it while it downloads. Nothing to
+    hold for None (a playlist, a short link), and nothing to wait for when this
+    task already holds the track.
+    """
+    if video_id is None or _media_locks.is_held_by_current_task(video_id):
+        yield
+        return
+    waiting_since = time.monotonic()
+    async with _media_locks.hold(video_id):
+        telemetry.record("lock_wait", time.monotonic() - waiting_since)
+        yield
+
+
+def _request_telemetry(
+    command: str, parsed_url: ParsedURL
+) -> contextlib.AbstractContextManager[telemetry.RequestEvent]:
+    """Open the one event a command logs, whatever path it ends up taking.
+
+    Opened inside ``request.progress()``, which suppresses what escapes it, so
+    an unexpected exception is still recorded as the outcome.
+    """
+    return telemetry.request(
+        command,
+        platform=parsed_url.platform.value,
+        url_type=parsed_url.url_type.name.lower(),
+        video_id=parsed_url.video_id,
+    )
 
 
 async def _evict_for_redownload(cache: CacheBackend, video_id: str) -> None:
@@ -172,7 +206,8 @@ async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not await request.take_rate_slot():
         return
     async with request.progress("handle_url") as progress:
-        await _process_url(update, context, progress, parsed_url)
+        with _request_telemetry("url", parsed_url):
+            await _process_url(update, context, progress, parsed_url)
 
 
 # ---------------------------------------------------------------------------
@@ -205,19 +240,17 @@ async def handle_redownload(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     cache = request.deps.cache
     video_id = parsed_url.video_id
     async with request.progress("handle_redownload") as progress:
-        if video_id:
+        with _request_telemetry("redownload", parsed_url):
             # Hold the track across evict + redownload, so the eviction cannot
             # land between a concurrent request's cache check and its upload.
-            async with _media_locks.hold(video_id):
-                await _evict_for_redownload(cache, video_id)
+            async with _hold_track(video_id):
+                # Playlists have no top-level cache key: nothing to evict.
+                if video_id is not None:
+                    await _evict_for_redownload(cache, video_id)
+                    telemetry.note("cache", "miss")
                 await _process_url(
-                    update, context, progress, parsed_url, force_redownload=True
+                    update, context, progress, parsed_url, skip_cache_lookup=True
                 )
-        else:
-            # Playlists have no top-level cache key: nothing to evict, no dedup.
-            await _process_url(
-                update, context, progress, parsed_url, force_redownload=True
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -518,6 +551,7 @@ async def _resend_cached_audio(
         progress=progress,
     )
     if sent is not None:
+        telemetry.note("tracks_sent", 1)
         await finish(progress)
         return
 
@@ -529,6 +563,7 @@ async def _resend_cached_audio(
         "falling through to fresh download",
         video_id,
     )
+    telemetry.note("cache", "stale")
     await _reset_after_failed_send(progress)
     if parsed_url is None:
         await progress.set_step(
@@ -537,7 +572,7 @@ async def _resend_cached_audio(
             "The cached copy is gone — send the link to download it again",
         )
         return
-    await _process_url(update, context, progress, parsed_url, force_redownload=True)
+    await _process_url(update, context, progress, parsed_url, skip_cache_lookup=True)
 
 
 async def _reset_after_failed_send(progress: ProgressManager) -> None:
@@ -592,49 +627,54 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     video_id = parsed_url.video_id
 
     async with request.progress("handle_refresh") as progress:
-        # --- Cache miss → full download (no silent no-op) ----------------
-        # parsed_url.video_id is None for on.soundcloud.com short URLs; we
-        # can't key the cache without resolving the slug first. Falling
-        # through to a full download is suboptimal (it re-downloads audio
-        # that may already be cached under the resolved sc_slug) but still
-        # correct — the user gets the track they asked to refresh. Users who
-        # want the cheap metadata-only path should paste the canonical URL.
-        if not video_id or not await cache.exists(video_id):
-            await _process_url(update, context, progress, parsed_url)
-            return
+        with _request_telemetry("refresh", parsed_url):
+            # --- Cache miss → full download (no silent no-op) ----------------
+            # parsed_url.video_id is None for on.soundcloud.com short URLs; we
+            # can't key the cache without resolving the slug first. Falling
+            # through to a full download is suboptimal (it re-downloads audio
+            # that may already be cached under the resolved sc_slug) but still
+            # correct — the user gets the track they asked to refresh. Users who
+            # want the cheap metadata-only path should paste the canonical URL.
+            if not video_id or not await cache.exists(video_id):
+                await _process_url(update, context, progress, parsed_url)
+                return
 
-        # --- Cache hit → metadata-only refresh ---------------------------
-        # The audio file is already cached; only upstream metadata is fetched.
-        # Keep this out of the DOWNLOADING step so the progress UI does not
-        # imply that the audio is being downloaded again.
-        await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
-        await progress.set_step(
-            Step.PROCESSING, StepStatus.ACTIVE, "Fetching metadata…"
-        )
-        try:
-            metadata = await downloader.fetch_metadata(parsed_url)
-        except (VideoUnavailableError, DownloadError) as exc:
-            logger.info("Refresh metadata fetch failed for %s", video_id, exc_info=True)
-            await progress.set_step(Step.PROCESSING, StepStatus.ERROR)
-            await _edit_error(progress, f"❌ {_user_facing_error(exc)}")
-            return
+            # --- Cache hit → metadata-only refresh ---------------------------
+            # The audio file is already cached; only upstream metadata is fetched.
+            # Keep this out of the DOWNLOADING step so the progress UI does not
+            # imply that the audio is being downloaded again.
+            telemetry.note("cache", "hit")
+            await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
+            await progress.set_step(
+                Step.PROCESSING, StepStatus.ACTIVE, "Fetching metadata…"
+            )
+            try:
+                metadata = await downloader.fetch_metadata(parsed_url)
+            except (VideoUnavailableError, DownloadError) as exc:
+                telemetry.note("outcome", f"download_error:{exc.kind.value}")
+                logger.info(
+                    "Refresh metadata fetch failed for %s", video_id, exc_info=True
+                )
+                await progress.set_step(Step.PROCESSING, StepStatus.ERROR)
+                await _edit_error(progress, f"❌ {_user_facing_error(exc)}")
+                return
 
-        # The stored upstream set is updated, but a hand-entered set still wins
-        # for display — /refresh must not undo /timestamps.
-        view = await request.deps.chapters.refresh(video_id, metadata.chapters)
+            # The stored upstream set is updated, but a hand-entered set still wins
+            # for display — /refresh must not undo /timestamps.
+            view = await request.deps.chapters.refresh(video_id, metadata.chapters)
 
-        await progress.set_step(Step.PROCESSING, StepStatus.DONE)
+            await progress.set_step(Step.PROCESSING, StepStatus.DONE)
 
-        display_title = clean_title(metadata.title) or video_id
-        await _resend_cached_audio(
-            update,
-            context,
-            progress,
-            parsed_url=parsed_url,
-            video_id=video_id,
-            display_title=display_title,
-            view=view,
-        )
+            display_title = clean_title(metadata.title) or video_id
+            await _resend_cached_audio(
+                update,
+                context,
+                progress,
+                parsed_url=parsed_url,
+                video_id=video_id,
+                display_title=display_title,
+                view=view,
+            )
 
 
 _CHAPTERS_USAGE = (
@@ -839,7 +879,7 @@ async def _process_url(
     context: ContextTypes.DEFAULT_TYPE,
     progress: ProgressManager,
     parsed_url: ParsedURL,
-    force_redownload: bool = False,
+    skip_cache_lookup: bool = False,
 ) -> None:
     """Serialize same-video processing, then run the cache/download/upload flow.
 
@@ -854,31 +894,17 @@ async def _process_url(
     request sees a fully durable cache entry (audio + file_id + chapters) rather
     than racing a half-written one.
 
-    When *force_redownload* is True the cache-hit short-circuit is skipped and
-    the download always runs. Callers that pass True are expected to have
-    evicted any cached entry already, so the fresh download replaces it.
+    With *skip_cache_lookup* the download always runs: the caller has evicted
+    the track, or found nothing to send behind its cache entry. That caller has
+    also noted what the cache held.
+
+    The caller owns the telemetry event. /timestamps opens none, so nothing is
+    logged for a download it falls back to.
     """
-    if update.message is None:
-        return
-    with telemetry.request(
-        "redownload" if force_redownload else "url",
-        platform=parsed_url.platform.value,
-        url_type=parsed_url.url_type.name.lower(),
-        video_id=parsed_url.video_id,
-    ):
-        lock_key = parsed_url.video_id
-        if lock_key is None:  # a playlist: no single key to serialise on
-            await _process_url_inner(
-                update, context, progress, parsed_url, force_redownload
-            )
-            return
-        waiting_since = time.monotonic()
-        async with _media_locks.hold(lock_key):
-            # Another request for the same track holds it while it downloads.
-            telemetry.record("lock_wait", time.monotonic() - waiting_since)
-            await _process_url_inner(
-                update, context, progress, parsed_url, force_redownload
-            )
+    async with _hold_track(parsed_url.video_id):
+        await _process_url_inner(
+            update, context, progress, parsed_url, skip_cache_lookup
+        )
 
 
 async def _process_url_inner(
@@ -886,7 +912,7 @@ async def _process_url_inner(
     context: ContextTypes.DEFAULT_TYPE,
     progress: ProgressManager,
     parsed_url: ParsedURL,
-    force_redownload: bool,
+    skip_cache_lookup: bool,
 ) -> None:
     """Cache check → download → upload, with the track already locked."""
     if update.message is None:
@@ -898,8 +924,9 @@ async def _process_url_inner(
     paginate = settings.CHAPTER_PAGES_ENABLED
 
     # --- Cache check (single videos only) --------------------------------
-    cache_hit = bool(not force_redownload and video_id and await cache.exists(video_id))
-    if video_id is not None:  # a playlist never checks the cache
+    cache_hit = False
+    if video_id is not None and not skip_cache_lookup:
+        cache_hit = await cache.exists(video_id)
         telemetry.note("cache", "hit" if cache_hit else "miss")
     if cache_hit and video_id is not None:
         await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")

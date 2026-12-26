@@ -8,7 +8,8 @@ so yt-dlp's progress hook in its worker thread sees the same event.
 
 When the block ends the event is logged once as ``request {json}``.
 ``scripts/request_stats.py`` summarises those lines from the production log,
-and ``scripts/bench.py`` collects the same events into a benchmark result.
+and ``scripts/bench.py`` collects the same events, through :func:`capture`,
+into a benchmark result.
 
 Outside a request every helper is a no-op, so code that records phases works
 the same in tests and scripts that never open an event.
@@ -97,11 +98,12 @@ class RequestEvent:
 
 
 @contextlib.contextmanager
-def request(command: str, **fields: Any) -> Iterator[RequestEvent]:
-    """Open an event for one request and log it when the block ends.
+def capture(command: str, **fields: Any) -> Iterator[RequestEvent]:
+    """Make an event current for the block and hand it over, without logging it.
 
     An exception escaping the block is noted as the outcome and re-raised. A
-    block that sets no outcome of its own is logged as ``ok``.
+    block that sets no outcome of its own ends as ``ok``. Blocks nest: the
+    event that was current before is again afterwards.
     """
     event = RequestEvent(command=command, fields=dict(fields))
     token = _current.set(event)
@@ -113,10 +115,25 @@ def request(command: str, **fields: Any) -> Iterator[RequestEvent]:
     finally:
         _current.reset(token)
         event.fields.setdefault("outcome", "ok")
-        try:
-            logger.info("request %s", json.dumps(event.finish(), sort_keys=True))
-        except Exception:  # telemetry must never break a request
-            logger.warning("Could not log the request event", exc_info=True)
+
+
+@contextlib.contextmanager
+def request(command: str, **fields: Any) -> Iterator[RequestEvent]:
+    """:func:`capture` an event for one request and log it when the block ends."""
+    event: RequestEvent | None = None
+    try:
+        with capture(command, **fields) as event:
+            yield event
+    finally:
+        if event is not None:
+            _log(event)
+
+
+def _log(event: RequestEvent) -> None:
+    try:
+        logger.info("request %s", json.dumps(event.finish(), sort_keys=True))
+    except Exception:  # telemetry must never break a request
+        logger.warning("Could not log the request event", exc_info=True)
 
 
 def current() -> RequestEvent | None:

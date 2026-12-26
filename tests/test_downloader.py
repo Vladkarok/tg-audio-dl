@@ -2637,6 +2637,21 @@ class TestPlayerJsFallback:
         assert event.fields["player_js"] == "skipped"
         assert "player_js_fallback" not in event.fields
 
+    async def test_soundcloud_has_no_player_js_to_note(
+        self, tmp_path: Path, no_real_retry_delays
+    ) -> None:
+        from src.downloader.url_parser import parse_soundcloud_url
+
+        parsed = parse_soundcloud_url("https://soundcloud.com/artist/t1")
+
+        _, event = await self._download(
+            self._downloader(tmp_path, no_real_retry_delays), [None], parsed
+        )
+
+        assert event.fields["outcome"] == "ok"
+        assert "raised" not in event.fields
+        assert "player_js" not in event.fields
+
     async def test_no_formats_falls_back_at_once_and_pauses_the_route(
         self, tmp_path: Path, no_real_retry_delays
     ) -> None:

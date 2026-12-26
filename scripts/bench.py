@@ -179,32 +179,29 @@ async def _one_case(
     rows: list[dict[str, Any]] = []
     try:
         # --- fresh: download, store, upload ----------------------------
-        fresh = telemetry.RequestEvent(command="bench")
-        token = telemetry._current.set(fresh)
-        try:
-            with telemetry.timed("download"):
-                results = await downloader.download(parsed_url)
-            result = results[0]
-            fresh.note("downloaded_bytes", result.file_size_bytes)
-            fresh.note("audio_s", result.duration_seconds)
-            fresh.note("chapters", len(result.chapters or ()))
-            sent = await send_downloaded_track(
-                bot,
-                cache,
-                chat_id=chat_id,
-                result=result,
-                paginate=settings.CHAPTER_PAGES_ENABLED,
-            )
-            fresh.note("outcome", "ok" if sent else "send_failed")
-        except DownloadError as exc:
-            fresh.note("outcome", f"download_error:{exc.kind.value}")
-            result = None
-        except Exception as exc:
-            logger.exception("fresh request failed")
-            fresh.note("outcome", f"exception:{type(exc).__name__}")
-            result = None
-        finally:
-            telemetry._current.reset(token)
+        with telemetry.capture("bench") as fresh:
+            try:
+                with telemetry.timed("download"):
+                    results = await downloader.download(parsed_url)
+                result = results[0]
+                fresh.note("downloaded_bytes", result.file_size_bytes)
+                fresh.note("audio_s", result.duration_seconds)
+                fresh.note("chapters", len(result.chapters or ()))
+                sent = await send_downloaded_track(
+                    bot,
+                    cache,
+                    chat_id=chat_id,
+                    result=result,
+                    paginate=settings.CHAPTER_PAGES_ENABLED,
+                )
+                fresh.note("outcome", "ok" if sent else "send_failed")
+            except DownloadError as exc:
+                fresh.note("outcome", f"download_error:{exc.kind.value}")
+                result = None
+            except Exception as exc:
+                logger.exception("fresh request failed")
+                fresh.note("outcome", f"exception:{type(exc).__name__}")
+                result = None
         rows.append(_row(parsed_url, run, "fresh", fresh.finish()))
 
         # The upload stored a file_id: time the path a cached track takes.
@@ -212,37 +209,34 @@ async def _one_case(
             rows.append(_row(parsed_url, run, "resend", {"outcome": "no_file_id"}))
         elif result is not None:
             await asyncio.sleep(_PAUSE_SECONDS)
-            resend = telemetry.RequestEvent(command="bench")
-            token = telemetry._current.set(resend)
-            try:
-                # As the bot builds a cached track's message.
-                view = await TrackChapters(cache).lookup(result.video_id)
-                title = clean_title(result.title) or result.video_id
-                message = build_audio_message(
-                    title,
-                    view.chapters,
-                    result.video_id,
-                    paginate=settings.CHAPTER_PAGES_ENABLED and view.pageable,
-                )
-                msg = await send_track(
-                    bot,
-                    cache,
-                    chat_id=chat_id,
-                    track=Track(
+            with telemetry.capture("bench") as resend:
+                try:
+                    # As the bot builds a cached track's message.
+                    view = await TrackChapters(cache).lookup(result.video_id)
+                    title = clean_title(result.title) or result.video_id
+                    message = build_audio_message(
+                        title,
+                        view.chapters,
                         result.video_id,
-                        title=title,
-                        path=None,
-                        path_looked_up=True,
-                    ),
-                    message=message,
-                    progress=None,
-                )
-                resend.note("outcome", "ok" if msg else "send_failed")
-            except Exception as exc:
-                logger.exception("resend failed")
-                resend.note("outcome", f"exception:{type(exc).__name__}")
-            finally:
-                telemetry._current.reset(token)
+                        paginate=settings.CHAPTER_PAGES_ENABLED and view.pageable,
+                    )
+                    msg = await send_track(
+                        bot,
+                        cache,
+                        chat_id=chat_id,
+                        track=Track(
+                            result.video_id,
+                            title=title,
+                            path=None,
+                            path_looked_up=True,
+                        ),
+                        message=message,
+                        progress=None,
+                    )
+                    resend.note("outcome", "ok" if msg else "send_failed")
+                except Exception as exc:
+                    logger.exception("resend failed")
+                    resend.note("outcome", f"exception:{type(exc).__name__}")
             rows.append(_row(parsed_url, run, "resend", resend.finish()))
     finally:
         await _delete_sent(bot, chat_id)

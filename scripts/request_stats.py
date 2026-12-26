@@ -5,6 +5,8 @@
 
 What real use looked like: how many requests, how many failed and why, the
 cache hit rate, and the medians of each phase for new and cached tracks.
+/refresh is timed on its own: it asks for the metadata again before it sends a
+cached track, which would make a plain cache hit look slow.
 """
 
 from __future__ import annotations
@@ -47,7 +49,12 @@ def render(events: list[dict[str, Any]]) -> str:
     )
     caches = Counter(e.get("cache", "?") for e in events)
     out.append("cache: " + ", ".join(f"{k} {v}" for k, v in caches.items()))
-    routes = Counter(e["player_js"] for e in events if "player_js" in e)
+    # Older bots noted a player JS route for SoundCloud too, where there is none.
+    routes = Counter(
+        e["player_js"]
+        for e in events
+        if "player_js" in e and e.get("platform") != "soundcloud"
+    )
     if routes:
         fallbacks = sum(1 for e in events if e.get("player_js_fallback"))
         out.append(
@@ -65,12 +72,20 @@ def render(events: list[dict[str, Any]]) -> str:
     reasons = Counter(e["retry_reason"][:80] for e in events if e.get("retry_reason"))
     for reason, count in reasons.most_common(5):
         out.append(f"retried {count}x: {reason}")
-    for cache in ("miss", "hit"):
-        group = [e for e in events if e.get("cache") == cache and e["outcome"] == "ok"]
+    refreshes = [e for e in events if e.get("command") == "refresh"]
+    others = [e for e in events if e.get("command") != "refresh"]
+    for name, cache, candidates in (
+        ("miss", "miss", others),
+        ("hit", "hit", others),
+        ("refresh of a cached track", "hit", refreshes),
+    ):
+        group = [
+            e for e in candidates if e.get("cache") == cache and e["outcome"] == "ok"
+        ]
         if not group:
             continue
         phases = sorted({p for e in group for p in e.get("phases", {})})
-        out.append(f"\n{cache} ({len(group)} ok), median seconds:")
+        out.append(f"\n{name} ({len(group)} ok), median seconds:")
         out.append(f"  total {_median([e['total_s'] for e in group])}")
         for phase in phases:
             values = [e["phases"][phase] for e in group if phase in e["phases"]]

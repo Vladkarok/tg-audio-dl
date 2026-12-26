@@ -111,6 +111,43 @@ def test_the_youtube_route_and_retries_are_summarised() -> None:
     assert "retried 1x: HTTP Error 403" in text
 
 
+def _event(command: str, total: float, **fields) -> dict:
+    return {"command": command, "outcome": "ok", "total_s": total, **fields}
+
+
+def test_only_youtube_requests_count_towards_the_player_js_route() -> None:
+    text = render_stats(
+        [
+            _event("url", 5, platform="youtube", player_js="skipped"),
+            _event("url", 5, platform="soundcloud", player_js="skipped"),
+            _event("url", 5, platform="soundcloud"),
+        ]
+    )
+
+    assert "YouTube player JS: skipped 1; fell back 0" in text
+
+
+def test_soundcloud_alone_has_no_player_js_line() -> None:
+    text = render_stats([_event("url", 5, platform="soundcloud", player_js="used")])
+
+    assert "player JS" not in text
+
+
+def test_a_refresh_is_timed_apart_from_hits_and_misses() -> None:
+    text = render_stats(
+        [
+            _event("url", 1, cache="hit"),
+            _event("refresh", 9, cache="hit"),
+            _event("url", 20, cache="miss"),
+            _event("refresh", 80, cache="miss"),
+        ]
+    )
+
+    assert "miss (1 ok), median seconds:\n  total 20.00" in text
+    assert "\nhit (1 ok), median seconds:\n  total 1.00" in text
+    assert "refresh of a cached track (1 ok), median seconds:\n  total 9.00" in text
+
+
 def test_rows_without_a_url_compare_with_older_ones_that_have_it() -> None:
     new_row = _run(5)
     del new_row["url"]
