@@ -381,6 +381,7 @@ async def post_init(application: Application[Any, Any, Any, Any, Any, Any]) -> N
         download_dir=settings.tmp_dir,
         max_file_size_bytes=settings.max_file_size_bytes,
         proxy_url=settings.PROXY_URL,
+        geo_proxy_url=settings.GEO_PROXY_URL,
         cookies_file=settings.COOKIES_FILE,
         download_timeout=settings.DOWNLOAD_TIMEOUT_SECONDS,
         skip_player_js=settings.YOUTUBE_SKIP_PLAYER_JS,

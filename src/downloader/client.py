@@ -682,6 +682,7 @@ class AudioDownloader:
         download_timeout: int = 1800,
         retry_policy: RetryPolicy = _PRODUCTION_RETRY,
         skip_player_js: bool = True,
+        geo_proxy_url: str | None = None,
     ) -> None:
         self._download_dir = download_dir
         # Try YouTube without its player JS first; see _ydl_options.
@@ -689,6 +690,7 @@ class AudioDownloader:
         self._no_js_paused_until = 0.0
         self._max_file_size_bytes = max_file_size_bytes
         self._proxy_url = proxy_url
+        self._geo_proxy_url = geo_proxy_url if geo_proxy_url != proxy_url else None
         self._cookies_file = cookies_file
         self._semaphore = asyncio.Semaphore(max_concurrent_downloads)
         self._download_timeout = download_timeout
@@ -953,6 +955,18 @@ class AudioDownloader:
                     last_chance=delay is None,
                 )
             except DownloadError as exc:
+                if exc.kind is FailureKind.GEO_BLOCKED and self._geo_proxy_url:
+                    # One fresh attempt with full extraction. A failure here
+                    # must not enter the normal retry or player JS loops.
+                    telemetry.add("retries", 1)
+                    telemetry.note("retry_reason", "geo_blocked")
+                    return await self._attempt(
+                        url,
+                        progress_callback,
+                        loop,
+                        skip_player_js=False,
+                        proxy_url=self._geo_proxy_url,
+                    )
                 if exc.kind is not FailureKind.TRANSIENT:
                     raise
                 if delay is None:
@@ -997,7 +1011,9 @@ class AudioDownloader:
         """
         skip = route.skip_player_js
         try:
-            return await self._attempt(url, progress_callback, loop, skip)
+            return await self._attempt(
+                url, progress_callback, loop, skip, proxy_url=self._proxy_url
+            )
         except DownloadError as exc:
             if not skip:
                 raise
@@ -1008,7 +1024,9 @@ class AudioDownloader:
             logger.warning(
                 "Download without the player JS failed, retrying with it now: %s", exc
             )
-            result = await self._attempt(url, progress_callback, loop, False)
+            result = await self._attempt(
+                url, progress_callback, loop, False, proxy_url=self._proxy_url
+            )
             self._pause_no_js_route()
             return result
 
@@ -1018,6 +1036,8 @@ class AudioDownloader:
         progress_callback: ProgressCallback | None,
         loop: asyncio.AbstractEventLoop,
         skip_player_js: bool,
+        *,
+        proxy_url: str | None,
     ) -> tuple[dict[str, Any], Path]:
         """Run yt-dlp once in a fresh isolation dir. Cleans up when it fails."""
         # Keyed by a uuid token, so the output path is never shared with
@@ -1028,7 +1048,7 @@ class AudioDownloader:
         clock = _PhaseClock()
         ydl_opts = _ydl_options(
             _Purpose.DOWNLOAD,
-            proxy_url=self._proxy_url,
+            proxy_url=proxy_url,
             cookies_file=self._cookies_file,
             socket_timeout=self._download_timeout,
             source_url=url,

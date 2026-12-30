@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     AWS_REGION: str = "us-east-1"
 
     PROXY_URL: str | None = None
+    GEO_PROXY_URL: str | None = None
     COOKIES_FILE: str | None = None
 
     MAX_FILE_SIZE_MB: int = 2000
@@ -118,6 +119,7 @@ class Settings(BaseSettings):
     @field_validator(
         "TELEGRAM_LOCAL_SERVER_URL",
         "PROXY_URL",
+        "GEO_PROXY_URL",
         "S3_BUCKET",
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
@@ -254,15 +256,15 @@ class Settings(BaseSettings):
             )
         return v
 
-    @field_validator("PROXY_URL")
+    @field_validator("PROXY_URL", "GEO_PROXY_URL")
     @classmethod
-    def validate_proxy_url(cls, v: str | None) -> str | None:
+    def validate_proxy_url(cls, v: str | None, info: ValidationInfo) -> str | None:
         if v is None:
             return v
         valid_schemes = ("http://", "https://", "socks4://", "socks5://")
         if not v.startswith(valid_schemes):
             raise ValueError(
-                "PROXY_URL must start with http://, https://, socks4://, or socks5://"
+                f"{info.field_name} must start with http://, https://, socks4://, or socks5://"
             )
         return v
 
