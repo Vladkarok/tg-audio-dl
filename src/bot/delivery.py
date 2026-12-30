@@ -12,13 +12,11 @@ They own:
 - the progress steps of a send.
 
 Callers decide what the message says (an :class:`AudioMessage`) and what to do
-when there is nothing to send. :func:`finish` closes a progress message the
-same way everywhere.
+when there is nothing to send.
 """
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import logging
 import math
@@ -34,7 +32,7 @@ from src import telemetry
 from src.bot.captions import AudioMessage, build_audio_message
 from src.bot.chapters import TrackChapters
 from src.bot.media import read_tags
-from src.bot.progress import ProgressManager, Step, StepStatus
+from src.bot.progress import ProgressManager
 from src.cache.base import CacheBackend
 from src.downloader.client import DownloadResult
 from src.utils.sanitize import clean_title, sanitize_filename
@@ -44,9 +42,6 @@ logger = logging.getLogger(__name__)
 # The local Bot API waits for the upstream upload before replying.
 _SEND_TIMEOUT = 300
 _UPLOAD_BYTES_PER_SECOND = 2 * 1024 * 1024
-
-# How long a finished progress message stays before it is deleted.
-FINISH_DELAY_SECONDS = 2.0
 
 # Where the hardlink that carries the download filename is made. A directory,
 # so the cache's own `*.m4a` glob (not recursive) cannot mistake a link for a
@@ -209,13 +204,6 @@ async def _send_track(
     return sent
 
 
-async def finish(progress: ProgressManager) -> None:
-    """Mark the send done, leave the message up briefly, then delete it."""
-    await progress.set_step(Step.UPLOADING, StepStatus.DONE)
-    await asyncio.sleep(FINISH_DELAY_SECONDS)
-    await progress.delete()
-
-
 async def send_chapter_index(
     bot: Bot,
     chat_id: int,
@@ -265,8 +253,7 @@ async def _send_by_file_id(
         return None
     try:
         if progress is not None:
-            await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
-            await progress.start_upload_animation()
+            await progress.uploading()
         # Timed only when there is an id to send: a miss is not a resend.
         with telemetry.timed("send_file_id"):
             return await bot.send_audio(
@@ -328,16 +315,15 @@ async def _upload(
     progress: ProgressManager | None,
 ) -> Message:
     if progress is not None:
-        await progress.set_step(Step.PROCESSING, StepStatus.ACTIVE)
-        await progress.start_animation(Step.PROCESSING)
+        await progress.processing()
     tags = read_tags(path)
     artist = track.artist if track.artist is not None else tags.artist
     cover = tags.thumbnail_jpeg()
     thumbnail = InputFile(cover, filename="cover.jpg") if cover else None
     safe_filename = sanitize_filename(track.title) or track.video_id
     if progress is not None:
-        await progress.set_step(Step.PROCESSING, StepStatus.DONE)
-        await progress.start_upload_animation()
+        await progress.processed()
+        await progress.uploading()
     # Send the path, never an open handle: python-telegram-bot reads a handle
     # fully into memory, and a long track is bigger than the container's
     # memory limit. Against the local Bot API server the path is passed as a

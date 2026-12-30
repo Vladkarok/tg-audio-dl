@@ -30,7 +30,6 @@ from src.bot.chapters import ChapterView
 from src.bot.commands import help_lines
 from src.bot.delivery import (
     Track,
-    finish,
     send_chapter_index,
     send_downloaded_track,
     send_track,
@@ -38,13 +37,12 @@ from src.bot.delivery import (
 from src.bot.deps import deps
 from src.bot.guard import admit, is_allowed
 from src.bot.media import AudioTags, read_tags
-from src.bot.progress import ProgressManager, Step, StepStatus
+from src.bot.progress import ProgressManager
 from src.bot.timestamps import TimestampParseError, parse_timestamps
 from src.cache.base import CacheBackend, Eviction
 from src.chapter_types import Chapters
 from src.downloader.client import (
     DownloadError,
-    DownloadProgress,
     DownloadResult,
     FileTooLargeError,
     VideoUnavailableError,
@@ -437,10 +435,8 @@ async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
 
         async with request.progress("handle_timestamps") as progress:
-            await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
-            await progress.set_step(
-                Step.PROCESSING, StepStatus.DONE, "Timestamps saved"
-            )
+            await progress.found_in_cache()
+            await progress.processed("Timestamps saved")
             if display_title is None:
                 cached_path = await cache.get(video_id)
                 if cached_path is not None:
@@ -552,7 +548,7 @@ async def _resend_cached_audio(
     )
     if sent is not None:
         telemetry.note("tracks_sent", 1)
-        await finish(progress)
+        await progress.finish()
         return
 
     # Stale cache: exists() said yes but there is no audio and no usable
@@ -564,22 +560,12 @@ async def _resend_cached_audio(
         video_id,
     )
     telemetry.note("cache", "stale")
-    await _reset_after_failed_send(progress)
     if parsed_url is None:
-        await progress.set_step(
-            Step.UPLOADING,
-            StepStatus.ERROR,
+        await progress.upload_failed(
             "The cached copy is gone — send the link to download it again",
         )
         return
     await _process_url(update, context, progress, parsed_url, skip_cache_lookup=True)
-
-
-async def _reset_after_failed_send(progress: ProgressManager) -> None:
-    """Clear the upload state a failed send left, before a fresh download."""
-    await progress.stop_upload_animation()
-    await progress.set_step(Step.PROCESSING, StepStatus.PENDING)
-    await progress.set_step(Step.UPLOADING, StepStatus.PENDING)
 
 
 # ---------------------------------------------------------------------------
@@ -645,12 +631,8 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 # Keep this out of the DOWNLOADING step so the progress UI does not
                 # imply that the audio is being downloaded again.
                 telemetry.note("cache", "hit")
-                await progress.set_step(
-                    Step.DOWNLOADING, StepStatus.DONE, "Found in cache"
-                )
-                await progress.set_step(
-                    Step.PROCESSING, StepStatus.ACTIVE, "Fetching metadata…"
-                )
+                await progress.found_in_cache()
+                await progress.processing("Fetching metadata…")
                 try:
                     metadata = await downloader.fetch_metadata(parsed_url)
                 except (VideoUnavailableError, DownloadError) as exc:
@@ -658,15 +640,14 @@ async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     logger.info(
                         "Refresh metadata fetch failed for %s", video_id, exc_info=True
                     )
-                    await progress.set_step(Step.PROCESSING, StepStatus.ERROR)
-                    await _edit_error(progress, f"❌ {_user_facing_error(exc)}")
+                    await progress.fail(f"❌ {_user_facing_error(exc)}")
                     return
 
                 # The stored upstream set is updated, but a hand-entered set still wins
                 # for display — /refresh must not undo /timestamps.
                 view = await request.deps.chapters.refresh(video_id, metadata.chapters)
 
-                await progress.set_step(Step.PROCESSING, StepStatus.DONE)
+                await progress.processed()
 
                 display_title = clean_title(metadata.title) or video_id
                 await _resend_cached_audio(
@@ -955,7 +936,7 @@ async def _process_url_inner(
         cache_hit = await cache.exists(video_id)
         telemetry.note("cache", "hit" if cache_hit else "miss")
     if cache_hit and video_id is not None:
-        await progress.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
+        await progress.found_in_cache()
         # A failed read must not cost the user a stored file_id that would
         # have worked: send_track tries the file_id first and asks again.
         cached_path: Path | None = None
@@ -972,7 +953,7 @@ async def _process_url_inner(
         message = build_audio_message(
             title, view.chapters, video_id, paginate=paginate and view.pageable
         )
-        await progress.set_step(Step.PROCESSING, StepStatus.DONE)
+        await progress.processed()
         sent = await send_track(
             context.bot,
             cache,
@@ -989,14 +970,13 @@ async def _process_url_inner(
         )
         if sent is not None:
             telemetry.note("tracks_sent", 1)
-            await finish(progress)
+            await progress.finish()
             return
         # Cache metadata said "exists" but there is no audio and no usable
         # file_id (S3 error, race eviction, ...). Fall through to a fresh
         # download instead of leaving a stale progress message.
         logger.warning("Cache exists() but nothing to send for %s", video_id)
         telemetry.note("cache", "stale")
-        await _reset_after_failed_send(progress)
 
     # --- Download ---------------------------------------------------------
     chat_id = update.message.chat_id  # captured once; update.message is non-None here
@@ -1004,19 +984,7 @@ async def _process_url_inner(
     try:
         is_playlist = parsed_url.url_type == URLType.PLAYLIST
         initial_detail = "Fetching playlist…" if is_playlist else ""
-        await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE, initial_detail)
-
-        async def on_progress(dp: DownloadProgress) -> None:
-            if dp.status == "retrying":
-                # A silent 30-second gap reads as a hang; say what is happening.
-                wait = dp.eta_seconds or 0
-                await progress.set_step(
-                    Step.DOWNLOADING,
-                    StepStatus.ACTIVE,
-                    f"Download was refused, retrying in {wait}s…",
-                )
-                return
-            await progress.set_downloading_progress(dp.percentage)
+        await progress.downloading(initial_detail)
 
         # A track counts as sent only once its upload succeeded. A playlist
         # streams each track as it finishes downloading, and the downloader
@@ -1035,7 +1003,6 @@ async def _process_url_inner(
         async def deliver(result: DownloadResult) -> None:
             nonlocal sent_count, failed_count
             try:
-                await progress.set_step(Step.UPLOADING, StepStatus.ACTIVE)
                 sent = await send_downloaded_track(
                     context.bot,
                     cache,
@@ -1063,13 +1030,13 @@ async def _process_url_inner(
             await progress.set_playlist_context(
                 track_index=idx, total_tracks=total, track_title=title
             )
-            await progress.set_step(Step.DOWNLOADING, StepStatus.ACTIVE)
+            await progress.downloading()
 
         download_started = time.monotonic()
         try:
             results = await downloader.download(
                 parsed_url,
-                progress_callback=on_progress,
+                progress_callback=progress.download_progress,
                 max_tracks=settings.PLAYLIST_MAX_TRACKS,
                 track_start_callback=on_track_start if is_playlist else None,
                 track_ready_callback=on_track_ready if is_playlist else None,
@@ -1082,24 +1049,20 @@ async def _process_url_inner(
     except FileTooLargeError as exc:
         telemetry.note("outcome", "too_large")
         logger.exception("File too large for user download")
-        await progress.set_step(Step.UPLOADING, StepStatus.ERROR, "File too large")
-        await _edit_error(
-            progress,
+        await progress.fail(
             f"❌ {_user_facing_error(exc)}",
         )
         return
     except DownloadError as exc:
         telemetry.note("outcome", f"download_error:{exc.kind.value}")
         logger.exception("Download error")
-        await progress.set_step(Step.DOWNLOADING, StepStatus.ERROR)
-        await _edit_error(
-            progress,
+        await progress.fail(
             f"❌ {_user_facing_error(exc)}",
         )
         return
 
     # --- Cache store + Upload -------------------------------------------
-    await progress.set_step(Step.DOWNLOADING, StepStatus.DONE)
+    await progress.downloaded()
 
     # Upload whatever was not already streamed (a single track, or a playlist
     # track whose callback never ran). A track streamed and failed is not
@@ -1118,15 +1081,13 @@ async def _process_url_inner(
     if failed_count:
         telemetry.note("outcome", f"send_failed:{failed_count}")
         attempted = sent_count + failed_count
-        await progress.set_step(
-            Step.UPLOADING,
-            StepStatus.ERROR,
+        await progress.upload_failed(
             f"{failed_count} of {attempted} tracks could not be sent"
             if attempted > 1
             else "The track could not be sent",
         )
         return  # leave the message up so the user sees it; guard stops the rest
-    await finish(progress)
+    await progress.finish()
 
 
 def _usable_track_title(title: str | None, video_id: str) -> str | None:
@@ -1140,11 +1101,3 @@ def _usable_track_title(title: str | None, video_id: str) -> str | None:
     if "youtube.com/" in lowered or "youtu.be/" in lowered:
         return None
     return cleaned
-
-
-async def _edit_error(progress: ProgressManager, text: str) -> None:
-    """Force-update the progress message with an error summary."""
-    try:
-        await progress.edit_text(text)
-    except Exception:
-        logger.exception("Failed to edit error message")

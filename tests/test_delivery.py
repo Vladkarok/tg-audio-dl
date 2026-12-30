@@ -9,9 +9,9 @@ import pytest
 from telegram.error import NetworkError
 
 from src.bot.captions import AudioMessage, build_audio_message
-from src.bot.delivery import Track, finish, send_downloaded_track, send_track
+from src.bot.delivery import Track, send_downloaded_track, send_track
 from src.bot.media import AudioTags
-from src.bot.progress import ProgressManager, Step, StepStatus
+from src.bot.progress import ProgressManager
 from src.cache.base import EntryTooLargeError
 from src.cache.memory import InMemoryCache
 from src.downloader.client import DownloadResult
@@ -471,14 +471,6 @@ class TestSendDownloadedTrack:
             bot, InMemoryCache(), chat_id=1, result=result, paginate=True
         )
         bot.send_audio.assert_not_called()
-
-
-class TestFinish:
-    async def test_marks_done_then_deletes(self) -> None:
-        progress = _progress()
-        await finish(progress)
-        progress.set_step.assert_awaited_once_with(Step.UPLOADING, StepStatus.DONE)
-        progress.delete.assert_awaited_once()
 
 
 class TestTheUploadDoesNotReadTheFileIntoMemory:
