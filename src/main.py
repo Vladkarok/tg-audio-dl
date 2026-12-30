@@ -271,7 +271,7 @@ async def _check_proxy(
     (a home uplink, a tunnel, a provider) and is often down for a while, then
     back. A bot that exits on it crash-loops for the whole outage, and is
     useless all that time: no resends of cached tracks, no /help, no error
-    reply to anyone, and each restart drops the pending updates. Running
+    reply to anyone. Running
     without it, a request fails with a reply, and recovers on its own.
 
     Only host:port is logged, never the URL, which may carry credentials.
@@ -527,7 +527,8 @@ def main() -> None:
         )
 
     app = build_application(settings)
-    app.run_polling(drop_pending_updates=True)
+    # Keep queued commands across deploys and watchdog restarts.
+    app.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":
