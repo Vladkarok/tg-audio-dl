@@ -11,6 +11,8 @@ import threading
 
 import pytest
 
+from src.downloader.client import _Purpose, _ydl_options
+
 # ---------------------------------------------------------------------------
 # Minimal SOCKS5 echo server (no auth, CONNECT only → immediate close)
 # ---------------------------------------------------------------------------
@@ -106,33 +108,27 @@ class TestSocks5Handshake:
 class TestYtdlpProxyOpts:
     """Verify AudioDownloader properly passes proxy_url to yt-dlp opts."""
 
-    def test_proxy_url_in_ytdlp_opts(self, tmp_path) -> None:
-        import asyncio
-
-        from src.downloader.client import AudioDownloader
-
+    @pytest.mark.parametrize("purpose", list(_Purpose))
+    def test_proxy_url_in_ytdlp_opts(self, tmp_path, purpose) -> None:
         proxy = "socks5://127.0.0.1:1080"
-        dl = AudioDownloader(
-            download_dir=tmp_path,
-            max_file_size_bytes=100 * 1024 * 1024,
+        opts = _ydl_options(
+            purpose,
             proxy_url=proxy,
+            cookies_file=None,
+            socket_timeout=30,
+            output_dir=tmp_path,
         )
-        loop = asyncio.new_event_loop()
-        opts = dl._build_opts(noplaylist=True, progress_callback=None, loop=loop)
         assert opts["proxy"] == proxy
 
-    def test_no_proxy_url_omitted(self, tmp_path) -> None:
-        import asyncio
-
-        from src.downloader.client import AudioDownloader
-
-        dl = AudioDownloader(
-            download_dir=tmp_path,
-            max_file_size_bytes=100 * 1024 * 1024,
+    @pytest.mark.parametrize("purpose", list(_Purpose))
+    def test_no_proxy_url_omitted(self, tmp_path, purpose) -> None:
+        opts = _ydl_options(
+            purpose,
             proxy_url=None,
+            cookies_file=None,
+            socket_timeout=30,
+            output_dir=tmp_path,
         )
-        loop = asyncio.new_event_loop()
-        opts = dl._build_opts(noplaylist=True, progress_callback=None, loop=loop)
         assert "proxy" not in opts
 
 

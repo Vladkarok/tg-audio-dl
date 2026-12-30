@@ -1,5 +1,6 @@
 """Tests for src/config.py - written FIRST (TDD RED phase)."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -465,13 +466,72 @@ class TestCookiesFileValidation:
         s = Settings()
         assert s.COOKIES_FILE is None
 
-    def test_cookies_file_path_is_preserved(self, monkeypatch):
+    def test_cookies_file_path_is_preserved(self, monkeypatch, tmp_path):
+        cookies = tmp_path / "cookies.txt"
+        cookies.write_text("# Netscape HTTP Cookie File\n")
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
-        monkeypatch.setenv("COOKIES_FILE", "/app/cookies.txt")
+        monkeypatch.setenv("COOKIES_FILE", str(cookies))
         from src.config import Settings
 
         s = Settings()
-        assert s.COOKIES_FILE == "/app/cookies.txt"
+        assert s.COOKIES_FILE == str(cookies)
+
+    def test_a_cookies_file_yt_dlp_can_create_is_accepted(self, monkeypatch, tmp_path):
+        """yt-dlp creates a missing jar on its first save, so this works today."""
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("COOKIES_FILE", str(tmp_path / "cookies.txt"))
+        from src.config import Settings
+
+        assert Settings().COOKIES_FILE == str(tmp_path / "cookies.txt")
+
+    def test_a_missing_cookies_file_in_a_missing_dir_fails_naming_the_setting(
+        self, monkeypatch, tmp_path
+    ):
+        """A typo used to reach yt-dlp, which skips the file without a word."""
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("COOKIES_FILE", str(tmp_path / "cahce" / "cookies.txt"))
+        from src.config import Settings
+
+        with pytest.raises(ValidationError, match="COOKIES_FILE .* does not exist"):
+            Settings()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can write anything")
+    def test_a_missing_cookies_file_in_a_read_only_dir_is_refused(
+        self, monkeypatch, tmp_path
+    ):
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        locked.chmod(0o500)
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("COOKIES_FILE", str(locked / "cookies.txt"))
+        from src.config import Settings
+
+        try:
+            with pytest.raises(ValidationError, match="cannot create it"):
+                Settings()
+        finally:
+            locked.chmod(0o700)
+
+    def test_a_directory_is_not_a_cookies_file(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("COOKIES_FILE", str(tmp_path))
+        from src.config import Settings
+
+        with pytest.raises(ValidationError, match="COOKIES_FILE"):
+            Settings()
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can write anything")
+    def test_a_read_only_cookies_file_is_refused(self, monkeypatch, tmp_path):
+        """yt-dlp writes the jar back after every call, so read-only fails too."""
+        cookies = tmp_path / "cookies.txt"
+        cookies.write_text("# Netscape HTTP Cookie File\n")
+        cookies.chmod(0o400)
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("COOKIES_FILE", str(cookies))
+        from src.config import Settings
+
+        with pytest.raises(ValidationError, match="readable and writable"):
+            Settings()
 
 
 # ---------------------------------------------------------------------------
@@ -587,6 +647,10 @@ class TestHeartbeatAndPoolConfig:
 
         s = Settings()
         assert s.POOL_TIMEOUT_SECONDS == 20.0
+        # The literals build_application used before they became settings.
+        assert s.TELEGRAM_READ_TIMEOUT_SECONDS == 300.0
+        assert s.TELEGRAM_WRITE_TIMEOUT_SECONDS == 300.0
+        assert s.TELEGRAM_CONNECT_TIMEOUT_SECONDS == 30.0
         assert s.HEARTBEAT_INTERVAL_SECONDS == 30
         assert s.HEARTBEAT_PROBE_TIMEOUT_SECONDS == 20
         assert s.HEARTBEAT_MAX_FAILURES == 3
@@ -596,6 +660,21 @@ class TestHeartbeatAndPoolConfig:
         from src.config import Settings
 
         with pytest.raises((ValidationError, ValueError)):
+            Settings()
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "TELEGRAM_READ_TIMEOUT_SECONDS",
+            "TELEGRAM_WRITE_TIMEOUT_SECONDS",
+            "TELEGRAM_CONNECT_TIMEOUT_SECONDS",
+        ],
+    )
+    def test_telegram_timeouts_must_be_positive(self, monkeypatch, name):
+        monkeypatch.setenv(name, "0")
+        from src.config import Settings
+
+        with pytest.raises(ValidationError, match=name):
             Settings()
 
     def test_heartbeat_interval_too_low_rejected(self, monkeypatch):
@@ -631,3 +710,69 @@ class TestHeartbeatAndPoolConfig:
         assert s.HEARTBEAT_INTERVAL_SECONDS == 15
         assert s.HEARTBEAT_PROBE_TIMEOUT_SECONDS == 10
         assert s.HEARTBEAT_MAX_FAILURES == 5
+
+
+class TestDerivedValues:
+    """The units and directories the code reads, computed from what .env says."""
+
+    @pytest.fixture(autouse=True)
+    def _set_token(self, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token-123")
+
+    def _settings(self, **values):
+        from src.config import Settings
+
+        return Settings(_env_file=None, **values)
+
+    def test_file_size_limit_in_bytes(self):
+        assert self._settings(MAX_FILE_SIZE_MB=2000).max_file_size_bytes == (
+            2000 * 1024 * 1024
+        )
+
+    def test_cache_budget_in_bytes_truncates_a_fractional_size(self):
+        s = self._settings(CACHE_MAX_SIZE_GB=0.5)
+        assert s.cache_max_size_bytes == 512 * 1024 * 1024
+        assert isinstance(s.cache_max_size_bytes, int)
+
+    def test_working_dirs_live_under_the_cache_dir(self, tmp_path):
+        s = self._settings(CACHE_DIR=tmp_path)
+        assert s.tmp_dir == tmp_path / "tmp"
+        assert s.s3_tmp_dir == tmp_path / "s3_tmp"
+        assert s.upload_links_dir == tmp_path / ".uploads"
+
+    def test_derived_values_follow_an_override(self, tmp_path):
+        """Properties, not fields frozen at load time."""
+        s = self._settings(CACHE_DIR=tmp_path, MAX_FILE_SIZE_MB=1)
+        s.CACHE_DIR = tmp_path / "elsewhere"
+        s.MAX_FILE_SIZE_MB = 2
+        assert s.tmp_dir == tmp_path / "elsewhere" / "tmp"
+        assert s.max_file_size_bytes == 2 * 1024 * 1024
+
+
+class TestDescribeValidationError:
+    def test_names_the_setting_and_leaves_the_value_out(self, monkeypatch):
+        from src.config import Settings, describe_validation_error
+
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token-123")
+        monkeypatch.setenv("PROXY_URL", "ftp://user:hunter2@proxy:21")
+
+        with pytest.raises(ValidationError) as exc_info:
+            Settings(_env_file=None)
+
+        described = describe_validation_error(exc_info.value)
+        assert described.startswith("PROXY_URL: ")
+        assert "hunter2" not in described
+        assert "hunter2" in str(exc_info.value), "the reason this helper exists"
+
+    def test_a_cross_field_error_is_attributed_to_settings(self, monkeypatch):
+        from src.config import Settings, describe_validation_error
+
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test-token-123")
+        monkeypatch.setenv("S3_ENABLED", "true")
+
+        with pytest.raises(ValidationError) as exc_info:
+            Settings(_env_file=None)
+
+        assert describe_validation_error(exc_info.value).startswith(
+            "settings: Value error, S3_BUCKET must be set"
+        )

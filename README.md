@@ -19,7 +19,7 @@ A self-hosted Telegram bot that downloads audio from YouTube and SoundCloud and 
 cp .env.example .env
 # fill in TELEGRAM_BOT_TOKEN, TELEGRAM_API_ID, TELEGRAM_API_HASH
 # IMPORTANT: set ALLOWED_USER_IDS to restrict access (empty = public bot)
-mkdir -p cache && sudo chown 10001:10001 cache && chmod 750 cache
+mkdir -p cache && sudo chown 10001:10001 cache && sudo chmod 750 cache
 docker compose up -d
 ```
 
@@ -30,6 +30,11 @@ Deploy by pushing a version tag — the image is published to GHCR with both a p
 ```bash
 git tag v1.2.3 && git push origin v1.2.3
 ```
+
+Merging to `master` does not deploy. A scheduled workflow takes new yt-dlp
+releases and deploys them on its own only when `master` has nothing else
+unreleased; otherwise it commits the bump and fails the run so you tag by hand.
+Details in [DEPLOY.md](DEPLOY.md#automated-yt-dlp-releases).
 
 ## Configuration
 
@@ -48,13 +53,35 @@ git tag v1.2.3 && git push origin v1.2.3
 | `PLAYLIST_MAX_TRACKS` | `50` | Max tracks from a playlist |
 | `CHAPTER_PAGES_ENABLED` | `true` | Render overflowing chapter lists as paginated pages with inline nav buttons (and enable `/chapters`). Set `false` for the legacy multi-message chapter index |
 | `LOG_LEVEL` | `INFO` | Logging level (DEBUG/INFO/WARNING/ERROR/CRITICAL) |
-| `PROXY_URL` | `None` | SOCKS5/HTTP proxy for yt-dlp (required on datacenter IPs); see [DEPLOY.md](DEPLOY.md) |
+| `PROXY_URL` | `None` | SOCKS5/HTTP proxy for yt-dlp (required on datacenter IPs); see [DEPLOY.md](DEPLOY.md). Dialled once at startup: unreachable logs a warning, it does not stop the bot |
+| `COOKIES_FILE` | `None` | Netscape cookies file for yt-dlp, path inside the bot container. yt-dlp writes it back, so startup fails unless it is readable and writable, or missing in a writable directory. The bot keeps it mode 0600 |
+| `HOST_DOCKER_INTERNAL` | `host-gateway` | What `host.docker.internal` resolves to in the bot container (read by docker-compose, not the bot). Set the host's LAN IP when the proxy listens only there |
+| `TELEGRAM_READ_TIMEOUT_SECONDS` | `300` | Bot API read timeout |
+| `TELEGRAM_WRITE_TIMEOUT_SECONDS` | `300` | Bot API write timeout |
+| `TELEGRAM_CONNECT_TIMEOUT_SECONDS` | `30` | Bot API connect timeout |
 | `S3_ENABLED` | `false` | Enable S3 secondary cache |
 | `S3_BUCKET` | — | S3 bucket name (required if S3_ENABLED=true) |
 | `AWS_ACCESS_KEY_ID` | — | AWS credentials for S3 |
 | `AWS_SECRET_ACCESS_KEY` | — | AWS credentials for S3 |
 | `AWS_REGION` | `us-east-1` | AWS region for S3 |
 
+## Development
+
+```bash
+uv sync                      # Python 3.15, pinned by uv.lock
+uv run pytest                # 776 tests, coverage gate at 80%
+uv run ruff check src/ tests/
+uv run mypy src/             # strict
+```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how a message becomes an audio file
+and which module owns which rule. [GLOSSARY.md](GLOSSARY.md) defines the terms
+the code uses.
+
 ## Tech stack
 
 Python 3.15 · python-telegram-bot · yt-dlp · pydantic-settings · boto3 · mutagen · Docker
+
+## License
+
+[MIT](LICENSE)

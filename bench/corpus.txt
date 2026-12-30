@@ -1,0 +1,5 @@
+# One URL per line. scripts/bench_prod.sh reads bench/corpus.local.txt first
+# (gitignored: put the tracks you actually use there), else this file.
+
+# "Me at the zoo": 19 s, the smallest possible end-to-end run.
+https://www.youtube.com/watch?v=jNQXAC9IVRw

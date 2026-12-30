@@ -21,16 +21,18 @@ from __future__ import annotations
 import re
 import unicodedata
 
-# (start_seconds, title)
-Chapter = tuple[int, str]
+from src.bot.captions import format_timestamp
+from src.chapter_types import Chapter, Chapters
 
 # Limits. Total volume is bounded by MAX_INPUT_CHARS and MAX_CHAPTERS; the
-# per-title cap exists because one entry has to fit on a chapter page by itself.
-# The hard ceiling there is _CHAPTER_PAGE_BODY_MAX (970) minus the timestamp
-# prefix: overshoot it and _build_chapter_pages gives up, killing pagination for
-# the whole track rather than just that line. 300 leaves room for three entries
-# per page while still accepting the most verbose real tracklist entries
-# ("Artist feat. Someone - Title (Extended Club Mix) [Label 2019]" and longer).
+# per-title cap exists so a hand-entered title is shown whole. A chapter page
+# body holds up to 970 characters including the timestamp prefix, less when
+# the track title in the page header is long, and an entry longer than the body
+# is cut with an ellipsis: fine for an uploader's title, but a curator typed
+# this one and should see it as typed. 300 fits beside any track title up to
+# about 650 characters (YouTube caps titles at 100), leaves room for three
+# entries per page, and still accepts the most verbose real tracklist entries
+# ("Artist feat. Someone - Title (Extended Club Mix) [Label 2019]").
 MAX_CHAPTERS = 300
 MAX_TITLE_CHARS = 300
 MAX_INPUT_CHARS = 20_000
@@ -57,8 +59,12 @@ class TimestampParseError(ValueError):
     """Raised with a user-facing, line-numbered message."""
 
 
-def _clean_title(raw: str) -> str:
-    """Strip decoration and invisible characters from a chapter title.
+def _scrub_title(raw: str) -> str:
+    """Strip decoration and invisible characters from a pasted chapter title.
+
+    Not :func:`src.utils.sanitize.clean_title`, which removes YouTube noise
+    tags such as "[Official Video]" from a track title; a curator's chapter
+    title is kept as typed apart from what cannot be seen.
 
     Unicode category C covers zero-width joiners, bidi overrides, and other
     format controls that survive .strip() and can reorder or hide text once the
@@ -99,7 +105,7 @@ def _parse_line(line: str) -> Chapter:
     if match is None:
         raise TimestampParseError("no timestamp found")
 
-    title = _clean_title(match.group("title"))
+    title = _scrub_title(match.group("title"))
     if not title:
         raise TimestampParseError("timestamp has no title")
     if len(title) > MAX_TITLE_CHARS:
@@ -108,9 +114,7 @@ def _parse_line(line: str) -> Chapter:
     return _seconds(match), title
 
 
-def parse_timestamps(
-    text: str, duration_seconds: int | None = None
-) -> tuple[Chapter, ...]:
+def parse_timestamps(text: str, duration_seconds: int | None = None) -> Chapters:
     """Parse a pasted timestamp block into chapters.
 
     Starts must be strictly increasing: a list that jumps backwards is a paste
@@ -142,14 +146,14 @@ def parse_timestamps(
 
         if chapters and start <= chapters[-1][0]:
             errors.append(
-                f"line {lineno}: {_format_hms(start)} is not after "
-                f"{_format_hms(chapters[-1][0])}"
+                f"line {lineno}: {format_timestamp(start)} is not after "
+                f"{format_timestamp(chapters[-1][0])}"
             )
             continue
         if duration_seconds is not None and start > duration_seconds:
             errors.append(
-                f"line {lineno}: {_format_hms(start)} is past the end of the track "
-                f"({_format_hms(duration_seconds)})"
+                f"line {lineno}: {format_timestamp(start)} is past the end of the "
+                f"track ({format_timestamp(duration_seconds)})"
             )
             continue
 
@@ -169,12 +173,3 @@ def parse_timestamps(
         )
 
     return tuple(chapters)
-
-
-def _format_hms(seconds: int) -> str:
-    """Format seconds as M:SS or H:MM:SS (error messages only)."""
-    hours, rem = divmod(seconds, 3600)
-    minutes, secs = divmod(rem, 60)
-    if hours:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    return f"{minutes}:{secs:02d}"

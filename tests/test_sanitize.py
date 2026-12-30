@@ -46,6 +46,29 @@ class TestSanitizeFilename:
         assert "<" not in result
         assert ">" not in result
 
+    def test_sanitize_keeps_square_brackets(self):
+        assert sanitize_filename("Song [Remix]") == "Song [Remix]"
+
+    def test_a_cut_does_not_leave_a_trailing_separator(self):
+        """The caller appends the suffix: "Song .m4a" or "Song..m4a" would
+        be the result."""
+        for separator in (" ", "_", ".", "..."):
+            result = sanitize_filename("a" * 9 + separator + "more", max_length=10)
+            assert result == "a" * 9, repr(result)
+
+    def test_a_cut_at_a_space_is_trimmed(self):
+        assert sanitize_filename("Hello World", max_length=6) == "Hello"
+
+    def test_leading_junk_does_not_use_up_the_length(self):
+        assert sanitize_filename("___" + "a" * 100, max_length=64) == "a" * 64
+
+    def test_a_leading_dot_is_stripped(self):
+        """A leading dot makes the file hidden."""
+        assert sanitize_filename(".hidden") == "hidden"
+
+    def test_nothing_left_after_stripping_falls_back(self):
+        assert sanitize_filename(" . _ ") == "audio"
+
 
 class TestCleanTitle:
     def test_clean_title_removes_official_video(self):

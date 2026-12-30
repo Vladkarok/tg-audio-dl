@@ -4,57 +4,39 @@ import asyncio
 
 import pytest
 
+from src.config import Settings
+
 
 @pytest.fixture(autouse=True)
 def clear_env_vars(monkeypatch):
-    """Remove any real environment variables that could interfere with config tests."""
-    vars_to_clear = [
-        "TELEGRAM_BOT_TOKEN",
-        "TELEGRAM_LOCAL_SERVER_URL",
-        "CACHE_DIR",
-        "CACHE_MAX_SIZE_GB",
-        "S3_ENABLED",
-        "S3_BUCKET",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_REGION",
-        "MAX_FILE_SIZE_MB",
-        "ALLOWED_USER_IDS",
-        "LOG_LEVEL",
-        "PLAYLIST_MAX_TRACKS",
-        "RATE_LIMIT_PER_MINUTE",
-        "PROXY_URL",
-        "DOWNLOAD_TIMEOUT_SECONDS",
-        "TMP_MAX_AGE_SECONDS",
-        "TMP_CLEANUP_INTERVAL_SECONDS",
-        "POOL_TIMEOUT_SECONDS",
-        "HEARTBEAT_INTERVAL_SECONDS",
-        "HEARTBEAT_PROBE_TIMEOUT_SECONDS",
-        "HEARTBEAT_MAX_FAILURES",
-    ]
-    for var in vars_to_clear:
+    """Remove any real environment variables that could interfere with config tests.
+
+    Every Settings field, read from the model itself: a hand-kept list fell
+    behind each time a setting was added.
+    """
+    for var in Settings.model_fields:
         monkeypatch.delenv(var, raising=False)
 
 
-@pytest.fixture(autouse=True)
-def no_real_retry_delays(monkeypatch, request):
-    """Collapse the download retry backoff so no test sleeps for it.
+@pytest.fixture
+def no_real_retry_delays():
+    """A retry policy shaped like production's that never waits.
 
-    The production delays are deliberately long (see _RETRY_DELAYS_SECONDS):
-    a transient YouTube block outlives a few seconds, so the retries have to.
-    Tests assert the retry *behaviour*; the values themselves are pinned by
+    The production delays are deliberately long (see RetryPolicy): a
+    transient YouTube block outlives a few seconds, so the retries have to.
+    A test that reaches a retry passes this as ``retry_policy`` and asserts
+    the retry *behaviour*; the values themselves are pinned by
     TestRetryBackoffValues rather than by making the suite wait for them.
     """
-    if "TestRetryBackoffValues" in request.node.nodeid:
-        return  # that class asserts the real values
+    from dataclasses import replace
 
-    from src.downloader import client as downloader_module
+    from src.downloader.client import RetryPolicy
 
-    monkeypatch.setattr(
-        downloader_module,
-        "_RETRY_DELAYS_SECONDS",
-        (0.0,) * len(downloader_module._RETRY_DELAYS_SECONDS),
-    )
+    async def no_wait(_delay: float) -> None:
+        return None
+
+    production = RetryPolicy()
+    return replace(production, delays=(0.0,) * len(production.delays), sleep=no_wait)
 
 
 @pytest.fixture(autouse=True)
@@ -83,3 +65,15 @@ def patch_blocking_io_helpers(monkeypatch, request):
 
     monkeypatch.setattr(s3_module, "_run_blocking", helper)
     monkeypatch.setattr(downloader_module, "_run_blocking", helper)
+
+
+@pytest.fixture(autouse=True)
+def no_finish_delay(monkeypatch):
+    """Skip the pause before a finished progress message is deleted.
+
+    The pause is for people reading the chat; tests assert the sequence, not
+    the wait. Patching the module constant keeps asyncio.sleep untouched.
+    """
+    from src.bot import delivery
+
+    monkeypatch.setattr(delivery, "FINISH_DELAY_SECONDS", 0.0)

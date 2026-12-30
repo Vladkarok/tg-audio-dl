@@ -17,7 +17,7 @@ ssh-copy-id -i ~/.ssh/deploy_youtube_bot.pub your-server
 ### 3. Create the app directory and cache folder on the server
 
 ```bash
-ssh your-server "mkdir -p ~/youtube-download-bot/cache && sudo chown 10001:10001 ~/youtube-download-bot/cache && chmod 750 ~/youtube-download-bot/cache"
+ssh your-server "mkdir -p ~/youtube-download-bot/cache && sudo chown 10001:10001 ~/youtube-download-bot/cache && sudo chmod 750 ~/youtube-download-bot/cache"
 ```
 
 > The bot container runs as UID 10001 (non-root). The cache directory must be owned by this UID so the container can read/write cached audio files.
@@ -113,13 +113,61 @@ The workflow will:
 
 ---
 
+## How a track is uploaded
+
+The bot never uploads the bytes itself. It hands the local Bot API server a
+`file://` path and that server reads the file and sends it to Telegram. This
+is what makes 2 GB uploads possible without the bot holding a track in memory:
+python-telegram-bot reads an open file handle fully into RAM, and the bot
+container is capped at 512 MB.
+
+For that to work, **both containers mount the cache at the same path**
+(`/app/cache`), the Bot API server read-only, and `CACHE_DIR` stays inside it.
+
+The server also has to be *allowed* to read the files. Its container starts
+as root, but the image's entrypoint runs the server itself as its own
+`telegram-bot-api` user (uid/gid 101), not root. The cache belongs to the bot
+(UID 10001) and is closed to everyone else, so the server reads it as a member
+of the cache's group: `scripts/grant_sidecar_cache_access.sh` makes the cache
+group-owned by the server's group, group-readable, and setgid on every
+directory, so the files the bot writes later inherit that group. Everyone else
+stays shut out. The deploy runs it every time; it only touches entries that are
+not already right.
+
+On the host, the cache's group is whatever group has that id there (often a
+system group). Its members could read the cache if they can reach the app
+directory, so keep the app directory closed to other users (mode 750 or
+tighter on the home directory is enough).
+
+The deploy then checks all of this before it recreates anything.
+`scripts/verify_shared_cache.sh` starts a one-off container of the new bot
+image to write a probe file into `CACHE_DIR`, and a one-off container of the
+sidecar, with the mounts from the new `docker-compose.yml`, which must read it
+**as the server's own user** at the same path. If it cannot, the deploy stops
+with a message saying why, and the running bot and sidecar are untouched.
+
+The filename the user gets when saving comes from the path, not from an
+upload parameter, so the bot hardlinks the track under its title in
+`cache/.uploads/` for the duration of the send. The links are removed
+afterwards, and the startup sweep reaps any a crash left behind.
+
 ## Subsequent deploys
 
-Pushing a `v*` tag triggers a full deploy. Regular pushes to `master` only run tests and lint.
+Pushing a `v*` tag triggers a full deploy. Regular pushes to `master` (and
+merged PRs) only run tests, lint and an image build check; they reach
+production only when someone tags. The yt-dlp updater below tags on its own
+only when `master` has nothing else unreleased.
 
 ```bash
 git tag v1.2.3 && git push origin v1.2.3
 ```
+
+`scripts/deploy.sh` copies `docker-compose.yml` to the server and runs
+`docker compose up -d` across all services before recreating the bot, so a
+changed mount or environment reaches the `telegram-bot-api` sidecar too.
+Upgrading past the release that added the shared cache mount therefore
+recreates that container once. Nothing is lost: its state lives in the
+`telegram-api-data` volume.
 
 The image is pushed to GHCR with two tags:
 - `ghcr.io/<owner>/youtube-download-bot:v1.2.3` — pinned version used for the deploy
@@ -127,12 +175,43 @@ The image is pushed to GHCR with two tags:
 
 ### Automated yt-dlp releases
 
-`update-yt-dlp.yml` bumps the lockfile daily, commits, and pushes a patch tag.
-That push uses the default `GITHUB_TOKEN`, and GitHub does not start workflow
-runs for `GITHUB_TOKEN` pushes — so the tag alone deploys nothing. The updater
-therefore calls `ci.yml` directly as a reusable workflow (`build_tag` input),
-which builds and deploys the tag it just pushed. Do not "simplify" that call
-away: without it the bumped yt-dlp is tagged but never reaches the server.
+`update-yt-dlp.yml` checks PyPI every 4 hours. When a newer yt-dlp release has
+passed the one-day cooldown, it bumps `uv.lock` and commits the bump to
+`master`. What happens next depends on what else is on `master`:
+
+- **Nothing unreleased since the last tag** (only the updater's own earlier
+  bumps, if any): it pushes the next patch tag and deploys it, with nobody
+  involved.
+- **Anything else since the last tag** (a merged PR, a hand-made commit, a
+  merge commit), or when a newer `v*` tag exists that is not on `master`: it
+  pushes the bump but no tag, writes the unreleased commits and a suggested
+  tag to the run summary, and fails the run with "Manual release needed".
+  GitHub sends failure notifications for a scheduled run to whoever last
+  edited the `cron` line in the workflow (for a manual run, whoever started
+  it), so make sure that is you. Production keeps the old yt-dlp until you
+  tag `master` yourself, which ships the bump together with the work you
+  merged:
+
+  ```bash
+  git pull && git tag v1.2.3 && git push origin v1.2.3
+  ```
+
+  Only the run that commits the bump fails. Later runs find the lock already
+  current and pass, so one email per held yt-dlp version.
+
+So merging a PR no longer means "deploy at the next yt-dlp release". It
+means "this waits until I tag". The cost: while unreleased work sits on
+`master`, a yt-dlp fix waits for your tag too. Tag promptly, or keep `master`
+releasable. The rules live in `scripts/release_decision.sh` and are tested by
+`tests/test_release_decision.py`.
+
+The updater's pushes use the default `GITHUB_TOKEN`, and GitHub does not start
+workflow runs for `GITHUB_TOKEN` pushes, so its tag alone deploys nothing (and
+its untagged bump commits get no CI run on `master`; CI runs when you tag).
+The updater therefore calls `ci.yml` directly as a reusable workflow
+(`build_tag` input), which builds and deploys the tag it just pushed. Do not
+"simplify" that call away: without it the bumped yt-dlp is tagged but never
+reaches the server.
 
 ---
 
