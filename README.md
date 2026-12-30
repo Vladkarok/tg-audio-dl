@@ -46,7 +46,7 @@ Details in [DEPLOY.md](DEPLOY.md#automated-yt-dlp-releases).
 | `TELEGRAM_LOCAL_SERVER_URL` | `None` | Local Bot API server URL (set automatically in Docker) |
 | `CACHE_DIR` | `./cache` | Directory for cached audio files |
 | `CACHE_MAX_SIZE_GB` | `5.0` | Max disk cache size |
-| `MAX_FILE_SIZE_MB` | `2000` | Max file size to send |
+| `MAX_FILE_SIZE_MB` | `2000` | Maximum size in MiB. Uploads allow 60 s plus transfer time at 2 MiB/s (about 17 Mbit/s), minimum 300 s. At 2000 MiB this gives 1060 s. Slower uplinks may time out. |
 | `ALLOWED_USER_IDS` | `[]` | Allowlist (empty = public); comma-separated or JSON array |
 | `TIMESTAMP_EDITOR_IDS` | `[]` | Who may set chapter timestamps by hand with `/timestamps`. Fail-closed: empty = nobody |
 | `RATE_LIMIT_PER_MINUTE` | `5` | Requests per user per minute |
