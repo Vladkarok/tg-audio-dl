@@ -2127,6 +2127,59 @@ _GEO_MESSAGE = "The uploader has not made this video available in your country"
 class TestGeoBlockIsItsOwnKind:
     """Geo-blocks get their own error, so a fallback can act on them alone."""
 
+    async def test_geo_fallback_is_scoped_to_one_download(self, tmp_path: Path) -> None:
+        primary = "http://primary.test:8080"
+        alternate = "socks5://alternate.test:1080"
+        downloader = AudioDownloader(
+            tmp_path, 10**9, proxy_url=primary, geo_proxy_url=alternate
+        )
+        routes = []
+
+        def factory(opts):
+            routes.append(opts.get("proxy"))
+            if len(routes) == 1:
+                return _raising_ydl_cls(_GEO_MESSAGE)(opts)
+            return FakeYtdlp(FAKE_SINGLE_INFO)(opts)
+
+        with patch("src.downloader.client.yt_dlp.YoutubeDL", side_effect=factory):
+            for _ in range(2):
+                assert (await downloader.download(_make_parsed_single()))[
+                    0
+                ].video_id == VIDEO_ID
+        assert routes == [primary, alternate, primary]
+
+    @pytest.mark.parametrize(
+        ("message", "same", "count"),
+        [
+            (_GEO_MESSAGE, False, 2),
+            (_GEO_MESSAGE, True, 1),
+            ("Private video", False, 1),
+        ],
+    )
+    async def test_fallback_is_limited_to_one_geo_retry(
+        self, tmp_path, message, same, count
+    ):
+        alternate = "http://alternate.test:8080"
+        downloader = AudioDownloader(
+            tmp_path,
+            10**9,
+            proxy_url=alternate if same else None,
+            geo_proxy_url=alternate,
+            skip_player_js=False,
+        )
+        opts = []
+        with (
+            patch(
+                "src.downloader.client.yt_dlp.YoutubeDL",
+                side_effect=_raising_ydl_cls(message, opts),
+            ),
+            pytest.raises(DownloadError),
+        ):
+            await downloader.download(_make_parsed_single())
+        assert len(opts) == count
+        if count == 2:
+            assert [o.get("proxy") for o in opts] == [None, alternate]
+
     async def test_download_raises_geo_blocked_without_retrying(
         self, tmp_path: Path
     ) -> None:

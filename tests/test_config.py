@@ -408,6 +408,20 @@ def test_config_s3_enabled_without_aws_keys_accepted(monkeypatch):
 
 
 class TestProxyUrlValidation:
+    def test_geo_proxy_is_optional_and_independent(self, monkeypatch):
+        from src.config import Settings
+
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+        monkeypatch.setenv("GEO_PROXY_URL", "")
+        assert Settings().GEO_PROXY_URL is None
+        monkeypatch.setenv("GEO_PROXY_URL", "socks5://alternate.test:1080")
+        settings = Settings()
+        assert settings.GEO_PROXY_URL == "socks5://alternate.test:1080"
+        assert settings.PROXY_URL is None
+        monkeypatch.setenv("GEO_PROXY_URL", "ftp://alternate.test")
+        with pytest.raises(ValidationError, match="GEO_PROXY_URL"):
+            Settings()
+
     def test_proxy_url_socks5_accepted(self, monkeypatch):
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
         monkeypatch.setenv("PROXY_URL", "socks5://user:pass@host:1080")
