@@ -83,6 +83,9 @@ class TrackChapters:
         ):
             upstream = reported
             stored = await self._store_upstream(video_id, reported)
+        elif upstream is not None and reported is not None:
+            # Older audio can predate replication of its disk sidecar.
+            await self._cache.sync_chapters(video_id)
         return await self._view(video_id, upstream, stored=stored)
 
     async def uncached(self, video_id: str, reported: Chapters | None) -> ChapterView:

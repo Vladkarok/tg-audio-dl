@@ -60,7 +60,7 @@ Details in [DEPLOY.md](DEPLOY.md#automated-yt-dlp-releases).
 | `TELEGRAM_READ_TIMEOUT_SECONDS` | `300` | Bot API read timeout |
 | `TELEGRAM_WRITE_TIMEOUT_SECONDS` | `300` | Bot API write timeout |
 | `TELEGRAM_CONNECT_TIMEOUT_SECONDS` | `30` | Bot API connect timeout |
-| `S3_ENABLED` | `false` | Enable S3 secondary cache |
+| `S3_ENABLED` | `false` | Enable S3 secondary cache. Use `/refresh` on older cached tracks to copy existing chapters to S3 even when unchanged. |
 | `S3_BUCKET` | — | S3 bucket name (required if S3_ENABLED=true) |
 | `AWS_ACCESS_KEY_ID` | — | AWS credentials for S3 |
 | `AWS_SECRET_ACCESS_KEY` | — | AWS credentials for S3 |

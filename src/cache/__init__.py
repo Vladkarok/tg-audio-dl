@@ -1,6 +1,9 @@
 """Cache layer: CompositeCache and create_cache factory."""
 
+import contextlib
 import logging
+from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from pathlib import Path
 
 from src.cache.base import CacheBackend, Eviction, RemoteTier
@@ -20,7 +23,30 @@ __all__ = [
     "RemoteTier",
     "S3Cache",
     "create_cache",
+    "request_files",
 ]
+
+
+# A request may read tags, resend by file_id, or exit before it uploads.
+# Release any temporary audio on all those paths, including cancellation.
+_request_files: ContextVar[set[Path] | None] = ContextVar("request_files", default=None)
+
+
+@contextlib.asynccontextmanager
+async def request_files() -> AsyncIterator[None]:
+    files: set[Path] = set()
+    token = _request_files.set(files)
+    try:
+        yield
+    finally:
+        _request_files.reset(token)
+        for path in files:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning(
+                    "Could not remove temporary audio %s", path, exc_info=True
+                )
 
 
 class CompositeCache(CacheBackend):
@@ -46,7 +72,7 @@ class CompositeCache(CacheBackend):
         # What changes a track's audio, one at a time per video_id: a backfill,
         # a put or an evict. Two misses must not both download it from S3, and
         # a backfill must not put back the old audio after a put or an evict.
-        # Not reentrant: none of the three calls another.
+        # Chapter writes and restores share this lock with audio changes.
         self._key_locks = KeyedLock()
 
     async def get(self, video_id: str) -> Path | None:
@@ -64,6 +90,9 @@ class CompositeCache(CacheBackend):
 
             path = await self.s3.get(video_id)
             if path is not None:
+                files = _request_files.get()
+                if files is not None:
+                    files.add(path)  # unique S3 temp path, never the disk destination
                 try:
                     path = await self.disk.restore(video_id, path)
                 except Exception as exc:
@@ -83,26 +112,23 @@ class CompositeCache(CacheBackend):
 
         return path
 
-    async def _restore_chapters(self, video_id: str) -> None:
-        """Bring the upstream chapters back with audio restored from S3.
-
-        LRU dropped the disk sidecar together with the audio. A sidecar that
-        is still there is at least as new as the S3 copy (both are written
-        together, disk first), so it wins. Audio uploaded before chapters were
-        stored in S3 has none there, and comes back without them as before.
-        """
+    async def _restore_chapters(self, video_id: str) -> Chapters | None:
+        """Called under the key lock. Leave a retry marker only on failure."""
         try:
-            if await self.disk.get_chapters(video_id) is not None:
-                return
+            local = await self.disk.get_chapters(video_id)
+            if local is not None:
+                return local
+            pending = self.disk.pending_chapters(video_id)
+            pending.touch()
             chapters = await self.s3.get_chapters(video_id)
-            if chapters is not None:
+            # LRU for another key can evict this audio during the GET.
+            if chapters is not None and await self.disk.exists(video_id):
                 await self.disk.store_chapters(video_id, chapters)
+            pending.unlink(missing_ok=True)
+            return chapters
         except Exception:
-            logger.warning(
-                "CompositeCache: could not restore chapters for %s",
-                video_id,
-                exc_info=True,
-            )
+            logger.warning("Could not restore chapters for %s", video_id, exc_info=True)
+            return None
 
     async def put(self, video_id: str, file_path: Path) -> Path:
         async with self._key_locks.hold(video_id):
@@ -165,42 +191,42 @@ class CompositeCache(CacheBackend):
         await self.disk.store_file_id(video_id, file_id)
 
     async def get_chapters(self, video_id: str) -> Chapters | None:
-        """The disk sidecar, or S3's copy while the audio is only in S3.
-
-        /chapters and /refresh read chapters without fetching the audio, so a
-        track LRU dropped from disk would otherwise read as having none. The S3
-        copy is not written to disk here (see get). With the audio on disk, a
-        missing sidecar means no chapters, and S3 is not asked.
-        """
-        chapters = await self.disk.get_chapters(video_id)
-        if chapters is not None or await self.disk.exists(video_id):
-            return chapters
-        try:
-            return await self.s3.get_chapters(video_id)
-        except Exception:
-            logger.warning(
-                "CompositeCache: could not read S3 chapters for %s",
-                video_id,
-                exc_info=True,
-            )
-            return None
+        async with self._key_locks.hold(video_id):
+            chapters = await self.disk.get_chapters(video_id)
+            if chapters is not None:
+                return chapters
+            if await self.disk.exists(video_id):
+                # A fresh download with no chapters must never pick up an
+                # older remote sidecar. Retry only an interrupted restore.
+                if self.disk.pending_chapters(video_id).exists():
+                    return await self._restore_chapters(video_id)
+                return None
+            try:
+                return await self.s3.get_chapters(video_id)
+            except Exception:
+                logger.warning(
+                    "Could not read S3 chapters for %s", video_id, exc_info=True
+                )
+                return None
 
     async def store_chapters(self, video_id: str, chapters: Chapters) -> None:
-        """Disk, then a copy in S3 for when LRU drops the disk sidecar.
+        async with self._key_locks.hold(video_id):
+            await self.disk.store_chapters(video_id, chapters)
+            self.disk.pending_chapters(video_id).unlink(missing_ok=True)
+            await self._replicate_chapters(video_id, chapters)
 
-        The S3 copy is best effort: a failure costs the chapters only if the
-        audio is later evicted and restored from S3, which is what happened to
-        every track before the copy existed.
-        """
-        await self.disk.store_chapters(video_id, chapters)
+    async def sync_chapters(self, video_id: str) -> None:
+        """Copy legacy disk chapters on /refresh, using the latest disk set."""
+        async with self._key_locks.hold(video_id):
+            chapters = await self.disk.get_chapters(video_id)
+            if chapters is not None:
+                await self._replicate_chapters(video_id, chapters)
+
+    async def _replicate_chapters(self, video_id: str, chapters: Chapters) -> None:
         try:
             await self.s3.store_chapters(video_id, chapters)
-        except Exception as exc:
-            logger.warning(
-                "CompositeCache: S3 chapters store failed for %s (non-fatal): %s",
-                video_id,
-                exc,
-            )
+        except Exception:
+            logger.warning("Could not copy chapters for %s", video_id, exc_info=True)
 
     async def find_by_file_id(self, file_id: str) -> str | None:
         """Delegate to disk cache (file_ids are local to this bot instance)."""

@@ -270,10 +270,13 @@ class TestS3CacheChapters:
         mock_client.put_object.side_effect = _make_client_error("403")
         await cache.store_chapters("dQw4w9WgXcQ", self.CHAPTERS)  # must not raise
 
-    async def test_an_outage_reads_as_none(self, local_tmp: Path) -> None:
+    async def test_an_outage_is_distinct_from_a_missing_object(
+        self, local_tmp: Path
+    ) -> None:
         cache, mock_client = _make_cache_with_mock_client(local_tmp)
         mock_client.get_object.side_effect = _make_client_error("503")
-        assert await cache.get_chapters("dQw4w9WgXcQ") is None
+        with pytest.raises(botocore.exceptions.ClientError):
+            await cache.get_chapters("dQw4w9WgXcQ")
 
     async def test_an_unconfirmed_chapters_delete_is_unconfirmed(
         self, local_tmp: Path

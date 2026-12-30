@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.cache import CompositeCache, create_cache
+from src.bot.chapters import TrackChapters
+from src.cache import CompositeCache, create_cache, request_files
 from src.cache.base import Eviction
 from src.cache.disk import DiskCache
 from src.cache.s3 import S3Cache
@@ -361,6 +362,76 @@ class TestCompositeRestoresChapters:
         src = tmp_path / f"{vid}.m4a"
         src.write_bytes(b"X" * 100)
         return src
+
+    async def test_refresh_wins_over_slow_remote_read(self, tmp_path):
+        cache, disk, remote = self._composite(tmp_path)
+        vid = "AAAAAAAAAAA"
+        await remote.put(vid, self._audio(tmp_path, vid))
+        await remote.store_chapters(vid, ((0, "Old"),))
+        started, release = asyncio.Event(), asyncio.Event()
+        fetch = remote.get_chapters
+
+        async def slow_read(key):
+            old = await fetch(key)
+            started.set()
+            await release.wait()
+            return old
+
+        remote.get_chapters = slow_read
+        restore = asyncio.create_task(cache.get(vid))
+        await asyncio.wait_for(started.wait(), 2)
+        update = asyncio.create_task(cache.store_chapters(vid, self.CHAPTERS))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(restore, update)
+        assert await disk.get_chapters(vid) == await fetch(vid) == self.CHAPTERS
+
+    @pytest.mark.parametrize("replace", [False, True])
+    async def test_retry_after_outage_only_for_the_same_audio(self, tmp_path, replace):
+        cache, disk, remote = self._composite(tmp_path)
+        vid = "AAAAAAAAAAA"
+        await remote.put(vid, self._audio(tmp_path, vid))
+        remote.get_chapters = AsyncMock(side_effect=[OSError(), self.CHAPTERS])
+        assert await cache.get(vid)
+        assert disk.pending_chapters(vid).exists()
+        if replace:
+            await cache.put(vid, self._audio(tmp_path, vid))
+        # Even a process restart must preserve the restore decision.
+        cache = CompositeCache(disk, remote)
+        expected = None if replace else self.CHAPTERS
+        assert await cache.get_chapters(vid) == expected
+        assert await disk.get_chapters(vid) == expected
+        assert not disk.pending_chapters(vid).exists()
+        assert remote.get_chapters.await_count == (1 if replace else 2)
+
+    async def test_refresh_replicates_unchanged_legacy_chapters(self, tmp_path):
+        cache, disk, remote = self._composite(tmp_path)
+        vid = "AAAAAAAAAAA"
+        await cache.put(vid, self._audio(tmp_path, vid))
+        await disk.store_chapters(vid, self.CHAPTERS)
+        assert await remote.get_chapters(vid) is None
+        await TrackChapters(cache).refresh(vid, self.CHAPTERS)
+        assert await remote.get_chapters(vid) == self.CHAPTERS
+
+    @pytest.mark.parametrize("error", [None, RuntimeError, asyncio.CancelledError])
+    async def test_request_releases_only_the_temp_copy(self, tmp_path, error):
+        cache, disk, remote = self._composite(tmp_path, budget=50)
+        vid = "AAAAAAAAAAA"
+        await remote.put(vid, self._audio(tmp_path, vid))
+        try:
+            async with request_files():
+                path = await cache.get(vid)
+                assert path and path.exists()
+                if error:
+                    raise error()
+        except (RuntimeError, asyncio.CancelledError) as exc:
+            assert type(exc) is error
+        assert not path.exists()
+        assert await remote.exists(vid)
+        disk.max_size_bytes = 150
+        async with request_files():
+            cached = await cache.get(vid)
+        assert cached and cached.exists()
 
     async def test_lru_then_restore_brings_the_chapters_back(
         self, tmp_path: Path
