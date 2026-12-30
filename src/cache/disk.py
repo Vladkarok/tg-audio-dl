@@ -35,7 +35,7 @@ _FILE_ID_RE = re.compile(r"^[A-Za-z0-9_\-.=]{1,512}$")
 # from anywhere, so they outlive the audio and are reused when it is downloaded
 # again. They are removed only by an explicit evict() (i.e. /redownload).
 # evict_audio(), LRU eviction and a put of fresh audio drop exactly these.
-_SIDECAR_SUFFIXES = frozenset((".fid", ".chapters.json"))
+_SIDECAR_SUFFIXES = frozenset((".fid", ".chapters.json", ".chapters.pending"))
 
 # Schema version of the manual chapters sidecar envelope.
 _MANUAL_CHAPTERS_VERSION = 1
@@ -340,6 +340,11 @@ class DiskCache(CacheBackend):
             )
             return None
         return matches[0] if matches else None
+
+    def pending_chapters(self, video_id: str) -> Path:
+        """Restore marker tied to this audio, dropped on replacement or LRU."""
+        validate_cache_key(video_id)
+        return self.cache_dir / f"{video_id}.chapters.pending"
 
     async def get_chapters(self, video_id: str) -> Chapters | None:
         """Return cached chapters from JSON sidecar, or None."""

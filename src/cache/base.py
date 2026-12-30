@@ -119,6 +119,10 @@ class CacheBackend(ABC):
     async def store_chapters(self, video_id: str, chapters: Chapters) -> None:
         """Persist upstream chapters for a video_id."""
 
+    async def sync_chapters(self, video_id: str) -> None:
+        """Repair a remote copy on refresh. Local-only caches have nothing to do."""
+        return None
+
     @abstractmethod
     async def get_manual_chapters(self, video_id: str) -> Chapters | None:
         """Return hand-entered chapters, or None when none are stored.
@@ -170,7 +174,7 @@ class RemoteTier(Protocol):
         ...
 
     async def get_chapters(self, video_id: str) -> Chapters | None:
-        """The upstream chapters stored with the audio, or None."""
+        """Return None on a miss. Raise on outages so a restore can retry."""
         ...
 
     async def store_chapters(self, video_id: str, chapters: Chapters) -> None:

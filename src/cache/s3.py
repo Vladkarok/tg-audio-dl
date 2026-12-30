@@ -253,9 +253,8 @@ class S3Cache:
     async def get_chapters(self, video_id: str) -> Chapters | None:
         """Return the upstream chapters stored with the audio, or None.
 
-        None for audio uploaded before chapters were stored here, as well as
-        for an unreadable object or an outage: the track is then sent without
-        chapters, exactly as it was before this was stored at all.
+        A missing or malformed object has no usable chapters. Propagate
+        transport errors so CompositeCache can retry the restore later.
         """
         validate_cache_key(video_id)
 
@@ -270,19 +269,12 @@ class S3Cache:
             data = json.loads(await _run_blocking(_download))
             return tuple((int(start), str(title)) for start, title in data)
         except ClientError as exc:
-            code, msg = self._extract_error(exc)
-            if code not in _NOT_FOUND_CODES:
-                logger.warning(
-                    "S3Cache.get_chapters failed for %s: code=%s msg=%s",
-                    video_id,
-                    code,
-                    msg,
-                )
-            return None
-        except Exception:
-            logger.warning(
-                "S3Cache.get_chapters failed for %s", video_id, exc_info=True
-            )
+            code, _ = self._extract_error(exc)
+            if code in _NOT_FOUND_CODES:
+                return None
+            raise
+        except ValueError, TypeError, OverflowError:
+            logger.warning("Invalid S3 chapters for %s", video_id, exc_info=True)
             return None
 
     async def store_chapters(self, video_id: str, chapters: Chapters) -> None:

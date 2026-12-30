@@ -40,6 +40,7 @@ from src.bot.guard import admit, is_allowed
 from src.bot.media import AudioTags, read_tags
 from src.bot.progress import ProgressManager, Step, StepStatus
 from src.bot.timestamps import TimestampParseError, parse_timestamps
+from src.cache import request_files
 from src.cache.base import CacheBackend, Eviction
 from src.chapter_types import Chapters
 from src.downloader.client import (
@@ -195,6 +196,7 @@ async def handle_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 # ---------------------------------------------------------------------------
 
 
+@request_files()
 async def handle_url(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Main handler: parse URL → check cache → download → upload."""
     request = admit(update, context, label="a URL")
@@ -221,6 +223,7 @@ _REDOWNLOAD_USAGE = (
 )
 
 
+@request_files()
 async def handle_redownload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Force a full redownload, ignoring any existing cache entry.
 
@@ -272,6 +275,7 @@ _TIMESTAMPS_USAGE = (
 )
 
 
+@request_files()
 async def handle_timestamps(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Store hand-entered chapters for a track and resend it with them applied.
 
@@ -594,6 +598,7 @@ _REFRESH_USAGE = (
 )
 
 
+@request_files()
 async def handle_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Refresh cached metadata (chapters) and resend the audio.
 
@@ -686,6 +691,7 @@ _CHAPTERS_USAGE = (
 )
 
 
+@request_files()
 async def handle_chapters(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Send cached audio with paginated chapter captions.
 
