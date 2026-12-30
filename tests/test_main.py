@@ -938,7 +938,7 @@ class TestConfigurationErrorAtStartup:
         assert "Traceback" not in caplog.text
         build.assert_not_called()
 
-    def test_valid_settings_start_polling(self, monkeypatch):
+    def test_start_polling_preserves_queued_updates_after_restart(self, monkeypatch):
         from src import main as main_module
 
         monkeypatch.setattr(main_module, "get_settings", make_settings)
@@ -948,4 +948,4 @@ class TestConfigurationErrorAtStartup:
 
         main_module.main()
 
-        app.run_polling.assert_called_once_with(drop_pending_updates=True)
+        app.run_polling.assert_called_once_with(drop_pending_updates=False)
