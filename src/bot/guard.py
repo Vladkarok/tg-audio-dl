@@ -27,7 +27,7 @@ from telegram import Bot, Message, Update
 from telegram.ext import ContextTypes
 
 from src.bot.deps import BotDeps, deps
-from src.bot.progress import ProgressManager, Step, StepStatus
+from src.bot.progress import ProgressManager
 from src.config import Settings
 from src.downloader.url_parser import ParsedURL, extract_media_urls
 
@@ -147,9 +147,7 @@ class Request:
         except Exception:
             logger.exception("Unexpected error in %s for user %d", label, self.user_id)
             with contextlib.suppress(Exception):
-                await progress.set_step(
-                    Step.UPLOADING, StepStatus.ERROR, "An unexpected error occurred"
-                )
+                await progress.upload_failed("An unexpected error occurred")
         finally:
             # Whatever happened, stop the background edits. An animation left
             # running would keep editing this message for the life of the

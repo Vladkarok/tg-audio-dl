@@ -36,7 +36,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote
@@ -133,15 +133,24 @@ class TrackMetadata:
     duration_seconds: int | None = None
 
 
+class DownloadStatus(StrEnum):
+    DOWNLOADING = "downloading"
+    FINISHED = "finished"
+    ERROR = "error"
+    RETRYING = "retrying"
+    UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True)
 class DownloadProgress:
     """Snapshot of download progress emitted by the progress hook."""
 
-    status: str  # "downloading" | "processing" | "done" | "error"
+    status: DownloadStatus
     percentage: float | None  # 0.0–100.0, None if unknown
     speed_bps: float | None  # bytes/sec, None if unknown
     eta_seconds: int | None
     filename: str | None
+    retry_after_seconds: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -873,10 +882,11 @@ class AudioDownloader:
         try:
             await progress_callback(
                 DownloadProgress(
-                    status="retrying",
+                    status=DownloadStatus.RETRYING,
                     percentage=None,
                     speed_bps=None,
-                    eta_seconds=int(delay),
+                    eta_seconds=None,
+                    retry_after_seconds=int(delay),
                     filename=None,
                 )
             )
@@ -1397,8 +1407,12 @@ class AudioDownloader:
             if downloaded is not None and total:
                 percentage = downloaded / total * 100.0
 
+            try:
+                status = DownloadStatus(d.get("status", "unknown"))
+            except ValueError:
+                status = DownloadStatus.UNKNOWN
             progress = DownloadProgress(
-                status=d.get("status", "unknown"),
+                status=status,
                 percentage=percentage,
                 speed_bps=d.get("speed"),
                 eta_seconds=d.get("eta"),

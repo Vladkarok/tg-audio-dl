@@ -539,3 +539,39 @@ class TestAStateChangedMidEditIsSentAfterwards:
         await progress.close()
 
         assert "it broke" in texts[-1], texts
+
+
+class TestPhases:
+    async def test_next_track_resets_upload_and_shows_retry_delay(self):
+        from src.downloader.client import DownloadProgress, DownloadStatus
+
+        pm = await ProgressManager(make_bot(), 1, 10).create()
+        try:
+            await pm.uploading()
+            await pm.downloading()
+            await pm.download_progress(
+                DownloadProgress(DownloadStatus.RETRYING, None, None, None, None, 17)
+            )
+            assert "retrying in 17s" in pm.render()
+            assert pm._steps[Step.UPLOADING] == (StepStatus.PENDING, "")
+            assert not pm._animation_tasks
+        finally:
+            await pm.close()
+
+    async def test_finish_marks_upload_done_and_deletes_message(self):
+        bot = make_bot()
+        pm = await ProgressManager(bot, 1, 10).create()
+        await pm.uploading()
+        await pm.finish()
+        assert pm._steps[Step.UPLOADING] == (StepStatus.DONE, "")
+        bot.delete_message.assert_awaited_once()
+        assert not pm._animation_tasks
+
+    async def test_failure_stops_animation_and_leaves_summary(self):
+        bot = make_bot()
+        pm = await ProgressManager(bot, 1, 10).create()
+        await pm.processing()
+        await pm.fail("failed")
+        await pm.close()
+        assert bot.edit_message_text.await_args.kwargs["text"] == "failed"
+        assert not pm._animation_tasks

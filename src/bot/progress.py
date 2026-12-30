@@ -11,7 +11,11 @@ from enum import Enum
 from telegram import Bot
 from telegram.error import BadRequest, TelegramError
 
+from src.downloader.client import DownloadProgress, DownloadStatus
+
 logger = logging.getLogger(__name__)
+
+FINISH_DELAY_SECONDS = 2.0
 
 # ---------------------------------------------------------------------------
 # Enumerations
@@ -121,6 +125,60 @@ class ProgressManager:
         )
         self._message_id = msg.message_id
         return self
+
+    async def found_in_cache(self) -> None:
+        await self.set_step(Step.DOWNLOADING, StepStatus.DONE, "Found in cache")
+
+    async def downloading(self, detail: str = "") -> None:
+        # A stale file_id or the previous playlist entry may still be animating.
+        for step in (Step.PROCESSING, Step.UPLOADING):
+            await self._stop_animation(step)
+            self._steps[step] = (StepStatus.PENDING, "")
+        await self.set_step(Step.DOWNLOADING, StepStatus.ACTIVE, detail)
+
+    async def download_progress(self, event: DownloadProgress) -> None:
+        if event.status == DownloadStatus.RETRYING:
+            wait = event.retry_after_seconds or 0
+            await self.set_step(
+                Step.DOWNLOADING,
+                StepStatus.ACTIVE,
+                f"Download was refused, retrying in {wait}s…",
+            )
+        else:
+            await self.set_downloading_progress(event.percentage)
+
+    async def downloaded(self) -> None:
+        await self.set_step(Step.DOWNLOADING, StepStatus.DONE)
+
+    async def processing(self, detail: str = "") -> None:
+        await self.stop_upload_animation()
+        self._steps[Step.UPLOADING] = (StepStatus.PENDING, "")
+        await self.set_step(Step.PROCESSING, StepStatus.ACTIVE, detail)
+        if not detail:
+            await self.start_animation(Step.PROCESSING)
+
+    async def processed(self, detail: str = "") -> None:
+        await self.set_step(Step.PROCESSING, StepStatus.DONE, detail)
+
+    async def uploading(self) -> None:
+        await self.set_step(Step.UPLOADING, StepStatus.ACTIVE)
+        await self.start_upload_animation()
+
+    async def upload_failed(self, detail: str) -> None:
+        await self.set_step(Step.UPLOADING, StepStatus.ERROR, detail)
+
+    async def fail(self, text: str) -> None:
+        """Replace all phases with a persistent error summary."""
+        await self._stop_background()
+        try:
+            await self.edit_text(text)
+        except Exception:
+            logger.exception("Failed to edit error message")
+
+    async def finish(self) -> None:
+        await self.set_step(Step.UPLOADING, StepStatus.DONE)
+        await asyncio.sleep(FINISH_DELAY_SECONDS)
+        await self.delete()
 
     async def set_step(
         self,

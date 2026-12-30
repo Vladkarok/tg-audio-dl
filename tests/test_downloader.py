@@ -1542,7 +1542,8 @@ class TestTransientRetry:
 
         retries = [dp for dp in seen if dp.status == "retrying"]
         assert len(retries) == 1
-        assert retries[0].eta_seconds is not None
+        assert retries[0].eta_seconds is None
+        assert retries[0].retry_after_seconds is not None
 
     async def test_non_transient_error_is_not_retried(self, tmp_path: Path) -> None:
         """A deterministic failure fails fast instead of burning the budget."""
