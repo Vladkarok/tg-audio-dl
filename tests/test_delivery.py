@@ -138,18 +138,23 @@ class TestFileIdOrUpload:
         assert sent is None
         bot.send_audio.assert_not_called()
 
-    async def test_uploads_keep_the_long_write_timeout(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(("mib", "seconds"), [(1, 300), (481, 301), (2000, 1060)])
+    async def test_upload_timeout(self, tmp_path: Path, mib: int, seconds: int) -> None:
         # PTB uploads use a separate 20 s media write timeout unless the call
         # passes its own; long tracks need the 300 s.
+        path = _audio(tmp_path)
+        with path.open("r+b") as audio:
+            audio.truncate(mib * 1024 * 1024)
         bot = _bot()
         await send_track(
             bot,
             InMemoryCache(),
             chat_id=1,
-            track=Track(VID, title="Song", path=_audio(tmp_path)),
+            track=Track(VID, title="Song", path=path),
             message=AudioMessage(caption="Song"),
             progress=None,
         )
+        assert bot.send_audio.await_args.kwargs["read_timeout"] == seconds
         assert bot.send_audio.await_args.kwargs["write_timeout"] == 300
 
 

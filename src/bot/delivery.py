@@ -21,12 +21,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import shutil
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 from telegram import Bot, InputFile, Message
 
@@ -41,9 +41,9 @@ from src.utils.sanitize import clean_title, sanitize_filename
 
 logger = logging.getLogger(__name__)
 
-# Uploads use PTB's separate media write timeout, which defaults to 20 s and
-# is not raised by ApplicationBuilder.write_timeout(). Long tracks need more.
-_SEND_TIMEOUTS: dict[str, Any] = {"read_timeout": 300, "write_timeout": 300}
+# The local Bot API waits for the upstream upload before replying.
+_SEND_TIMEOUT = 300
+_UPLOAD_BYTES_PER_SECOND = 2 * 1024 * 1024
 
 # How long a finished progress message stays before it is deleted.
 FINISH_DELAY_SECONDS = 2.0
@@ -274,7 +274,8 @@ async def _send_by_file_id(
                 audio=file_id,
                 caption=message.caption,
                 reply_markup=message.reply_markup,
-                **_SEND_TIMEOUTS,
+                read_timeout=_SEND_TIMEOUT,
+                write_timeout=_SEND_TIMEOUT,
             )
     except Exception:
         logger.warning(
@@ -351,5 +352,9 @@ async def _upload(
             duration=track.duration_seconds,
             caption=message.caption,
             reply_markup=message.reply_markup,
-            **_SEND_TIMEOUTS,
+            read_timeout=max(
+                _SEND_TIMEOUT,
+                60 + math.ceil(to_send.stat().st_size / _UPLOAD_BYTES_PER_SECOND),
+            ),
+            write_timeout=_SEND_TIMEOUT,
         )
